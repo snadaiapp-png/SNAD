@@ -44,8 +44,8 @@ class WorkflowEntitlementPolicyTest {
     /** FORCE-RLS scoped write helper (tenant_subscriptions — V20261029_1). */
     private void scopedWrite(UUID tenantId, Runnable body) {
         tx().executeWithoutResult(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                    .applyForCurrentTransaction(tenantId);
             body.run();
         });
     }
@@ -53,8 +53,8 @@ class WorkflowEntitlementPolicyTest {
     /** FORCE-RLS scoped read of the resolver (tenant_subscriptions/roles). */
     private boolean moduleEnabledInTenant(UUID tenantId, String module) {
         return tx().execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                    .applyForCurrentTransaction(tenantId);
             return resolver.isModuleEnabled(tenantId, module);
         });
     }
