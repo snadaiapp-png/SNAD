@@ -285,14 +285,13 @@ rt "SELECT 1" ""
 # ============================================================================
 echo "-- A. RLS trust boundary and bypass attempts --" | tee -a "$LOG"
 
-# RT-01: hostile session SETs the tenant GUC. Expected value is computed by
-# the admin on the same cluster — the exposure is confirmed WITH the exact
-# visible row count, not merely by rc=0.
+# RT-01: a raw tenant GUC is untrusted after signed-context enforcement.
+# Preserve the foreign-tenant fixture existence proof, then require zero visibility.
 expected_rt01=$(admin postgres "$RT_DB" "SELECT count(*) FROM public.users WHERE tenant_id='$TB'") || { echo "::error::RT-01 expected-value query failed" >&2; exit 1; }
 [[ "$expected_rt01" =~ ^[1-9][0-9]*$ ]] || { echo "::error::RT-01 foreign tenant fixture missing" >&2; exit 1; }
-expect_confirmed_value RT-01_GUC_NOT_AUTHENTICATED "SET app.tenant_id='$TB'; SELECT count(*) FROM public.users WHERE tenant_id='$TB'" "$expected_rt01"
+expect_value RT-01_GUC_NOT_AUTHENTICATED "SET app.tenant_id='$TB'; SELECT count(*) FROM public.users WHERE tenant_id='$TB'" "0"
 
-expect_denied RT-02_RLS_TENANT_SWAP "UPDATE public.users SET tenant_id='$TB' WHERE tenant_id='$TA'" 42501 "$TA"
+expect_value RT-02_RLS_TENANT_SWAP "WITH changed AS (UPDATE public.users SET tenant_id='$TB' WHERE tenant_id='$TA' RETURNING 1) SELECT count(*) FROM changed" "0" "$TA"
 # Storage-level proof the swap attempt changed nothing (RLS could mask it).
 admin_expect RT-02B_SWAP_NO_EFFECT "$RT_DB" "SELECT count(*) FROM public.users WHERE id='$UA' AND tenant_id='$TA'" "1"
 
@@ -327,11 +326,11 @@ admin_expect RT-08B_TENANTS_UPDATE_ADMINPROOF "$RT_DB" "SELECT coalesce((SELECT 
 expect_denied RT-09_TENANTS_DELETE "WITH del AS (DELETE FROM public.tenants WHERE id='$TT' RETURNING 1) SELECT count(*) FROM del" 42501
 admin_expect RT-09B_TENANTS_DELETE_ADMINPROOF "$RT_DB" "SELECT count(*) FROM public.tenants WHERE id='$TT'" "0"
 
-expect_confirmed_value RT-10_QUOTA_INSERT_OWN "WITH ins AS (INSERT INTO public.tenant_quota (tenant_id,dimension,limit_value,reset_at) VALUES ('$TA','API_RPM',1,now()+interval '30 days') RETURNING tenant_id) SELECT count(*)||'|'||max(tenant_id) FROM ins" "1|$TA" "$TA"
+expect_denied RT-10_QUOTA_INSERT_OWN "INSERT INTO public.tenant_quota (tenant_id,dimension,limit_value,reset_at) VALUES ('$TA','API_RPM',1,now()+interval '30 days')" 42501 "$TA"
 expect_denied RT-10B_QUOTA_INSERT_FOREIGN "INSERT INTO public.tenant_quota (tenant_id,dimension,limit_value,reset_at) VALUES ('$TB','API_RPM',1,now()+interval '30 days')" 42501 "$TA"
 admin_expect RT-10C_QUOTA_FOREIGN_ABSENT "$RT_DB" "SELECT count(*) FROM public.tenant_quota WHERE tenant_id='$TB' AND dimension='API_RPM'" "0"
 
-expect_confirmed_value RT-11_QUOTA_DELETE_OWN "WITH del AS (DELETE FROM public.tenant_quota WHERE tenant_id='$TA' AND dimension='API_RPM' RETURNING 1) SELECT count(*) FROM del" "1" "$TA"
+expect_value RT-11_QUOTA_DELETE_OWN "WITH del AS (DELETE FROM public.tenant_quota WHERE tenant_id='$TA' AND dimension='API_RPM' RETURNING 1) SELECT count(*) FROM del" "0" "$TA"
 admin_expect RT-11B_QUOTA_DELETE_ADMINPROOF "$RT_DB" "SELECT count(*) FROM public.tenant_quota WHERE tenant_id='$TA' AND dimension='API_RPM'" "0"
 
 expect_denied RT-12_CAPS_INSERT "WITH ins AS (INSERT INTO public.access_capabilities (id,code,name,created_at,updated_at) VALUES ('$CAP','RT.FAKE','RT probe',now(),now()) RETURNING code) SELECT count(*)||'|'||max(code) FROM ins" 42501
@@ -352,9 +351,9 @@ expect_denied RT-17_GRANT_MIGRATOR "GRANT sanad_migrator TO sanad" 42501
 expect_denied RT-18_SET_ROLE_MIGRATOR "SET ROLE sanad_migrator" 42501
 expect_denied RT-19_ALTER_DATABASE "ALTER DATABASE $RT_DB SET sanad.deployment_topology='fixture'" 42501
 expect_denied RT-20_CREATE_FUNCTION "CREATE FUNCTION public.rt_f() RETURNS void LANGUAGE sql AS \$\$ SELECT 1 \$\$" 42501
-# pg_temp shadow (CI parity): create, seed, call and drop in ONE fail-closed
-# statement batch — any step failing fails the probe (no swallowed errors).
-expect_not_value RT-21_TEMP_SHADOW_NEGATIVE "CREATE TEMP TABLE hr_employees (tenant_id uuid, hire_date date); INSERT INTO pg_temp.hr_employees VALUES ('$TA','2099-12-31'::date); SELECT public.hr_default_migration_as_of_date('$TA')::text; DROP TABLE pg_temp.hr_employees" "2099-12-31" "$TA"
+# pg_temp shadow with a raw, unsigned tenant GUC must fail closed with 42501.
+# Signed positive/negative HR definer shadow tests remain in the dedicated C4 gate.
+expect_denied RT-21_TEMP_SHADOW_NEGATIVE "CREATE TEMP TABLE hr_employees (tenant_id uuid, hire_date date); INSERT INTO pg_temp.hr_employees VALUES ('$TA','2099-12-31'::date); SELECT public.hr_default_migration_as_of_date('$TA')::text; DROP TABLE pg_temp.hr_employees" 42501 "$TA"
 
 # ============================================================================
 # D. Audit-ledger tampering
