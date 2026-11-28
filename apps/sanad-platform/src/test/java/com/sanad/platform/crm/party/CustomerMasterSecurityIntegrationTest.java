@@ -164,17 +164,10 @@ class CustomerMasterSecurityIntegrationTest {
     }
 
     private void bindSignedTenant(UUID tenantId) {
-        // CI's disposable PostgreSQL migration fixture provides the documented
-        // test HMAC key. This is never a production signing shortcut.
-        Boolean accepted = jdbc.getJdbcTemplate().queryForObject("""
-                SELECT public.app_bind_tenant_ctx(?::uuid, encode(hmac(
-                    convert_to(? || ':' || txid_current()::text || ':' || pg_backend_pid()::text, 'UTF8'),
-                    decode(repeat('0123456789abcdef', 4), 'hex'), 'sha256'), 'hex'))
-                """, Boolean.class, tenantId.toString(), tenantId.toString());
-        org.assertj.core.api.Assertions.assertThat(accepted).isTrue();
-        org.assertj.core.api.Assertions.assertThat(
-                jdbc.getJdbcTemplate().queryForObject("SELECT public.app_tenant_ctx_text()", String.class))
-                .isEqualTo(tenantId.toString());
+        // Test-only fixture uses the production signer and current transaction slot;
+        // no hard-coded HMAC key or SQL-side signing shortcut is permitted.
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(
+                jdbc.getJdbcTemplate(), tenantId);
     }
 
     private Authentication auth(Fixture fixture) {

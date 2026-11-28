@@ -297,6 +297,13 @@ jobs:
           distribution: 'temurin'
           cache: 'maven'
 
+      - name: Configure verified Maven Central mirror with bounded retries
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/prepare-maven-central.sh
+
       - name: Build backend JAR
         run: |
           set -euo pipefail

@@ -49,11 +49,9 @@ class CrmXlsxImportIntegrationTest {
         // connection (the test is not @Transactional).
         TransactionTemplate tx = new TransactionTemplate(txManager);
         tx.executeWithoutResult(status -> {
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO tenants (id,subdomain,name,status,locale,timezone,currency_code,created_at,updated_at) VALUES (?,?,?,'ACTIVE','ar-SA','Asia/Riyadh','SAR',?,?)",
                     tenantId, "xlsx-" + tenantId.toString().substring(0, 8), "XLSX Tenant", now, now);
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,created_at,updated_at) VALUES (?,?,?,?,'ACTIVE',?,?)",
                     userId, tenantId, userId + "@example.test", "XLSX User", now, now);
         });
@@ -69,9 +67,7 @@ class CrmXlsxImportIntegrationTest {
         // or set a session-global GUC.
         TransactionTemplate tx = new TransactionTemplate(txManager);
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             for (String table : List.of(
                     "crm_import_errors", "crm_import_files", "crm_custom_field_values",
                     "crm_timeline_events", "crm_activities", "crm_opportunity_stage_history",
@@ -120,9 +116,7 @@ class CrmXlsxImportIntegrationTest {
             // the same pattern the seed helpers above use.
             new org.springframework.transaction.support.TransactionTemplate(txManager)
                     .executeWithoutResult(txStatus -> {
-                        jdbc.queryForObject(
-                                "SELECT set_config('app.tenant_id', ?, true)",
-                                String.class, tenantId.toString());
+                        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                         assertThat(jdbc.queryForObject(
                                 "SELECT COUNT(*) FROM crm_leads WHERE tenant_id=? AND display_name='Noura Alharbi' AND company_name='Noura Labs'",
                                 Long.class, tenantId)).isEqualTo(1);

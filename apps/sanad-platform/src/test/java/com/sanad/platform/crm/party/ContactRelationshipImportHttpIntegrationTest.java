@@ -41,8 +41,7 @@ class ContactRelationshipImportHttpIntegrationTest {
         org.springframework.transaction.support.TransactionTemplate tx =
                 new org.springframework.transaction.support.TransactionTemplate(txManager);
         return tx.execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource("t", tenantId.toString()), String.class);
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
             return query.get();
         });
     }
@@ -157,13 +156,15 @@ class ContactRelationshipImportHttpIntegrationTest {
         UUID userId = UUID.randomUUID();
         UUID roleId = UUID.randomUUID();
         Instant now = Instant.now();
+        return new org.springframework.transaction.support.TransactionTemplate(txManager).execute(status -> {
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) " +
                         "VALUES (:id,:name,:subdomain,'ACTIVE',:now,:now)",
                 parameters().addValue("id", tenantId).addValue("name", key)
                         .addValue("subdomain", key + "-" + tenantId.toString().substring(0, 8))
                         .addValue("now", java.sql.Timestamp.from(now)));
         // Under FORCE RLS, INSERT INTO users requires app.tenant_id.
-        jdbc.getJdbcTemplate().queryForObject("SELECT set_config('app.tenant_id', ?, false)", String.class, tenantId.toString());
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) " +
                         "VALUES (:id,:tenantId,:email,'Import User','ACTIVE','dummy',:now,:now)",
                 parameters().addValue("id", userId).addValue("tenantId", tenantId)
@@ -190,6 +191,7 @@ class ContactRelationshipImportHttpIntegrationTest {
                 parameters().addValue("id", UUID.randomUUID()).addValue("tenantId", tenantId)
                         .addValue("userId", userId).addValue("roleId", roleId).addValue("now", java.sql.Timestamp.from(now)));
         return new Fixture(tenantId, userId);
+        });
     }
 
     private UUID account(Fixture fixture, String name) {

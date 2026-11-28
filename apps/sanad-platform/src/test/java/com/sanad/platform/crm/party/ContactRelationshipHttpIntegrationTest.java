@@ -76,8 +76,7 @@ class ContactRelationshipHttpIntegrationTest {
         org.springframework.transaction.support.TransactionTemplate tx =
                 new org.springframework.transaction.support.TransactionTemplate(txManager);
         return tx.execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource("t", tenantId.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
             return query.get();
         });
     }
@@ -320,12 +319,14 @@ class ContactRelationshipHttpIntegrationTest {
         UUID roleId = UUID.randomUUID();
         createdTenantIds.add(tenantId);
         Instant now = Instant.now();
+        return new org.springframework.transaction.support.TransactionTemplate(txManager).execute(status -> {
+            RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) " +
                         "VALUES (:id,:name,:subdomain,'ACTIVE',:now,:now)",
                 p().addValue("id", tenantId).addValue("name", key)
                         .addValue("subdomain", key + "-" + tenantId.toString().substring(0, 8)).addValue("now", java.sql.Timestamp.from(now)));
         // Under FORCE RLS, INSERT INTO users requires app.tenant_id.
-        jdbc.getJdbcTemplate().queryForObject("SELECT set_config('app.tenant_id', ?, false)", String.class, tenantId.toString());
+        RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) " +
                         "VALUES (:id,:tenantId,:email,'CRM 006 User','ACTIVE','dummy',:now,:now)",
                 p().addValue("id", userId).addValue("tenantId", tenantId)
@@ -354,19 +355,22 @@ class ContactRelationshipHttpIntegrationTest {
                 p().addValue("id", UUID.randomUUID()).addValue("tenantId", tenantId)
                         .addValue("userId", userId).addValue("roleId", roleId).addValue("now", java.sql.Timestamp.from(now)));
         return new Fixture(tenantId, userId);
+        });
     }
 
     private UUID user(UUID tenantId, String key) {
         UUID id = UUID.randomUUID();
         Instant now = Instant.now();
+        return tenantQuery(tenantId, () -> {
         // Under FORCE RLS, INSERT INTO users requires app.tenant_id.
-        jdbc.getJdbcTemplate().queryForObject("SELECT set_config('app.tenant_id', ?, false)", String.class, tenantId.toString());
+        RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) " +
                         "VALUES (:id,:tenantId,:email,:name,'ACTIVE','dummy',:now,:now)",
                 p().addValue("id", id).addValue("tenantId", tenantId)
                         .addValue("email", key + "-" + id.toString().substring(0, 8) + "@example.test")
                         .addValue("name", key).addValue("now", java.sql.Timestamp.from(now)));
         return id;
+        });
     }
 
     private UUID account(Fixture fixture, String name) {
@@ -482,8 +486,7 @@ class ContactRelationshipHttpIntegrationTest {
             org.springframework.transaction.support.TransactionTemplate tx =
                     new org.springframework.transaction.support.TransactionTemplate(txManager);
             tx.executeWithoutResult(status -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                        p().addValue("t", tenantId.toString()), String.class);
+                RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
                 for (String table : CRM_CHILD_TABLES) {
                     jdbc.update("DELETE FROM " + table + " WHERE tenant_id = :t",
                             p().addValue("t", tenantId));

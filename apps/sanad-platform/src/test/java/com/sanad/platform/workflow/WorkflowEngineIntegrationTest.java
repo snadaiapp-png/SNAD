@@ -54,6 +54,7 @@ class WorkflowEngineIntegrationTest {
     @Autowired private WorkflowApprovalService approvalService;
     @Autowired private WorkflowMonitoringService monitoringService;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private org.springframework.transaction.PlatformTransactionManager txManager;
 
     private UUID tenantId;
     private UUID userId;
@@ -66,12 +67,15 @@ class WorkflowEngineIntegrationTest {
         userId = UUID.randomUUID();
         approverId = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
-
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+            // Scope all fixture writes to one HMAC-verified tenant transaction.
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                    .applyForCurrentTransaction(tenantId);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                 + "VALUES (?, 'Test', ?, 'ACTIVE', ?, ?)",
                 tenantId, "wf-" + tenantId.toString().substring(0, 8), now, now);
         for (var uid : List.of(userId, approverId)) {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                     + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
                     uid, tenantId, "wf-" + uid.toString().substring(0, 8) + "@test", now, now);
@@ -88,6 +92,13 @@ class WorkflowEngineIntegrationTest {
             jdbc.update("INSERT INTO role_capabilities (id,tenant_id,role_id,capability_id,created_at) "
                     + "VALUES (?, ?, ?, ?, ?)", UUID.randomUUID(), tenantId, roleId, cap.get("id"), now);
         }
+        });
+        com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenantId, userId);
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void clearTenantIdentity() {
+        com.sanad.platform.crm.test.RlsTestSupport.clearSecurityContext();
     }
 
     /**

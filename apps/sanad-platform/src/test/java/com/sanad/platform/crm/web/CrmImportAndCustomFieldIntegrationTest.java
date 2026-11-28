@@ -73,9 +73,7 @@ class CrmImportAndCustomFieldIntegrationTest {
         TransactionTemplate tx = new TransactionTemplate(txManager);
         for (UUID tenant : new UUID[]{tenantA, tenantB}) {
             tx.executeWithoutResult(status -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenant.toString());
+                com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenant);
                 for (String table : List.of(
                         "crm_import_errors", "crm_import_files", "crm_custom_field_values",
                         "crm_timeline_events", "crm_activities", "crm_opportunity_stage_history",
@@ -232,11 +230,9 @@ class CrmImportAndCustomFieldIntegrationTest {
         // the same connection. Wrap seed in a TransactionTemplate.
         TransactionTemplate tx = new TransactionTemplate(txManager);
         tx.executeWithoutResult(status -> {
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO tenants (id,subdomain,name,status,locale,timezone,currency_code,created_at,updated_at) VALUES (?,?,?,'ACTIVE','ar-SA','Asia/Riyadh','SAR',?,?)",
                     tenantId, "crm-import-" + suffix + tenantId.toString().substring(0, 8), "CRM Import", now, now);
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,created_at,updated_at) VALUES (?,?,?,?,'ACTIVE',?,?)",
                     userId, tenantId, suffix + userId + "@example.test", "CRM Import User", now, now);
             UUID roleId = UUID.randomUUID();

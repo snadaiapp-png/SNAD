@@ -35,6 +35,17 @@ public final class RlsTestSupport {
     private RlsTestSupport() {}
 
     /**
+     * Scope an already-open Spring test transaction using the same signed
+     * tenant binding as production. The caller must choose a fixture-owned
+     * tenant and bind before any tenant-data SQL; this grants no RLS bypass.
+     */
+    public static void bindSignedTenant(org.springframework.jdbc.core.JdbcTemplate jdbc,
+                                        UUID fixtureTenantId) {
+        new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                .applyForCurrentTransaction(fixtureTenantId);
+    }
+
+    /**
      * Set SecurityContextHolder with the given tenant/user identity.
      * The tenant_id is placed in Authentication.details so
      * TenantRlsConnectionHandler can extract it and apply
