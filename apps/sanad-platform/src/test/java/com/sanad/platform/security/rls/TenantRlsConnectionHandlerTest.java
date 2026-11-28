@@ -45,6 +45,8 @@ class TenantRlsConnectionHandlerTest {
     private static final String TEST_KEY_HEX =
             "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
+    private TenantRlsRuntimePolicy.Policy priorPolicy;
+
     private Connection delegate;
     private Statement slotStatement;
     private PreparedStatement bindStatement;
@@ -57,6 +59,7 @@ class TenantRlsConnectionHandlerTest {
 
     @BeforeEach
     void setUp() throws Exception {
+        priorPolicy = TenantRlsRuntimePolicy.current();
         TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
                 new TenantContextSigner(HexFormat.of().parseHex(TEST_KEY_HEX), false), true));
         delegate = mock(Connection.class);
@@ -82,7 +85,7 @@ class TenantRlsConnectionHandlerTest {
     @AfterEach
     void tearDown() {
         SecurityContextHolder.clearContext();
-        TenantRlsRuntimePolicy.reset();
+        TenantRlsRuntimePolicy.install(priorPolicy);
     }
 
     private String expectedMac(UUID tenantId) {
