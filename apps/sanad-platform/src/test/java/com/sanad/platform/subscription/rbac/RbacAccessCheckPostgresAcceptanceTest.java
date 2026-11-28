@@ -514,7 +514,8 @@ class RbacAccessCheckPostgresAcceptanceTest {
         //     tenant B user is REJECTED — UserRoleGrantService.requireUser
         //     throws because the user does not exist in tenant A (fail-closed).
         org.assertj.core.api.Assertions.assertThatThrownBy(
-                        () -> evaluationService.evaluate(tenantA, userIdB, "subscription.read", null))
+                        () -> inTenantContextResult(tenantA,
+                                () -> evaluationService.evaluate(tenantA, userIdB, "subscription.read", null)))
                 .isInstanceOf(com.sanad.platform.access.AccessResourceNotFoundException.class)
                 .hasMessageContaining("User not found");
 
@@ -567,8 +568,9 @@ class RbacAccessCheckPostgresAcceptanceTest {
                     UPDATE access_capabilities SET status = 'INACTIVE', updated_at = NOW()
                     WHERE code = UPPER(?)
                     """, "subscription.read");
-            AccessDecisionResponse decision = evaluationService.evaluate(
-                    identity.tenantId(), identity.userId(), "subscription.read", null);
+            AccessDecisionResponse decision = inTenantContextResult(identity.tenantId(),
+                    () -> evaluationService.evaluate(
+                            identity.tenantId(), identity.userId(), "subscription.read", null));
             assertThat(decision.allowed())
                     .as("an INACTIVE capability must be denied even with a valid role grant")
                     .isFalse();
@@ -579,8 +581,9 @@ class RbacAccessCheckPostgresAcceptanceTest {
                     """, "subscription.read");
         }
 
-        AccessDecisionResponse restored = evaluationService.evaluate(
-                identity.tenantId(), identity.userId(), "subscription.read", null);
+        AccessDecisionResponse restored = inTenantContextResult(identity.tenantId(),
+                () -> evaluationService.evaluate(
+                        identity.tenantId(), identity.userId(), "subscription.read", null));
         assertThat(restored.allowed()).isTrue();
     }
 
