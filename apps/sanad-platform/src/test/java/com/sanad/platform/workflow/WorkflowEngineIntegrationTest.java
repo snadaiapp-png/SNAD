@@ -228,9 +228,14 @@ class WorkflowEngineIntegrationTest {
                 WorkflowInstance.start(tenantId, created.id(), 1, "DECISION", UUID.randomUUID(), firstStepKey, userId, null), userId);
 
         // Create approval request (requested FROM approverId)
-        var stepInstanceId = jdbc.queryForObject(
-                "SELECT id FROM workflow_step_instances WHERE workflow_instance_id = ? AND step_key = ? LIMIT 1",
-                UUID.class, instance.id(), instance.currentStepKey());
+        var stepInstanceId = new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                            .applyForCurrentTransaction(tenantId);
+                    return jdbc.queryForObject(
+                            "SELECT id FROM workflow_step_instances WHERE workflow_instance_id = ? AND step_key = ? LIMIT 1",
+                            UUID.class, instance.id(), instance.currentStepKey());
+                });
         var approval = approvalService.createApproval(
                 WorkflowApprovalRequest.create(tenantId, instance.id(), stepInstanceId,
                         approverId, "MANAGER", Instant.now().plus(48, ChronoUnit.HOURS),
@@ -265,9 +270,14 @@ class WorkflowEngineIntegrationTest {
                 WorkflowInstance.start(tenantId, created.id(), 1, "TEST", UUID.randomUUID(), firstStepKey, userId, null), userId);
 
         // Create approval requested FROM userId (same as who will try to approve)
-        var stepInstanceId = jdbc.queryForObject(
-                "SELECT id FROM workflow_step_instances WHERE workflow_instance_id = ? AND step_key = ? LIMIT 1",
-                UUID.class, instance.id(), instance.currentStepKey());
+        var stepInstanceId = new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                            .applyForCurrentTransaction(tenantId);
+                    return jdbc.queryForObject(
+                            "SELECT id FROM workflow_step_instances WHERE workflow_instance_id = ? AND step_key = ? LIMIT 1",
+                            UUID.class, instance.id(), instance.currentStepKey());
+                });
         var approval = approvalService.createApproval(
                 WorkflowApprovalRequest.create(tenantId, instance.id(), stepInstanceId,
                         userId, "MANAGER", Instant.now().plus(48, ChronoUnit.HOURS),
@@ -301,9 +311,14 @@ class WorkflowEngineIntegrationTest {
         var instance = execService.startWorkflow(
                 WorkflowInstance.start(tenantId, created.id(), 1, "TEST", UUID.randomUUID(), firstStepKey, userId, null), userId);
 
-        var stepInstanceId = jdbc.queryForObject(
-                "SELECT id FROM workflow_step_instances WHERE workflow_instance_id = ? AND step_key = ? LIMIT 1",
-                UUID.class, instance.id(), instance.currentStepKey());
+        var stepInstanceId = new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                            .applyForCurrentTransaction(tenantId);
+                    return jdbc.queryForObject(
+                            "SELECT id FROM workflow_step_instances WHERE workflow_instance_id = ? AND step_key = ? LIMIT 1",
+                            UUID.class, instance.id(), instance.currentStepKey());
+                });
         var approval = approvalService.createApproval(
                 WorkflowApprovalRequest.create(tenantId, instance.id(), stepInstanceId,
                         approverId, "MANAGER", Instant.now().plus(48, ChronoUnit.HOURS),
