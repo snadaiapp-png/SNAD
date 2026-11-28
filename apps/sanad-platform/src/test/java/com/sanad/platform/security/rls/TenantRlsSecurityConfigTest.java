@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.env.MockEnvironment;
@@ -33,9 +34,18 @@ class TenantRlsSecurityConfigTest {
     private static final String PROD_KEY_HEX =
             "aa1122334455667700aabbccddeeff00112233445566778899aabbccddeeff00";
 
+    private TenantRlsRuntimePolicy.Policy priorPolicy;
+
+    @BeforeEach
+    void capturePolicy() {
+        priorPolicy = TenantRlsRuntimePolicy.current();
+        // Preserve the existing fail-closed baseline for tests that assert no signer.
+        TenantRlsRuntimePolicy.reset();
+    }
+
     @AfterEach
     void tearDown() {
-        TenantRlsRuntimePolicy.reset();
+        TenantRlsRuntimePolicy.install(priorPolicy);
     }
 
     private MockEnvironment env(String topology, String... profileAndKey) {
