@@ -522,7 +522,11 @@ public class LegacyCrmInfrastructureService {
     }
 
     public boolean processNextImportNow() {
-        ClaimedImport claimed = transaction.execute(status -> claimNextImport());
+        // Tenant directory discovery is a non-tenant-data control-plane read.
+        // Do not wrap it in a context-less transaction: the strict JDBC handler
+        // correctly refuses such statements. claimNextImport() opens a separate
+        // signed transaction for each tenant's FORCE-RLS protected import job.
+        ClaimedImport claimed = claimNextImport();
         if (claimed == null) return false;
         UUID jobId = claimed.jobId();
         try {

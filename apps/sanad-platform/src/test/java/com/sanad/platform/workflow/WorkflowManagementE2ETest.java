@@ -85,109 +85,34 @@ class WorkflowManagementE2ETest {
         userB = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
 
+        // Fixtures use one tenant-signed Spring transaction per tenant.
+        // No raw GUC, elevated test role or RLS bypass is needed.
         for (var tid : List.of(tenantA, tenantB)) {
-            jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
-                    + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
-                    tid, "Tenant " + tid.toString().substring(0, 8),
-                    "e2e-" + tid.toString().substring(0, 8), now, now);
-        }
-        for (var uid : List.of(requesterA, approverA)) {
-            // FIXED: ConnectionCallback — set_config + INSERT on same physical connection.
-            // Without @Transactional, HikariCP returns a different connection for each
-            // jdbc.execute()/jdbc.update(), so a session-scoped GUC set on conn A is
-            // invisible to INSERT on conn B. Wrap both calls in one ConnectionCallback.
-            // Also corrected tenant mismatch: original code used tenantB in set_config
-            // but tenantA in the INSERT (RLS rejected the mismatch).
-            jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) conn -> {
-                var st = conn.createStatement();
-                st.execute("SELECT set_config('app.tenant_id', '" + tenantA + "', false)");
-                try (var ps = conn.prepareStatement(
-                        "INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
-                                + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)")) {
-                    ps.setObject(1, uid);
-                    ps.setObject(2, tenantA);
-                    ps.setString(3, "e2e-" + uid.toString().substring(0, 8) + "@test");
-                    ps.setObject(4, now);
-                    ps.setObject(5, now);
-                    ps.executeUpdate();
+            new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+                WorkflowSignedFixtureSupport.bind(jdbc, tid);
+                jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
+                        + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
+                        tid, "Tenant " + tid.toString().substring(0, 8),
+                        "e2e-" + tid.toString().substring(0, 8), now, now);
+                for (var uid : tid.equals(tenantA) ? List.of(requesterA, approverA) : List.of(userB)) {
+                    jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
+                            + "VALUES (?, ?, ?, 'Workflow E2E User', 'ACTIVE', 'dummy', ?, ?)",
+                            uid, tid, "e2e-" + uid.toString().substring(0, 8) + "@test", now, now);
                 }
-                try (var reset = conn.createStatement()) {
-                    reset.execute("RESET app.tenant_id");
-                }
-                return null;
-            });
-        }
-        // FIXED: ConnectionCallback — set_config(tenantB) + INSERT userB on same connection.
-        jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) conn -> {
-            var st = conn.createStatement();
-            st.execute("SELECT set_config('app.tenant_id', '" + tenantB + "', false)");
-            try (var ps = conn.prepareStatement(
-                    "INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
-                            + "VALUES (?, ?, ?, 'User B', 'ACTIVE', 'dummy', ?, ?)")) {
-                ps.setObject(1, userB);
-                ps.setObject(2, tenantB);
-                ps.setString(3, "e2e-" + userB.toString().substring(0, 8) + "@test");
-                ps.setObject(4, now);
-                ps.setObject(5, now);
-                ps.executeUpdate();
-            }
-            try (var reset = conn.createStatement()) {
-                reset.execute("RESET app.tenant_id");
-            }
-            return null;
-        });
-
-        // Grant ALL capabilities to both tenants.
-        // roles / role_capabilities are FORCE RLS (V20261029_1): the grant
-        // writes for each tenant run through a ConnectionCallback that sets
-        // app.tenant_id and executes every statement on the SAME physical
-        // connection (jdbc.update() would fetch a different pooled connection,
-        // invisible to the GUC — same defect the users seeding fixed above).
-        for (var tid : List.of(tenantA, tenantB)) {
-            var roleId = UUID.randomUUID();
-            jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) con -> {
-                try (var st = con.createStatement()) {
-                    st.execute("SELECT set_config('app.tenant_id', '" + tid + "', false)");
-                }
-                try (var ps = con.prepareStatement(
-                        "INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) "
-                        + "VALUES (?, ?, 'ADMIN', 'Admin', 'Test', 'ACTIVE', ?, ?)")) {
-                    ps.setObject(1, roleId);
-                    ps.setObject(2, tid);
-                    ps.setObject(3, now);
-                    ps.setObject(4, now);
-                    ps.executeUpdate();
-                }
-                java.util.List<UUID> capIds = new java.util.ArrayList<>();
-                try (var ps = con.prepareStatement(
+                var roleId = UUID.randomUUID();
+                jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) "
+                        + "VALUES (?, ?, 'ADMIN', 'Admin', 'Test', 'ACTIVE', ?, ?)",
+                        roleId, tid, now, now);
+                var caps = jdbc.queryForList(
                         "SELECT id FROM access_capabilities WHERE code LIKE 'WORKFLOW.%' "
-                        + "OR code LIKE 'EXECUTIVE_%' OR code LIKE 'RISK.%' OR code LIKE 'ISSUE.%' "
-                        + "OR code LIKE 'ESCALATION.%'");
-                     var rs = ps.executeQuery()) {
-                    while (rs.next()) {
-                        capIds.add((UUID) rs.getObject(1));
-                    }
+                        + "OR code LIKE 'EXECUTIVE_%' OR code LIKE 'RISK.%' "
+                        + "OR code LIKE 'ISSUE.%' OR code LIKE 'ESCALATION.%'", UUID.class);
+                for (var capabilityId : caps) {
+                    jdbc.update("INSERT INTO role_capabilities (id,tenant_id,role_id,capability_id,created_at) "
+                            + "VALUES (?, ?, ?, ?, ?)", UUID.randomUUID(), tid, roleId, capabilityId, now);
                 }
-                try (var ps = con.prepareStatement(
-                        "INSERT INTO role_capabilities (id,tenant_id,role_id,capability_id,created_at) "
-                        + "VALUES (?, ?, ?, ?, ?)")) {
-                    for (var capId : capIds) {
-                        ps.setObject(1, UUID.randomUUID());
-                        ps.setObject(2, tid);
-                        ps.setObject(3, roleId);
-                        ps.setObject(4, capId);
-                        ps.setObject(5, now);
-                        ps.executeUpdate();
-                    }
-                }
-                try (var st = con.createStatement()) {
-                    st.execute("RESET app.tenant_id");
-                }
-                return null;
             });
         }
-        // Default authenticated actor for direct service calls in each test. Tests that
-        // intentionally act as another tenant must explicitly switch the context.
         com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenantA, requesterA);
     }
 
@@ -198,8 +123,7 @@ class WorkflowManagementE2ETest {
 
     private <T> T inTenant(UUID tenantId, Supplier<T> action) {
         return new TransactionTemplate(transactionManager).execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
             return action.get();
         });
     }

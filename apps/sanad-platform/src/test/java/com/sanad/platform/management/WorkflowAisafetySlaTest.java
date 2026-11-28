@@ -51,6 +51,7 @@ class WorkflowAisafetySlaTest {
     @Autowired private ExecutiveIntelligenceService intelligenceService;
     @Autowired private SlaMonitoringService slaMonitoringService;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private org.springframework.transaction.PlatformTransactionManager txManager;
 
     private UUID tenantId;
     private UUID userId;
@@ -62,10 +63,13 @@ class WorkflowAisafetySlaTest {
         userId = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
 
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                 + "VALUES (?, 'Test', ?, 'ACTIVE', ?, ?)",
                 tenantId, "wf-" + tenantId.toString().substring(0, 8), now, now);
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
+        // HMAC-verified binding established in this fixture transaction.
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                 + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
                 userId, tenantId, "wf-" + userId.toString().substring(0, 8) + "@test", now, now);
@@ -82,8 +86,14 @@ class WorkflowAisafetySlaTest {
             jdbc.update("INSERT INTO role_capabilities (id,tenant_id,role_id,capability_id,created_at) "
                     + "VALUES (?, ?, ?, ?, ?)", UUID.randomUUID(), tenantId, roleId, cap.get("id"), now);
         }
+        });
+        com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenantId, userId);
     }
 
+    @org.junit.jupiter.api.AfterEach
+    void clearFixtureAuthentication() {
+        com.sanad.platform.crm.test.RlsTestSupport.clearSecurityContext();
+    }
     private org.springframework.security.core.Authentication auth() {
         var token = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
                 userId.toString(), null, List.of(new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")));
