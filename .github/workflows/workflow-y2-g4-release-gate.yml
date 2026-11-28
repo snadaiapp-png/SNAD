@@ -161,6 +161,11 @@ jobs:
           key="$(openssl rand -base64 32 | tr -d '\n')"
           echo "::add-mask::$key"
           echo "CRM_CUSTOM_FIELD_ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
+          # V20261124_2 requires signed tenant context; never use a raw-GUC fallback.
+          tenant_ctx_key="$(openssl rand -hex 32)"
+          test -n "$tenant_ctx_key"
+          echo "::add-mask::$tenant_ctx_key"
+          echo "SANAD_TENANT_CTX_HMAC_KEY=$tenant_ctx_key" >> "$GITHUB_ENV"
       - name: Run Task 20 security, idempotency, tenant isolation, and break-glass suites
         run: mvn -B -ntp -Dtest=WorkflowSecurityNegativeTest,WorkflowIdempotencyTest,WorkflowY2TenantIsolationTest,WorkflowBreakGlassTest test
 
