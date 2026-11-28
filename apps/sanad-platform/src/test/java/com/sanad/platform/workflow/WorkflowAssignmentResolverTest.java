@@ -53,6 +53,8 @@ class WorkflowAssignmentResolverTest {
     @BeforeEach
     void setUp() {
         tenantId = UUID.randomUUID();
+        // Explicit signed scope for the test-managed transaction (no raw GUC).
+        WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
         var now = Timestamp.from(Instant.now());
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                         + "VALUES (?, 'Assignment Resolver', ?, 'ACTIVE', ?, ?)",
@@ -60,7 +62,7 @@ class WorkflowAssignmentResolverTest {
 
         // G0 fail-closed RLS (V20260905_5): production applies the JWT tenant via
         // TenantRlsConnectionHandler (SET LOCAL per transaction); the fixture mirrors that contract.
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
+        // Signed fixture scope was bound before any tenant-data SQL.
 
         UUID managerUserId = createUser("asg-mgr");
         UUID linkedUserId = createUser("asg-link");

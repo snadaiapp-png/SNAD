@@ -224,10 +224,11 @@ class AccountV2HttpIntegrationTest {
     void unauthorizedGetReturns403() throws Exception {
         UUID tenantId = UUID.randomUUID();
         UUID userId = UUID.randomUUID();
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
         jdbc.update("INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) VALUES (:id, 'No Perm Tenant', 'nop-" + tenantId.toString().substring(0, 8) + "', 'ACTIVE', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
                 new MapSqlParameterSource("id", tenantId));
         // Under FORCE RLS, INSERT INTO users requires app.tenant_id. This test is @Transactional.
-        jdbc.getJdbcTemplate().queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+        // Verified HMAC tenant scope was bound before the fixture inserts.
         jdbc.update("INSERT INTO users (id, tenant_id, email, display_name, status, password_hash, created_at, updated_at) VALUES (:id, :tenantId, :email, 'No Perm User', 'ACTIVE', 'dummy', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
                 new MapSqlParameterSource("id", userId).addValue("tenantId", tenantId).addValue("email", "noperm-" + userId.toString().substring(0, 8) + "@test.example"));
         // No role or capability seeded
