@@ -99,20 +99,27 @@ class WorkflowTestHygieneRegressionTest {
 
     /** Every swept table must contain zero rows owned by the swept tenant. */
     private void assertZeroResidue(UUID tenantId, int cycle) {
-        for (String table : WorkflowTenantFixtureSweeper.SWEPT_TABLES) {
-            Integer count = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM " + table + " WHERE tenant_id = ?",
-                    Integer.class, tenantId);
-            assertThat(count)
-                    .as("cycle %s: no residual rows in %s for swept tenant %s",
-                            cycle, table, tenantId)
-                    .isZero();
-        }
-        Integer tenantRows = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM tenants WHERE id = ?", Integer.class, tenantId);
-        assertThat(tenantRows)
-                .as("cycle %s: tenant row %s must be removed", cycle, tenantId)
-                .isZero();
+        // Verify under the deleted tenant's SIGNED scope, not an unbound
+        // runtime connection: FORCE RLS would otherwise hide residual rows
+        // (or reject a blank PostgreSQL GUC cast), producing false evidence.
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    for (String table : WorkflowTenantFixtureSweeper.SWEPT_TABLES) {
+                        Integer count = jdbc.queryForObject(
+                                "SELECT COUNT(*) FROM " + table + " WHERE tenant_id = ?",
+                                Integer.class, tenantId);
+                        assertThat(count)
+                                .as("cycle %s: no residual rows in %s for swept tenant %s",
+                                        cycle, table, tenantId)
+                                .isZero();
+                    }
+                    Integer tenantRows = jdbc.queryForObject(
+                            "SELECT COUNT(*) FROM tenants WHERE id = ?", Integer.class, tenantId);
+                    assertThat(tenantRows)
+                            .as("cycle %s: tenant row %s must be removed", cycle, tenantId)
+                            .isZero();
+                });
     }
 
     /**
