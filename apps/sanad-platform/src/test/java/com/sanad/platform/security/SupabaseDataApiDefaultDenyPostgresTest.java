@@ -68,6 +68,10 @@ class SupabaseDataApiDefaultDenyPostgresTest {
                 WHERE n.nspname = 'public'
                   AND acl.grantee = 0
                   AND acl.privilege_type = 'EXECUTE'
+                  -- Only the HMAC-verified, read-only policy evaluator must be
+                  -- callable by PUBLIC for limited roles to evaluate RLS.
+                  -- All bind/slot and other application functions remain default-deny.
+                  AND p.oid <> 'public.app_tenant_ctx_text()'::regprocedure
                   AND NOT EXISTS (
                       SELECT 1
                       FROM pg_depend d
@@ -78,6 +82,44 @@ class SupabaseDataApiDefaultDenyPostgresTest {
                 """, new MapSqlParameterSource(), Integer.class);
 
         assertThat(exposed).isZero();
+    }
+
+    @Test
+    void publicPolicyEvaluatorIsTheOnlyExplicitSignedContextException() {
+        Integer valid = jdbc.queryForObject("""
+                SELECT COUNT(*)
+                FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl ON TRUE
+                WHERE p.oid = 'public.app_tenant_ctx_text()'::regprocedure
+                  AND n.nspname = 'public'
+                  AND acl.grantee = 0
+                  AND acl.privilege_type = 'EXECUTE'
+                  AND p.prosecdef
+                  AND p.provolatile = 's'
+                  AND p.prorettype = 'text'::regtype
+                  AND EXISTS (
+                      SELECT 1 FROM unnest(p.proconfig) option
+                      WHERE option LIKE 'search_path=%'
+                  )
+                """, new MapSqlParameterSource(), Integer.class);
+        assertThat(valid)
+                .as("PUBLIC exception must be exactly the signed read-only RLS evaluator")
+                .isEqualTo(1);
+
+        Integer publicBindPrivileges = jdbc.queryForObject("""
+                SELECT COUNT(*)
+                FROM pg_proc p
+                JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl ON TRUE
+                WHERE p.oid IN (
+                    'public.app_bind_tenant_ctx(uuid,text)'::regprocedure,
+                    'public.app_tenant_ctx_slot()'::regprocedure)
+                  AND acl.grantee = 0
+                  AND acl.privilege_type = 'EXECUTE'
+                """, new MapSqlParameterSource(), Integer.class);
+        assertThat(publicBindPrivileges)
+                .as("PUBLIC must never be able to invoke tenant signing/binding protocol")
+                .isZero();
     }
 
     @Test
