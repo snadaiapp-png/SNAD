@@ -200,8 +200,15 @@ class WorkflowY2SchemaSentinelTest {
         Files.writeString(singleFileDir.resolve(
                 "V20260904_1__workflow_y2_production_reconciliation.sql"), sql);
 
+        // Flyway runs as a migration operation, not through the strict
+        // runtime RLS DataSource proxy which rejects unscoped DDL metadata.
+        // This test-only direct connection retains database RLS enforcement.
+        var migrationDataSource = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                System.getenv().getOrDefault("SPRING_DATASOURCE_URL", "jdbc:postgresql://localhost:5432/sanad"),
+                System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "sanad"),
+                System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", ""));
         Flyway flyway = Flyway.configure()
-                .dataSource(jdbc.getDataSource())
+                .dataSource(migrationDataSource)
                 .locations("filesystem:" + singleFileDir.toAbsolutePath())
                 .table("flyway_y2_reconciliation_guard")
                 .baselineOnMigrate(true)

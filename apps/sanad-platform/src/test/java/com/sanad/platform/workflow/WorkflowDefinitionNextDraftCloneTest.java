@@ -45,6 +45,8 @@ class WorkflowDefinitionNextDraftCloneTest {
 
     @Autowired
     private WorkflowDefinitionService definitionService;
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
 
     private UUID tenantId;
     private UUID otherTenantId;
@@ -53,6 +55,22 @@ class WorkflowDefinitionNextDraftCloneTest {
     private UUID startStepId;
     private UUID taskStepId;
     private UUID endStepId;
+
+    private void inTenant(Runnable action) {
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
+                    action.run();
+                });
+    }
+
+    private <T> T inTenantResult(java.util.function.Supplier<T> action) {
+        return new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
+                    return action.get();
+                });
+    }
 
     @BeforeEach
     void setUp() {
@@ -64,6 +82,7 @@ class WorkflowDefinitionNextDraftCloneTest {
         taskStepId = UUID.randomUUID();
         endStepId = UUID.randomUUID();
         var now = Timestamp.from(Instant.now());
+        com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenantId, userId);
 
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                         + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
@@ -71,19 +90,10 @@ class WorkflowDefinitionNextDraftCloneTest {
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                         + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
                 otherTenantId, "R0CloneB-" + otherTenantId, "r0-clone-b-" + otherTenantId, now, now);
-        // FIXED: ConnectionCallback — set_config + INSERT on same connection
-        jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) conn -> {
-            var st = conn.createStatement();
-            st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
-            var ps = conn.prepareStatement("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'Clone User', 'ACTIVE', 'x', ?, ?)");
-            ps.setObject(1, userId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, "r0-clone-" + userId + "@test");
-            ps.setObject(4, now);
-            ps.setObject(5, now);
-            ps.executeUpdate();
-            return null;
-        });
+        inTenant(() -> {
+            jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
+                    + "VALUES (?, ?, ?, 'Clone User', 'ACTIVE', 'x', ?, ?)",
+                    userId, tenantId, "r0-clone-" + userId + "@test", now, now);
         // Published source definition, version 1.
         jdbc.update("""
                 INSERT INTO workflow_definitions (
@@ -100,10 +110,19 @@ class WorkflowDefinitionNextDraftCloneTest {
         insertTransition("t1", startStepId, taskStepId, "SUCCESS", null);
         insertTransition("t2", taskStepId, endStepId, "SUCCESS",
                 "{\"field\":\"context.amount\",\"op\":\"GT\",\"value\":100}");
+        });
     }
 
     @AfterEach
     void cleanup() {
+        try {
+            inTenant(() -> cleanupTenantRows());
+        } finally {
+            com.sanad.platform.crm.test.RlsTestSupport.clearSecurityContext();
+        }
+    }
+
+    private void cleanupTenantRows() {
         // Non-transactional test: remove family-scoped rows explicitly,
         // children before parents (FK fk_wf_inst_def).
         jdbc.update("""
@@ -207,21 +226,21 @@ class WorkflowDefinitionNextDraftCloneTest {
     void runningInstanceRemainsPinnedToSourceVersion() {
         var now = Timestamp.from(Instant.now());
         var instanceId = UUID.randomUUID();
-        jdbc.update("""
+        inTenant(() -> jdbc.update("""
                 INSERT INTO workflow_instances (
                     id, tenant_id, workflow_definition_id, workflow_version, business_entity_type,
                     business_entity_id, status, started_by, started_at, engine_generation,
                     context_json, context_schema_version, version, created_at, updated_at
                 ) VALUES (?, ?, ?, 1, 'TEST', gen_random_uuid(), 'RUNNING', ?, NOW(), 'Y2',
                           CAST('{}' AS jsonb), 1, 0, ?, ?)
-                """, instanceId, tenantId, sourceId, userId, now, now);
+                """, instanceId, tenantId, sourceId, userId, now, now));
 
         definitionService.createNextDraft(tenantId, sourceId, userId);
 
-        var pinned = jdbc.queryForMap("""
+        var pinned = inTenantResult(() -> jdbc.queryForMap("""
                 SELECT workflow_version, workflow_definition_id FROM workflow_instances
                 WHERE id = ?
-                """, instanceId);
+                """, instanceId));
         assertThat(((Number) pinned.get("workflow_version")).intValue()).isEqualTo(1);
         assertThat(UUID.fromString(pinned.get("workflow_definition_id").toString())).isEqualTo(sourceId);
     }
@@ -233,9 +252,9 @@ class WorkflowDefinitionNextDraftCloneTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("not found");
         // No draft family growth happened in the source tenant either.
-        Integer familyCount = jdbc.queryForObject(
+        Integer familyCount = inTenantResult(() -> jdbc.queryForObject(
                 "SELECT COUNT(*) FROM workflow_definitions WHERE definition_family_id = ?",
-                Integer.class, sourceId);
+                Integer.class, sourceId));
         assertThat(familyCount).isEqualTo(1);
     }
 
@@ -245,13 +264,13 @@ class WorkflowDefinitionNextDraftCloneTest {
         // differ (direct SQL bypasses the domain guard): the clone must fail
         // mid-way — after draft steps are already inserted — and the service
         // transaction must roll back EVERYTHING (definition + steps).
-        jdbc.update("""
+        inTenant(() -> jdbc.update("""
                 INSERT INTO workflow_step_transitions
                     (id, tenant_id, workflow_definition_id, from_step_id, to_step_id,
                      transition_key, outcome, condition_ast, priority, metadata,
                      created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, 'POISON', 'SUCCESS', NULL, 0, CAST('{}' AS jsonb), NOW(), NOW())
-                """, UUID.randomUUID(), tenantId, sourceId, taskStepId, taskStepId);
+                """, UUID.randomUUID(), tenantId, sourceId, taskStepId, taskStepId));
 
         // The domain guard on transition endpoints aborts the clone. Spring
         // wraps the guard exception in its data-access translation, so assert
@@ -261,17 +280,17 @@ class WorkflowDefinitionNextDraftCloneTest {
                 .isInstanceOf(RuntimeException.class)
                 .hasRootCauseMessage("transition endpoints must differ");
 
-        Integer familyCount = jdbc.queryForObject(
+        Integer familyCount = inTenantResult(() -> jdbc.queryForObject(
                 "SELECT COUNT(*) FROM workflow_definitions WHERE definition_family_id = ?",
-                Integer.class, sourceId);
+                Integer.class, sourceId));
         assertThat(familyCount)
                 .as("no draft definition row may survive a failed clone")
                 .isEqualTo(1);
-        Integer orphanDraftSteps = jdbc.queryForObject("""
+        Integer orphanDraftSteps = inTenantResult(() -> jdbc.queryForObject("""
                 SELECT COUNT(*) FROM workflow_steps WHERE workflow_definition_id <> ?
                   AND workflow_definition_id IN
                     (SELECT id FROM workflow_definitions WHERE definition_family_id = ?)
-                """, Integer.class, sourceId, sourceId);
+                """, Integer.class, sourceId, sourceId));
         assertThat(orphanDraftSteps).isZero();
     }
 

@@ -11,6 +11,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -26,7 +27,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest
 @ActiveProfiles("local")
 @Import(SecurityPermitAllTestConfig.class)
-@Transactional
 class WorkflowY2CapabilityMigrationTest {
 
     private static final List<String> Y2_CAPABILITY_CODES = List.of(
@@ -42,21 +42,37 @@ class WorkflowY2CapabilityMigrationTest {
     @Autowired
     private JdbcTemplate jdbc;
 
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
+
+    private <T> T tenantRead(UUID tenantId, java.util.function.Supplier<T> action) {
+        return new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
+                    return action.get();
+                });
+    }
+
+    private UUID existingTenant() {
+        return jdbc.queryForObject("SELECT id FROM tenants ORDER BY created_at, id LIMIT 1",
+                UUID.class);
+    }
+
     @Test
     void y2CapabilitiesExistAfterFlywayMigration() {
-        List<String> codes = jdbc.queryForList(
+        List<String> codes = tenantRead(existingTenant(), () -> jdbc.queryForList(
                 "SELECT code FROM access_capabilities WHERE code LIKE 'WORKFLOW.%'",
-                String.class);
+                String.class));
         assertThat(codes).contains(Y2_CAPABILITY_CODES.toArray(new String[0]));
     }
 
     @Test
     void legacyWorkflowCapabilitiesRemainActiveDuringMigration() {
-        List<String> codes = jdbc.queryForList(
+        List<String> codes = tenantRead(existingTenant(), () -> jdbc.queryForList(
                 "SELECT code FROM access_capabilities "
                         + "WHERE code IN ('WORKFLOW.VIEW','WORKFLOW.WRITE','WORKFLOW.ADMIN','WORKFLOW.APPROVE') "
                         + "AND status = 'ACTIVE'",
-                String.class);
+                String.class));
         assertThat(codes).containsExactlyInAnyOrderElementsOf(LEGACY_CAPABILITY_CODES);
     }
 
@@ -90,10 +106,28 @@ class WorkflowY2CapabilityMigrationTest {
                       AND rc.capability_id = ac.id
                 )
                 """;
-        List<Map<String, Object>> missing = jdbc.queryForList(
-                sql, Y2_CAPABILITY_CODES.toArray());
-        assertThat(missing)
-                .as("Every tenant ADMIN role must hold every Y2 Workflow capability")
-                .isEmpty();
+        // A single runtime connection must never inspect every tenant under
+        // a global, unverified scope. Enumerate tenant IDs from the control
+        // catalog, then verify each tenant independently under its signed RLS
+        // scope. This still proves the migration mapping for every pre-existing
+        // ADMIN tenant, not merely for the first matching tenant.
+        List<UUID> tenants = jdbc.queryForList(
+                "SELECT id FROM tenants WHERE created_at <= COALESCE(("
+                        + "SELECT installed_on FROM flyway_schema_history "
+                        + "WHERE version = '20260902.1' AND success = TRUE "
+                        + "ORDER BY installed_rank DESC LIMIT 1), created_at)",
+                UUID.class);
+        for (UUID tenantId : tenants) {
+            Object[] args = new Object[Y2_CAPABILITY_CODES.size() + 1];
+            for (int i = 0; i < Y2_CAPABILITY_CODES.size(); i++) {
+                args[i] = Y2_CAPABILITY_CODES.get(i);
+            }
+            args[Y2_CAPABILITY_CODES.size()] = tenantId;
+            List<Map<String, Object>> missing = tenantRead(tenantId,
+                    () -> jdbc.queryForList(sql + " AND t.id = ?", args));
+            assertThat(missing)
+                    .as("Tenant %s ADMIN role must hold all migrated Y2 capabilities", tenantId)
+                    .isEmpty();
+        }
     }
 }
