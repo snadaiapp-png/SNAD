@@ -27,6 +27,10 @@ jobs:
           java-version: '21'
           cache: maven
 
+      - name: Configure bounded Maven Central transport
+        shell: bash
+        run: bash scripts/ci/prepare-maven-central.sh
+
       - name: Run G4-T7 focused contract
         working-directory: apps/sanad-platform
-        run: ./mvnw -B -Dtest=PayrollAccountingExportContractTest test
+        run: mvn -B -ntp -Dtest=PayrollAccountingExportContractTest test
