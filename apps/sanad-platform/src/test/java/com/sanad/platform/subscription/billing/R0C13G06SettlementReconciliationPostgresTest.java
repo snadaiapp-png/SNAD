@@ -694,9 +694,8 @@ class R0C13G06SettlementReconciliationPostgresTest {
     private <T> T inTenant(UUID tenant, Supplier<T> action) {
         TransactionTemplate template = new TransactionTemplate(transactionManager);
         return template.execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenant.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                    .applyForCurrentTransaction(tenant);
             return action.get();
         });
     }
