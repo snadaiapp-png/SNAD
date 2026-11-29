@@ -405,9 +405,13 @@ class HrOutboxDeliveryIntegrationTest {
 
     private Object newAuditWorker(String workerId) throws Exception {
         Class<?> auditClass = Class.forName(AUDIT_WORKER);
+        // Match the production signed tenant-scoping constructor (fail-closed).
+        var signedScope = new com.sanad.platform.security.rls.TenantRlsTransactionContext(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
         Constructor<?> ctor = auditClass.getConstructor(
-                DataSource.class, ObjectMapper.class, PlatformAuditSink.class, String.class, int.class);
-        return ctor.newInstance(dataSource, new ObjectMapper(), sink, workerId, 60);
+                DataSource.class, ObjectMapper.class, PlatformAuditSink.class,
+                com.sanad.platform.security.rls.TenantRlsTransactionContext.class, String.class, int.class);
+        return ctor.newInstance(dataSource, new ObjectMapper(), sink, signedScope, workerId, 60);
     }
 
     private Object newConsumerProxy(List<Object> received,
