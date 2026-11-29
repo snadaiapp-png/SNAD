@@ -110,6 +110,10 @@ jobs:
           sudo -u postgres dropdb --if-exists test_migration
           sudo -u postgres createdb -O sanad test_migration
 
+      - name: Configure verified Maven Central transport with bounded retries
+        shell: bash
+        run: bash scripts/ci/prepare-maven-central.sh
+
       - name: Run T5 unit and PostgreSQL Direct lifecycle contracts
         working-directory: apps/sanad-platform
         run: |
