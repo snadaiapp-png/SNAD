@@ -99,11 +99,9 @@ class OrganizationTenantIsolationTest {
     private jakarta.persistence.EntityManager em;
 
     private void scopeGuc(UUID tenantId) {
-        // V20261029_1: organizations is FORCE RLS and this suite drives the API
-        // / repositories without an authenticated principal, so scope the test
-        // transaction to the acting tenant directly before tenant-scoped calls.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantId.toString());
+        // Re-bind the fixture-selected tenant using the real signed protocol.
+        // The same transaction switches tenant scopes explicitly; no raw GUC.
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
     }
 
     private JsonNode createOrganization(UUID tenantId, String name, String description) throws Exception {
