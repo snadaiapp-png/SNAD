@@ -183,6 +183,9 @@ jobs:
           echo "::add-mask::$app_password"
           echo "::add-mask::$rls_test_password"
           echo "SPRING_DATASOURCE_PASSWORD=$app_password" >> "$GITHUB_ENV"
+          # D6 probe uses the existing restricted sanad identity (NOBYPASSRLS).
+          echo "SPRING_PROBE_USERNAME=sanad" >> "$GITHUB_ENV"
+          echo "SPRING_PROBE_PASSWORD=$app_password" >> "$GITHUB_ENV"
           echo "CRM_RLS_TEST_PASSWORD=$rls_test_password" >> "$GITHUB_ENV"
           # ORDER 11: per-run ephemeral control-plane connection credential.
           cp_password="$(openssl rand -hex 24)"

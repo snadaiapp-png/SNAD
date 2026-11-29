@@ -4,7 +4,7 @@
 -- Old versioned migrations remain immutable; this repeatable unit keeps function
 -- deployment synchronized with the source scripts and re-applies on checksum change.
 -- ============================================================
--- SOURCE_SHA256 g0-backfill-precheck.sql b9809b62a152e898a635a04fad13bc6bad5f48b01b4117c176d3e8832b0baf83
+-- SOURCE_SHA256 g0-backfill-precheck.sql 8e94cc323f473c39d2f0a3b7996a549a16f4752e303d78a6d5e3777db44ee349
 -- SOURCE_SHA256 g0-reconcile.sql f52fe6fe3f338a9bb77b317223e8f245251d5d92a213de3f050bb8c7bd5e2291
 -- SOURCE_SHA256 g0-backfill.sql bde37bc0793c9cf482a086841ef74d14c71d6da34f73ba01f07bbaed04351a81
 --

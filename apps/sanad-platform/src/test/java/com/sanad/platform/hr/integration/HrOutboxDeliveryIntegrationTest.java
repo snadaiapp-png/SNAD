@@ -7,6 +7,7 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -66,6 +67,7 @@ class HrOutboxDeliveryIntegrationTest {
     private Object auditWorker;
     private RecordingSink sink;
     private UUID tenantId;
+    private com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -97,6 +99,10 @@ class HrOutboxDeliveryIntegrationTest {
         connection = ds.getConnection();
         connection.setAutoCommit(true);
         dataSource = ds;
+        // No Spring container in this PostgreSQL-Direct test: install the
+        // disposable signed fixture explicitly and restore it after each test.
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
 
         tenantId = UUID.randomUUID();
         try (PreparedStatement ps = connection.prepareStatement(
@@ -115,6 +121,17 @@ class HrOutboxDeliveryIntegrationTest {
         sink = new RecordingSink();
         outboxWorker = newOutboxWorker("worker-A", List.of(newConsumerProxy(new ArrayList<>(), new AtomicReference<>(), null)));
         auditWorker = newAuditWorker("audit-worker-A");
+    }
+
+    @AfterEach
+    void restoreSignedRlsFixture() throws Exception {
+        try {
+            if (connection != null) {
+                connection.close();
+            }
+        } finally {
+            com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== RED: discovery ====================
@@ -378,8 +395,12 @@ class HrOutboxDeliveryIntegrationTest {
     // ==================== reflection plumbing ====================
 
     private Object newOutboxWorker(String workerId, List<Object> consumers) throws Exception {
-        Constructor<?> ctor = workerClass.getConstructor(DataSource.class, List.class, String.class, int.class);
-        return ctor.newInstance(dataSource, consumers, workerId, 60);
+        // Production uses signed, transaction-bound tenant context (not raw GUC).
+        var signedScope = new com.sanad.platform.security.rls.TenantRlsTransactionContext(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
+        Constructor<?> ctor = workerClass.getConstructor(DataSource.class, List.class,
+                com.sanad.platform.security.rls.TenantRlsTransactionContext.class, String.class, int.class);
+        return ctor.newInstance(dataSource, consumers, signedScope, workerId, 60);
     }
 
     private Object newAuditWorker(String workerId) throws Exception {
