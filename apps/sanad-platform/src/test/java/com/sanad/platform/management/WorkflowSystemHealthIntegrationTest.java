@@ -25,8 +25,10 @@ class WorkflowSystemHealthIntegrationTest {
 
     @Autowired private WorkflowSystemHealthService workflowSystemHealthService;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private org.springframework.transaction.PlatformTransactionManager txManager;
 
     private UUID tenantId;
+    private UUID userId;
 
     @BeforeEach
     void setUp() {
@@ -35,9 +37,23 @@ class WorkflowSystemHealthIntegrationTest {
         var now = java.sql.Timestamp.from(java.time.Instant.now());
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                 + "VALUES (?, 'Test', ?, 'ACTIVE', ?, ?)", tenantId, "wsh-" + tenantId.toString().substring(0, 8), now, now);
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
-        jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
-                + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)", UUID.randomUUID(), tenantId, "wsh@test", now, now);
+        userId = UUID.randomUUID();
+        inTenant(() -> jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
+                + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)", userId, tenantId, "wsh@test", now, now));
+        com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenantId, userId);
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void clearTenantIdentity() {
+        com.sanad.platform.crm.test.RlsTestSupport.clearSecurityContext();
+    }
+
+    private void inTenant(Runnable action) {
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
+                    action.run();
+                });
     }
 
     @Test
@@ -62,6 +78,7 @@ class WorkflowSystemHealthIntegrationTest {
         var defId = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
         var userId = UUID.randomUUID();
+        inTenant(() -> {
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                 + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)", userId, tenantId, "wsh2@test", now, now);
         jdbc.update("INSERT INTO workflow_definitions (id,tenant_id,definition_family_id,code,name,description,module,version,status,trigger_type,created_by,version_lock,created_at,updated_at) "
@@ -70,6 +87,8 @@ class WorkflowSystemHealthIntegrationTest {
         jdbc.update("INSERT INTO workflow_instances (id,tenant_id,workflow_definition_id,workflow_version,business_entity_type,business_entity_id,status,current_step_key,started_by,started_at,version,created_at,updated_at) "
                 + "VALUES (?, ?, ?, 1, 'TEST', ?, 'FAILED', null, ?, ?, 0, ?, ?)",
                 UUID.randomUUID(), tenantId, defId, UUID.randomUUID(), userId, now, now, now);
+
+        });
 
         var health = workflowSystemHealthService.getWorkflowHealth(tenantId);
         assertThat(health.get("status")).isEqualTo("DEGRADED");
@@ -83,6 +102,7 @@ class WorkflowSystemHealthIntegrationTest {
         var instId = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
         var userId = UUID.randomUUID();
+        inTenant(() -> {
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                 + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)", userId, tenantId, "wsh3@test", now, now);
         jdbc.update("INSERT INTO workflow_definitions (id,tenant_id,definition_family_id,code,name,description,module,version,status,trigger_type,created_by,version_lock,created_at,updated_at) "
@@ -96,6 +116,8 @@ class WorkflowSystemHealthIntegrationTest {
                 + "VALUES (?, ?, ?, NULL, ?, 'APPROVER', 'PENDING', ?, ?, 0, ?, ?)",
                 UUID.randomUUID(), tenantId, instId, userId, now,
                 java.sql.Timestamp.from(java.time.Instant.now().minusSeconds(3600)), now, now);
+
+        });
 
         var health = workflowSystemHealthService.getWorkflowHealth(tenantId);
         assertThat(health.get("status")).isEqualTo("DEGRADED");

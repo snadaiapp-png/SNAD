@@ -36,6 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class WorkflowR2ExternalPortalTest {
 
     private static JdbcTemplate jdbc;
+    private static com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private static TransactionTemplate tx;
     private static PlatformTransactionManager transactionManager;
     private static WorkflowExternalActionService actionService;
@@ -50,6 +51,11 @@ class WorkflowR2ExternalPortalTest {
         for (UUID tenantId : createdTenants) {
             WorkflowTenantFixtureSweeper.sweepTenant(jdbc, transactionManager, tenantId);
         }
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreRlsPolicy() {
+        com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
     }
 
     @BeforeAll
@@ -76,6 +82,7 @@ class WorkflowR2ExternalPortalTest {
 
         DataSource dataSource = new DriverManagerDataSource(url, user, pass);
         jdbc = new JdbcTemplate(dataSource);
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(jdbc);
         transactionManager = new DataSourceTransactionManager(dataSource);
         tx = new TransactionTemplate(transactionManager);
         WorkflowJourneyService journeyService = new WorkflowJourneyService(jdbc, new com.fasterxml.jackson.databind.ObjectMapper());
@@ -105,8 +112,7 @@ class WorkflowR2ExternalPortalTest {
     /** Tenant-scoped read (FORCE RLS - V20261029_1). */
     private <T> T inTenantScope(UUID tenantId, java.util.function.Supplier<T> body) {
         return tx.execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return body.get();
         });
     }
@@ -114,8 +120,7 @@ class WorkflowR2ExternalPortalTest {
     /** Void tenant-scoped block (FORCE RLS - V20261029_1). */
     private void scopedRun(UUID tenantId, Runnable body) {
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             body.run();
         });
     }
@@ -150,15 +155,13 @@ class WorkflowR2ExternalPortalTest {
         // block so they share the tx-bound connection. is_local=true (not false)
         // scopes the GUC to this transaction only — no session-level leak.
         tx.executeWithoutResult(status -> {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenant + "', true)");
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,"
                             + "created_at,updated_at) VALUES (?, ?, ?, 'R2 Portal', 'ACTIVE', 'dummy', ?, ?)",
                     user, tenant, "r2-portal-" + user.toString().substring(0, 8) + "@test", now, now);
         });
         var created = tx.execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenant.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             jdbc.update("""
                     INSERT INTO workflow_definitions (
                         id, tenant_id, definition_family_id, code, name, module, version, status,

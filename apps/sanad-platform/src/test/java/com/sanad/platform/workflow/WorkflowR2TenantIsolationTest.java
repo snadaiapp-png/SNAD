@@ -44,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class WorkflowR2TenantIsolationTest {
 
     private static JdbcTemplate jdbc;
+    private static com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private static TransactionTemplate tx;
     private static PlatformTransactionManager transactionManager;
     private static WorkflowNotificationService notifications;
@@ -59,6 +60,11 @@ class WorkflowR2TenantIsolationTest {
         for (UUID tenantId : createdTenants) {
             WorkflowTenantFixtureSweeper.sweepTenant(jdbc, transactionManager, tenantId);
         }
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreRlsPolicy() {
+        com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
     }
 
     @BeforeAll
@@ -85,6 +91,7 @@ class WorkflowR2TenantIsolationTest {
 
         DataSource dataSource = new DriverManagerDataSource(url, user, pass);
         jdbc = new JdbcTemplate(dataSource);
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(jdbc);
         transactionManager = new DataSourceTransactionManager(dataSource);
         tx = new TransactionTemplate(transactionManager);
         notifications = new WorkflowNotificationService(jdbc,
@@ -113,7 +120,7 @@ class WorkflowR2TenantIsolationTest {
         // FIXED: TransactionTemplate ensures set_config + INSERT on same connection,
         // is_local=true (transaction-scoped), parameterized SQL, no pool leakage.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenant.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                     + "VALUES (?, ?, ?, 'R2 Iso', 'ACTIVE', 'dummy', NOW(), NOW())",
                     user, tenant, "r2-iso-" + user.toString().substring(0, 8) + "@test");
@@ -127,7 +134,7 @@ class WorkflowR2TenantIsolationTest {
      * workflow_webhook_endpoints are FORCE RLS — V20261029_1). */
     private void seedInTenant(UUID tenantId, Runnable write) {
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             write.run();
         });
     }
@@ -135,7 +142,7 @@ class WorkflowR2TenantIsolationTest {
     /** Result-bearing tenant-scoped read (FORCE RLS - V20261029_1). */
     private <T> T readInTenant(UUID tenantId, java.util.function.Supplier<T> body) {
         return tx.execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return body.get();
         });
     }
@@ -143,7 +150,7 @@ class WorkflowR2TenantIsolationTest {
     /** Void tenant-scoped block (FORCE RLS - V20261029_1). */
     private void scopedRun(UUID tenantId, Runnable body) {
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             body.run();
         });
     }

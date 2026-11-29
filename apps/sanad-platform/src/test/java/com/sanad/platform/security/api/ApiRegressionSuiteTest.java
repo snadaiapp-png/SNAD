@@ -120,10 +120,7 @@ class ApiRegressionSuiteTest {
         // the repositories and JDBC inserts, satisfying FORCE ROW LEVEL SECURITY.
         TransactionTemplate tenantTransaction = new TransactionTemplate(transactionManager);
         tenantTransaction.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class,
-                    tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
 
             User user = new User(tenantId, testEmail, "Regression User", UserStatus.ACTIVE);
             user.setPasswordHash(passwordEncoder.encode(testPassword));
@@ -345,10 +342,7 @@ class ApiRegressionSuiteTest {
      */
     private long readSessionVersionAsTenant() {
         Long version = new TransactionTemplate(transactionManager).execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class,
-                    tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             return userRepository.findByTenantIdAndId(tenantId, userId)
                     .orElseThrow()
                     .getSessionVersion();

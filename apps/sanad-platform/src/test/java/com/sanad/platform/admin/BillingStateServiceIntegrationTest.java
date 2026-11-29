@@ -73,9 +73,7 @@ class BillingStateServiceIntegrationTest {
         // this transaction only — no session-level leak when the connection is returned
         // to HikariCP.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                             + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
                     UUID.randomUUID(), tenantId, "bs-" + tenantId.toString().substring(0, 8) + "@test", now, now);
@@ -94,9 +92,7 @@ class BillingStateServiceIntegrationTest {
         // same transaction-local GUC scope as the users insert above —
         // fail-closed predicate unchanged, not a bypass.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO tenant_subscriptions "
                             + "(id, tenant_id, plan_id, status, billing_cycle, seat_quantity, "
                             + " credit_balance_minor, started_at, current_period_start, current_period_end, "
@@ -307,9 +303,7 @@ class BillingStateServiceIntegrationTest {
      */
     private <T> T inTenant(UUID tenant, Supplier<T> action) {
         return tx.execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenant.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenant);
             return action.get();
         });
     }

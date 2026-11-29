@@ -39,6 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class WorkflowNotificationDedupRaceTest {
 
     private static JdbcTemplate jdbc;
+    private static com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private static TransactionTemplate tx;
     private static PlatformTransactionManager transactionManager;
     private static WorkflowNotificationService notifications;
@@ -50,8 +51,7 @@ class WorkflowNotificationDedupRaceTest {
     /** Tenant-scoped block (workflow_notification_intents is FORCE RLS — V20261029_1). */
     private <T> T inTenantScope(UUID tenantId, java.util.function.Supplier<T> body) {
         return tx.execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return body.get();
         });
     }
@@ -62,6 +62,11 @@ class WorkflowNotificationDedupRaceTest {
             WorkflowTenantFixtureSweeper.sweepTenant(jdbc, transactionManager, tenantId);
         }
         createdTenants.clear();
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreRlsPolicy() {
+        com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
     }
 
     @BeforeAll
@@ -94,6 +99,7 @@ class WorkflowNotificationDedupRaceTest {
 
         DataSource dataSource = new DriverManagerDataSource(url, user, pass);
         jdbc = new JdbcTemplate(dataSource);
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(jdbc);
         transactionManager = new DataSourceTransactionManager(dataSource);
         tx = new TransactionTemplate(transactionManager);
         notifications = new WorkflowNotificationService(jdbc,
@@ -117,7 +123,7 @@ class WorkflowNotificationDedupRaceTest {
         // the definition + instance seeds share the SAME transaction-local
         // tenant scope as the user seed.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenant.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                     + "VALUES (?, ?, ?, 'Dedup User', 'ACTIVE', 'dummy', ?, ?)",
                     user, tenant, "t15-dedup-" + user.toString().substring(0, 8) + "@test", now, now);

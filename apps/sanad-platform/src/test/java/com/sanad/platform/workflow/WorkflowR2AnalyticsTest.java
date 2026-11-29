@@ -41,6 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class WorkflowR2AnalyticsTest {
 
     private static JdbcTemplate jdbc;
+    private static com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private static TransactionTemplate tx;
     private static PlatformTransactionManager transactionManager;
     private static WorkflowNotificationService notifications;
@@ -83,6 +84,11 @@ class WorkflowR2AnalyticsTest {
         });
     }
 
+    @org.junit.jupiter.api.AfterAll
+    static void restoreRlsPolicy() {
+        com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+    }
+
     @BeforeAll
     static void setup() {
         String url = System.getenv().getOrDefault(
@@ -107,6 +113,7 @@ class WorkflowR2AnalyticsTest {
 
         DataSource dataSource = new DriverManagerDataSource(url, user, pass);
         jdbc = new JdbcTemplate(dataSource);
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(jdbc);
         transactionManager = new DataSourceTransactionManager(dataSource);
         tx = new TransactionTemplate(transactionManager);
         notifications = new WorkflowNotificationService(jdbc,
@@ -173,9 +180,7 @@ class WorkflowR2AnalyticsTest {
                 + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)", tenant, "R2An-" + tag,
                 "r2-an-" + tag + "-" + tenant.toString().substring(0, 8), now, now);
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenant.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             // public.users and hr_employees are both FORCE RLS (V20261011_3 + V20260905_5).
             // DriverManagerDataSource is NOT a pool — every jdbc.execute()/jdbc.update()
             // OUTSIDE a tx-bound context gets a fresh physical connection that is closed

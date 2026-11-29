@@ -147,9 +147,7 @@ class RevenueOversightIntegrationTest {
         // transaction-locally first (V20261029_1-era contract; predicate
         // unchanged — not a bypass).
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO crm_pipelines (id, tenant_id, name, currency_code, active, created_by, created_at, updated_at) "
                             + "VALUES (?, ?, 'Test Pipeline', 'SAR', TRUE, ?, ?, ?)",
                     pipelineId, tenantId, userId, now, now);
@@ -184,9 +182,7 @@ class RevenueOversightIntegrationTest {
         // transaction-locally first (V20261029_1-era contract; predicate
         // unchanged — not a bypass).
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO crm_pipelines (id, tenant_id, name, currency_code, active, created_by, created_at, updated_at) "
                             + "VALUES (?, ?, 'Test Pipeline 2', 'SAR', TRUE, ?, ?, ?)",
                     pipelineId, tenantId, userId, now, now);

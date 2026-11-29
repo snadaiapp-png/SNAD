@@ -87,9 +87,7 @@ class SalesQualificationBusinessProcessE2ETest {
      */
     private void purgeTenantBusinessRows(UUID tenantId) {
         seedTx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class,
-                    tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             // Child-first FK order; the tenant rows are recreated by seedIdentityAndCapabilities.
             for (String sql : new String[] {
                     "DELETE FROM crm_contact_relationship_history WHERE tenant_id = ?::uuid",
@@ -286,9 +284,7 @@ class SalesQualificationBusinessProcessE2ETest {
         // the pooled session last held (often ''), and ''::uuid raises inside
         // the policy. Run verification counts in a tenant-scoped transaction.
         Long value = seedTx.execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class,
-                    TENANT_A.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             return jdbc.queryForObject(sql, Long.class, arguments);
         });
         return value == null ? 0L : value;
@@ -309,9 +305,7 @@ class SalesQualificationBusinessProcessE2ETest {
         // whose GUC is set to the user's tenant (fail-closed policy satisfied,
         // no SecurityContextHolder bound, no RLS-handler guard state created).
         seedTx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?,?,?,?,'ACTIVE','dummy',?,?) ON CONFLICT DO NOTHING",
                     id, tenantId, email, "Business Process E2E User", ts, ts);
         });
@@ -322,9 +316,7 @@ class SalesQualificationBusinessProcessE2ETest {
         // roles is FORCE RLS (V20261029_1): bind the tenant GUC in the SAME
         // transaction as the identity-plane insert.
         seedTx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) VALUES (?,?,'ADMIN','Administrator','Business process E2E role','ACTIVE',?,?) ON CONFLICT DO NOTHING",
                     id, tenantId, ts, ts);
         });
@@ -334,9 +326,7 @@ class SalesQualificationBusinessProcessE2ETest {
         java.sql.Timestamp ts = java.sql.Timestamp.from(now);
         // user_role_assignments is FORCE RLS (V20261029_1): same-transaction GUC.
         seedTx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO user_role_assignments (id,tenant_id,user_id,role_id,organization_id,status,created_at,updated_at) VALUES (?,?,?,?,NULL,'ACTIVE',?,?) ON CONFLICT DO NOTHING",
                     UUID.randomUUID(), tenantId, userId, roleId, ts, ts);
         });
@@ -346,9 +336,7 @@ class SalesQualificationBusinessProcessE2ETest {
         java.sql.Timestamp ts = java.sql.Timestamp.from(now);
         // role_capabilities is FORCE RLS (V20261029_1): same-transaction GUC.
         seedTx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             List<UUID> capabilityIds = jdbc.queryForList(
                     "SELECT id FROM access_capabilities WHERE code LIKE 'CRM.%'", UUID.class);
             for (UUID capabilityId : capabilityIds) {

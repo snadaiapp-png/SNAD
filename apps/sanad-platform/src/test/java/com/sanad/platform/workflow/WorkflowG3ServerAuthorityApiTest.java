@@ -39,6 +39,7 @@ class WorkflowG3ServerAuthorityApiTest {
 
     @Autowired private MockMvc mockMvc;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private org.springframework.transaction.PlatformTransactionManager txManager;
 
     private UUID tenantId;
     private UUID userId;
@@ -53,7 +54,9 @@ class WorkflowG3ServerAuthorityApiTest {
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                         + "VALUES (?, 'G3 Test', ?, 'ACTIVE', ?, ?)",
                 tenantId, "g3-" + tenantId.toString().substring(0, 8), now, now);
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                         + "VALUES (?, ?, ?, 'G3 User', 'ACTIVE', 'dummy', ?, ?)",
                 userId, tenantId, "g3-" + userId.toString().substring(0, 8) + "@test", now, now);
@@ -68,6 +71,7 @@ class WorkflowG3ServerAuthorityApiTest {
                             + "VALUES (?, ?, ?, ?, ?)",
                     UUID.randomUUID(), tenantId, roleId, cap.get("id"), now);
         }
+        });
     }
 
     private void grantWorkflowEntitlement() {
@@ -93,6 +97,14 @@ class WorkflowG3ServerAuthorityApiTest {
                 """, UUID.randomUUID(), planId);
     }
 
+    private <T> T withTenant(java.util.function.Supplier<T> action) {
+        return new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
+                    return action.get();
+                });
+    }
+
     private Authentication auth() {
         var token = new UsernamePasswordAuthenticationToken(
                 userId.toString(), null, List.of(new SimpleGrantedAuthority("ROLE_ADMIN")));
@@ -110,23 +122,23 @@ class WorkflowG3ServerAuthorityApiTest {
                                 """))
                 .andExpect(status().isOk());
 
-        var definitionId = jdbc.queryForObject(
+        var definitionId = withTenant(() -> jdbc.queryForObject(
                 "SELECT id FROM workflow_definitions WHERE tenant_id = ? AND code = ?",
-                UUID.class, tenantId, "G3-Y2-DIRECT");
-        jdbc.update("UPDATE workflow_definitions SET engine_generation = 'Y2', publication_state = 'DRAFT' "
+                UUID.class, tenantId, "G3-Y2-DIRECT"));
+        withTenant(() -> jdbc.update("UPDATE workflow_definitions SET engine_generation = 'Y2', publication_state = 'DRAFT' "
                         + "WHERE tenant_id = ? AND id = ?",
-                tenantId, definitionId);
+                tenantId, definitionId));
 
         mockMvc.perform(post("/api/v1/workflows/definitions/" + definitionId + "/activate")
                         .with(authentication(auth())))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.message").value(org.hamcrest.Matchers.containsString("Y2")));
 
-        assertThat(jdbc.queryForObject(
+        assertThat(withTenant(() -> jdbc.queryForObject(
                 "SELECT status FROM workflow_definitions WHERE tenant_id = ? AND id = ?",
-                String.class, tenantId, definitionId)).isEqualTo("DRAFT");
-        assertThat(jdbc.queryForObject(
+                String.class, tenantId, definitionId))).isEqualTo("DRAFT");
+        assertThat(withTenant(() -> jdbc.queryForObject(
                 "SELECT engine_generation FROM workflow_definitions WHERE tenant_id = ? AND id = ?",
-                String.class, tenantId, definitionId)).isEqualTo("Y2");
+                String.class, tenantId, definitionId))).isEqualTo("Y2");
     }
 }

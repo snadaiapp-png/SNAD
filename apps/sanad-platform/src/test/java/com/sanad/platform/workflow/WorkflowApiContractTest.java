@@ -118,6 +118,7 @@ class WorkflowApiContractTest {
 
 
     private void grantSourceModuleEntitlement(String moduleCode) {
+        withSignedTenant(() -> {
         UUID planId = jdbc.queryForObject(
                 "SELECT plan_id FROM tenant_subscriptions WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 1",
                 UUID.class, tenantId);
@@ -127,6 +128,20 @@ class WorkflowApiContractTest {
                 SELECT ?, ?, id, true, NULL, NOW(), NOW()
                 FROM modules WHERE code = ?
                 """, UUID.randomUUID(), planId, moduleCode);
+        });
+    }
+
+    private void withSignedTenant(Runnable body) {
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    body.run();
+                });
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void clearFixtureIdentity() {
+        com.sanad.platform.crm.test.RlsTestSupport.clearSecurityContext();
     }
 
     private Authentication auth() {
@@ -325,6 +340,7 @@ class WorkflowApiContractTest {
         UUID endId = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
 
+        withSignedTenant(() -> {
         jdbc.update("""
                 INSERT INTO workflow_definitions (
                     id, tenant_id, definition_family_id, code, name, module, version, status,
@@ -357,6 +373,8 @@ class WorkflowApiContractTest {
                 """,
                 UUID.randomUUID(), tenantId, definitionId, startId, notifyId, now, now,
                 UUID.randomUUID(), tenantId, definitionId, notifyId, endId, now, now);
+
+        });
 
         mockMvc.perform(post("/api/v1/workflows/instances")
                         .with(authentication(auth()))

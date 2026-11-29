@@ -95,9 +95,7 @@ class ManagementEndToEndTest {
         // to HikariCP.
         for (var uid : List.of(userId, approverId)) {
             tx.executeWithoutResult(txStatus -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                                 + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
                         uid, tenantId, "e2e-" + uid.toString().substring(0, 8) + "@test", now, now);
@@ -108,9 +106,7 @@ class ManagementEndToEndTest {
         // GUC in the SAME transaction as the identity-plane inserts.
         var roleId = UUID.randomUUID();
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) "
                     + "VALUES (?, ?, 'ADMIN', 'Admin', 'Test', 'ACTIVE', ?, ?)",
                     roleId, tenantId, now, now);
@@ -317,9 +313,7 @@ class ManagementEndToEndTest {
         // UPDATE runs in autocommit, so bind the tenant GUC transaction-locally
         // first. Fail-closed predicate unchanged — not a bypass.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("UPDATE executive_decisions SET approval_due_at = NOW() - INTERVAL '1 day' "
                     + "WHERE id = ? AND tenant_id = ?", created.id(), tenantId);
         });

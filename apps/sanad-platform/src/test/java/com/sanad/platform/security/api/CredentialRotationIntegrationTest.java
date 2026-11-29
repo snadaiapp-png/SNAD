@@ -210,9 +210,7 @@ class CredentialRotationIntegrationTest {
         // is unchanged.
         TransactionTemplate seedTx = (tx != null) ? tx : new TransactionTemplate(transactionManager);
         seedTx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("""
                     INSERT INTO tenant_subscriptions (id, tenant_id, plan_id, status,
                                                       billing_cycle, seat_quantity, credit_balance_minor,

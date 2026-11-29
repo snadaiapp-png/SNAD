@@ -510,9 +510,7 @@ class TokenRevocationIntegrationTest {
         // user save in setUp). Not a bypass: the policy predicate is unchanged.
         new org.springframework.transaction.support.TransactionTemplate(transactionManager)
                 .executeWithoutResult(txStatus -> {
-                    jdbc.queryForObject(
-                            "SELECT set_config('app.tenant_id', ?, true)",
-                            String.class, tenantId.toString());
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                     jdbc.update("""
                             INSERT INTO tenant_subscriptions (id, tenant_id, plan_id, status,
                                                               billing_cycle, seat_quantity, credit_balance_minor,

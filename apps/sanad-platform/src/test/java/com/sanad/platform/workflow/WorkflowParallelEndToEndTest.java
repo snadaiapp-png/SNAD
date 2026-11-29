@@ -389,8 +389,7 @@ class WorkflowParallelEndToEndTest {
     /** Tenant-scoped graph advance for no-ambient-tx (NOT_SUPPORTED) paths. */
     private void scopedAdvance(UUID tenant, UUID instance, String action, UUID actor) {
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenant.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenant);
             graph.advance(tenant, instance, action, actor);
         });
     }
