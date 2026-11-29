@@ -183,6 +183,10 @@ jobs:
           java-version: '17'
           cache: maven
 
+      - name: Configure verified Maven Central transport
+        shell: bash
+        run: bash scripts/ci/prepare-maven-central.sh
+
       - name: Set up host-native k6
         uses: grafana/setup-k6-action@v1
         with:
@@ -419,6 +423,10 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
+
+      - name: Configure verified Maven Central transport
+        shell: bash
+        run: bash scripts/ci/prepare-maven-central.sh
 
       - name: Set up host-native k6
         uses: grafana/setup-k6-action@v1

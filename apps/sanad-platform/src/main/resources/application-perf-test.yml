@@ -67,13 +67,13 @@ sanad:
     # Tests invoke the import worker explicitly to avoid scheduler races.
     import-worker-enabled: false
     custom-field-encryption-key: ${CRM_CUSTOM_FIELD_ENCRYPTION_KEY:}
-  # RLS is intentionally left disabled for the perf-test profile: the
-  # benchmark exercises throughput, not tenant isolation, and the
-  # sanad_perf role owns the migrated tables (FORCE RLS does not apply to
-  # the table owner). All RLS acceptance lives in the PostgreSQL Direct
-  # Maven test suite and the pg-acceptance profile.
+# Signed RLS remains enforced for the perf-test profile. The previously
+# documented sanad.rls.enabled property was ignored: the security component
+# and DataSource post-processor both read snad.rls.enabled. FORCE RLS also
+# applies to table owners, so benchmark startup must not rely on an exemption.
+snad:
   rls:
-    enabled: false
+    enabled: true
 
 logging:
   level:
