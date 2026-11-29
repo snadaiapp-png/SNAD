@@ -193,9 +193,13 @@ class WorkflowSlaSchedulerTest {
         assertThat(auditCount).isLessThanOrEqualTo(2); // START + ASSIGN
 
         // Verify approval status is still PENDING (monitoring is read-only)
-        var approvalStatus = jdbc.queryForObject(
-                "SELECT status FROM workflow_approval_requests WHERE id = ?",
-                String.class, approval.id());
+        var approvalStatus = new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
+                    return jdbc.queryForObject(
+                            "SELECT status FROM workflow_approval_requests WHERE id = ?",
+                            String.class, approval.id());
+                });
         assertThat(approvalStatus).isEqualTo("PENDING");
     }
 
@@ -225,15 +229,19 @@ class WorkflowSlaSchedulerTest {
                 null, firstStep.requiredRole());
         // Use the JDBC layer to insert an IN_PROGRESS step_instance with a past due_at
         var stepId = UUID.randomUUID();
-        jdbc.update("INSERT INTO workflow_step_instances "
-                + "(id, tenant_id, workflow_instance_id, workflow_step_id, step_key, status, "
-                + "started_at, due_at, attempt_count, version, created_at, updated_at) "
-                + "VALUES (?, ?, ?, ?, ?, 'IN_PROGRESS', ?, ?, 0, 0, ?, ?)",
-                stepId, tenantA, savedInstance.id(), firstStep.id(), firstStep.stepKey(),
-                java.sql.Timestamp.from(Instant.now().minus(3, ChronoUnit.HOURS)),
-                java.sql.Timestamp.from(Instant.now().minus(2, ChronoUnit.HOURS)),
-                java.sql.Timestamp.from(Instant.now()),
-                java.sql.Timestamp.from(Instant.now()));
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
+                    jdbc.update("INSERT INTO workflow_step_instances "
+                            + "(id, tenant_id, workflow_instance_id, workflow_step_id, step_key, status, "
+                            + "started_at, due_at, attempt_count, version, created_at, updated_at) "
+                            + "VALUES (?, ?, ?, ?, ?, 'IN_PROGRESS', ?, ?, 0, 0, ?, ?)",
+                            stepId, tenantA, savedInstance.id(), firstStep.id(), firstStep.stepKey(),
+                            java.sql.Timestamp.from(Instant.now().minus(3, ChronoUnit.HOURS)),
+                            java.sql.Timestamp.from(Instant.now().minus(2, ChronoUnit.HOURS)),
+                            java.sql.Timestamp.from(Instant.now()),
+                            java.sql.Timestamp.from(Instant.now()));
+                });
 
         var result = runScheduler();
         assertThat(result.totalBreaches()).isGreaterThanOrEqualTo(1); // 1 step breach
@@ -361,9 +369,13 @@ class WorkflowSlaSchedulerTest {
         assertThat(result.totalBreaches()).isEqualTo(1);
 
         // Verify tenantA still has its data intact (scheduler didn't corrupt state)
-        var tenantApprovals = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM workflow_approval_requests WHERE tenant_id = ?",
-                Integer.class, tenantA);
+        var tenantApprovals = new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
+                    return jdbc.queryForObject(
+                            "SELECT COUNT(*) FROM workflow_approval_requests WHERE tenant_id = ?",
+                            Integer.class, tenantA);
+                });
         assertThat(tenantApprovals).isEqualTo(1);
     }
 
