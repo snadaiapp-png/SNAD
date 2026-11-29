@@ -101,18 +101,14 @@ class SecurityNegativeManagementTest {
         // to HikariCP. Two users (userA + approverA) in tenantA; userB in tenantB.
         for (var uid : List.of(userA, approverA)) {
             tx.executeWithoutResult(txStatus -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantA.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantA);
                 jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                                 + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
                         uid, tenantA, "sec-" + uid.toString().substring(0, 8) + "@test", now, now);
             });
         }
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantB.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, tenantB);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                             + "VALUES (?, ?, ?, 'User B', 'ACTIVE', 'dummy', ?, ?)",
                     userB, tenantB, "sec-" + userB.toString().substring(0, 8) + "@test", now, now);
@@ -125,9 +121,7 @@ class SecurityNegativeManagementTest {
             var uid = tid == tenantA ? userA : userB;
             var roleId = UUID.randomUUID();
             tx.executeWithoutResult(txStatus -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tid.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tid);
                 jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) "
                         + "VALUES (?, ?, 'ADMIN', 'Admin', 'Test', 'ACTIVE', ?, ?)",
                         roleId, tid, now, now);
