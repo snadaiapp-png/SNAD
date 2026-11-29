@@ -112,7 +112,8 @@ class HrOutboxDeliveryIntegrationTest {
             ps.setString(3, "ws4t6-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(tenantId);
+        // Every tenant-data operation below opens its own signed transaction;
+        // a raw session GUC is never trusted as tenant authorization.
 
         workerClass = Class.forName(OUTBOX_WORKER);
         consumerClass = Class.forName(OUTBOX_CONSUMER);
@@ -189,12 +190,10 @@ class HrOutboxDeliveryIntegrationTest {
         AtomicReference<Boolean> springTxActiveDuringDispatch = new AtomicReference<>();
         Consumer<Connection> inspector = second -> {
             try {
-                // The inspector connection is a plain RLS-subject session — set the
-                // tenant GUC so its SELECT can observe the claimed row.
-                try (PreparedStatement g = second.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-                    g.setString(1, tenantId.toString());
-                    g.execute();
-                }
+                // Independent inspector binds its own signed tenant context — set the
+                // so its query proves committed claim visibility.
+                second.setAutoCommit(false);
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(second, tenantId);
                 ResultSet rs = second.createStatement().executeQuery(
                         "SELECT status, claimed_by FROM hr_domain_event_outbox WHERE event_id = '" + eventId + "'");
                 rs.next();
@@ -523,24 +522,49 @@ class HrOutboxDeliveryIntegrationTest {
         return auditId;
     }
 
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString());
-            ps.execute();
+    private void beginSignedTenantTransaction(Connection c) throws Exception {
+        if (!c.getAutoCommit()) {
+            throw new IllegalStateException("Fixture operations require a fresh JDBC transaction");
         }
+        c.setAutoCommit(false);
+        com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(c, tenantId);
     }
 
     private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
+        try {
+            beginSignedTenantTransaction(connection);
+            String value;
+            try (PreparedStatement ps = connection.prepareStatement(sql);
+                 ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw new AssertionError("Signed tenant query returned no result: " + sql);
+                }
+                value = rs.getString(1);
+            }
+            connection.commit();
+            return value;
+        } catch (Exception | AssertionError e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 
     private void executeUpdate(String sql, SqlBinder binder) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            if (binder != null) binder.bind(ps);
-            ps.executeUpdate();
+        try {
+            beginSignedTenantTransaction(connection);
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                if (binder != null) binder.bind(ps);
+                ps.executeUpdate();
+            }
+            // The worker uses another connection: fixture data must be committed.
+            connection.commit();
+        } catch (Exception e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 
