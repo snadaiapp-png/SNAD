@@ -131,6 +131,7 @@ class HrOutboxDeliveryIntegrationTest {
                 connection.close();
             }
         } finally {
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
             com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
         }
     }
@@ -547,7 +548,11 @@ class HrOutboxDeliveryIntegrationTest {
             connection.rollback();
             throw e;
         } finally {
-            connection.setAutoCommit(true);
+            try {
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 
@@ -564,7 +569,11 @@ class HrOutboxDeliveryIntegrationTest {
             connection.rollback();
             throw e;
         } finally {
-            connection.setAutoCommit(true);
+            try {
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 

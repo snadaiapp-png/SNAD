@@ -41,7 +41,11 @@ class DenyDominancePostgresTest {
 
     @AfterEach
     void restoreSignedRlsPolicy() {
-        com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        try {
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+        } finally {
+            com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     private static final String SOURCE_URL=System.getenv().getOrDefault("SPRING_DATASOURCE_URL","jdbc:postgresql://localhost:5432/sanad");
