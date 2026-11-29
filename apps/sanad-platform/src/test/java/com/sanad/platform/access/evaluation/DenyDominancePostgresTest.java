@@ -17,6 +17,7 @@ import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -36,6 +37,13 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class DenyDominancePostgresTest {
+    private com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
+
+    @AfterEach
+    void restoreSignedRlsPolicy() {
+        com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+    }
+
     private static final String SOURCE_URL=System.getenv().getOrDefault("SPRING_DATASOURCE_URL","jdbc:postgresql://localhost:5432/sanad");
     private static final String USER=System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME","sanad");
     private static final String PASSWORD=System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD","");
@@ -101,7 +109,15 @@ class DenyDominancePostgresTest {
 
     private static void migrate(){Flyway f=Flyway.configure().dataSource(isolatedUrl(),USER,PASSWORD).locations("classpath:db/migration", "classpath:db/vendor/postgresql").cleanDisabled(false).validateOnMigrate(true).load();f.clean();f.migrate();f.validate();}
     private static String isolatedUrl(){return MigrationTestSchemaSupport.getIsolatedJdbcUrl(SOURCE_URL);}
-    private static void setTenant(Connection c,UUID tenant)throws SQLException{try(PreparedStatement p=c.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")){p.setString(1,tenant.toString());p.executeQuery();}}
+    private void setTenant(Connection c, UUID tenant) throws SQLException {
+        // After V20261124_2 raw app.tenant_id is deliberately untrusted.
+        // The test must authenticate its tenant before asserting the DENY CHECK
+        // contract; no policy bypass or session-level GUC is permitted.
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(
+                new JdbcTemplate(new SingleConnectionDataSource(c, true)));
+        c.setAutoCommit(false);
+        com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(c, tenant);
+    }
     private static UUID firstUuid(Connection c,String sql)throws SQLException{try(PreparedStatement p=c.prepareStatement(sql);ResultSet r=p.executeQuery()){assertThat(r.next()).isTrue();return r.getObject(1,UUID.class);}}
     private static CapabilityFixture firstCapability(Connection c)throws SQLException{try(PreparedStatement p=c.prepareStatement("SELECT id, code FROM access_capabilities WHERE status='ACTIVE' ORDER BY code LIMIT 1");ResultSet r=p.executeQuery()){assertThat(r.next()).isTrue();return new CapabilityFixture(r.getObject(1,UUID.class),r.getString(2));}}
     private static void insertOverride(Connection c,UUID tenant,UUID user,UUID capability,String effect,String scope,UUID ref)throws SQLException{try(PreparedStatement p=c.prepareStatement("INSERT INTO user_permission_overrides (id,tenant_id,user_id,capability_id,effect,scope_type,scope_reference,reason,created_by) VALUES (?,?,?,?,?,?,?,?,?)")){p.setObject(1,UUID.randomUUID());p.setObject(2,tenant);p.setObject(3,user);p.setObject(4,capability);p.setString(5,effect);p.setString(6,scope);p.setObject(7,ref);p.setString(8,"deny dominance postgres proof");p.setObject(9,UUID.randomUUID());p.executeUpdate();}}
