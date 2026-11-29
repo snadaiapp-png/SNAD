@@ -222,8 +222,16 @@ class WorkflowAisafetySlaTest {
         decisionService.submit(tenantId, created.id(), userId);
 
         // Override approval_due_at to be in the past (simulate SLA breach)
-        jdbc.update("UPDATE executive_decisions SET approval_due_at = NOW() - INTERVAL '1 day' "
-                + "WHERE id = ? AND tenant_id = ?", created.id(), tenantId);
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
+                    int updated = jdbc.update(
+                            "UPDATE executive_decisions SET approval_due_at = NOW() - INTERVAL '1 day' "
+                                    + "WHERE id = ? AND tenant_id = ?", created.id(), tenantId);
+                    org.assertj.core.api.Assertions.assertThat(updated)
+                            .as("SLA test must update its own persisted decision")
+                            .isEqualTo(1);
+                });
 
         // Run SLA monitoring
         int alerts = slaMonitoringService.checkDecisionApprovalSla(tenantId);
