@@ -29,6 +29,10 @@ jobs:
           java-version: '21'
           cache: maven
 
+      - name: Configure verified Maven Central transport
+        shell: bash
+        run: bash scripts/ci/prepare-maven-central.sh
+
       - name: Assert payroll adapter has no direct source SQL
         shell: bash
         run: |

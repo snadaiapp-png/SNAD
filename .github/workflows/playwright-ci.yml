@@ -820,6 +820,10 @@ jobs:
           java-version: '21'
           cache: maven
 
+      - name: Configure verified Maven Central transport
+        shell: bash
+        run: bash scripts/ci/prepare-maven-central.sh
+
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
