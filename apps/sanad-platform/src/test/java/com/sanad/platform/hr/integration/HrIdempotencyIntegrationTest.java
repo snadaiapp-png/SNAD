@@ -4,10 +4,12 @@ import com.sanad.platform.idempotency.IdempotencyBeginResult;
 import com.sanad.platform.idempotency.RequestIdempotencyService;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import java.sql.Connection;
@@ -43,6 +45,7 @@ class HrIdempotencyIntegrationTest {
     private Connection connection;
     private UUID tenantId;
     private UUID principalId;
+    private com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -84,7 +87,22 @@ class HrIdempotencyIntegrationTest {
             ps.setString(3, "ws4t3i-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(tenantId);
+        // Signed RLS contract (V20261124_2 + G1-i strict gate): no Spring context
+        // exists in this PostgreSQL-Direct fixture, so the documented disposable
+        // signing policy is installed explicitly and restored after each test;
+        // every tenant-data statement below opens its own signed transaction.
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(
+                new JdbcTemplate(ds));
+    }
+
+    @AfterEach
+    void restoreSignedRlsFixture() throws Exception {
+        try {
+            if (connection != null && !connection.isClosed()) connection.close();
+        } finally {
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== RLS FAIL-CLOSED INVENTORY ====================
@@ -147,7 +165,6 @@ class HrIdempotencyIntegrationTest {
 
         // Same key, different tenant → distinct record.
         insertIdempotencyRecord(tenantId, principalId, "HRM.OP", "shared-key", repeat('a'), 200, null);
-        setTenant(tenantB);
         insertIdempotencyRecord(tenantB, principalId, "HRM.OP", "shared-key", repeat('a'), 200, null);
 
         // Same key, different principal → distinct record.
@@ -156,10 +173,9 @@ class HrIdempotencyIntegrationTest {
         // Same key, different operation → distinct record.
         insertIdempotencyRecord(tenantB, principalId, "HRM.OTHER.OP", "shared-key", repeat('a'), 200, null);
 
-        // Under tenant B's context, RLS hides tenant A's record: exactly 3 visible.
-        assertThat(queryScalar("SELECT COUNT(*)::text FROM hr_idempotency_records")).isEqualTo("3");
-        setTenant(tenantId);
-        // Under tenant A's context, only tenant A's record is visible.
+        // Under tenant B's signed scope, RLS hides tenant A's record: exactly 3 visible.
+        assertThat(queryScalarAs(tenantB, "SELECT COUNT(*)::text FROM hr_idempotency_records")).isEqualTo("3");
+        // Under tenant A's signed scope, only tenant A's record is visible.
         assertThat(queryScalar("SELECT COUNT(*)::text FROM hr_idempotency_records")).isEqualTo("1");
     }
 
@@ -194,7 +210,7 @@ class HrIdempotencyIntegrationTest {
     @Test
     void hrManagedLifecycleIsExplicitlyDistinguishable() throws Exception {
         UUID userId = UUID.randomUUID();
-        executeUpdate("INSERT INTO hr_iam_access_bindings (tenant_id, person_id, user_id, access_mode) " +
+        executeUpdate(tenantId, "INSERT INTO hr_iam_access_bindings (tenant_id, person_id, user_id, access_mode) " +
                         "VALUES (?,?,?, 'HR_MANAGED')",
                 ps -> {
                     ps.setObject(1, tenantId);
@@ -204,7 +220,7 @@ class HrIdempotencyIntegrationTest {
 
         // Unrelated IAM access must NOT default to HR-managed.
         UUID unmanagedUserId = UUID.randomUUID();
-        executeUpdate("INSERT INTO hr_iam_access_bindings (tenant_id, person_id, user_id) VALUES (?,?,?)",
+        executeUpdate(tenantId, "INSERT INTO hr_iam_access_bindings (tenant_id, person_id, user_id) VALUES (?,?,?)",
                 ps -> {
                     ps.setObject(1, tenantId);
                     ps.setObject(2, UUID.randomUUID());
@@ -217,7 +233,7 @@ class HrIdempotencyIntegrationTest {
                 .isEqualTo("HR_MANAGED");
 
         // Unknown access modes are rejected.
-        assertThatThrownBy(() -> executeUpdate(
+        assertThatThrownBy(() -> executeUpdate(tenantId,
                 "INSERT INTO hr_iam_access_bindings (tenant_id, person_id, user_id, access_mode) VALUES (?,?,?, 'SOMETING_ELSE')",
                 ps -> {
                     ps.setObject(1, tenantId);
@@ -231,7 +247,8 @@ class HrIdempotencyIntegrationTest {
 
     private void insertIdempotencyRecord(UUID ownerTenant, UUID principal, String operation, String key,
                                          String fingerprint, int responseStatus, String responseBody) throws Exception {
-        executeUpdate("INSERT INTO hr_idempotency_records (tenant_id, principal_id, operation_code, idempotency_key, " +
+        executeUpdate(ownerTenant,
+                "INSERT INTO hr_idempotency_records (tenant_id, principal_id, operation_code, idempotency_key, " +
                         "request_fingerprint, response_status, response_body) VALUES (?,?,?,?,?,?,?::jsonb)",
                 ps -> {
                     ps.setObject(1, ownerTenant);
@@ -246,7 +263,8 @@ class HrIdempotencyIntegrationTest {
 
     private void insertIdempotencyRecordWithExpiry(UUID ownerTenant, UUID principal, String operation, String key,
                                                    String fingerprint, java.time.OffsetDateTime expiresAt) throws Exception {
-        executeUpdate("INSERT INTO hr_idempotency_records (tenant_id, principal_id, operation_code, idempotency_key, " +
+        executeUpdate(ownerTenant,
+                "INSERT INTO hr_idempotency_records (tenant_id, principal_id, operation_code, idempotency_key, " +
                         "request_fingerprint, expires_at) VALUES (?,?,?,?,?,?)",
                 ps -> {
                     ps.setObject(1, ownerTenant);
@@ -265,19 +283,30 @@ class HrIdempotencyIntegrationTest {
      */
     private int conditionalUpsertIdempotency(UUID ownerTenant, UUID principal, String operation, String key,
                                              String fingerprint, int responseStatus) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "INSERT INTO hr_idempotency_records (tenant_id, principal_id, operation_code, idempotency_key, " +
-                        "request_fingerprint, response_status) VALUES (?,?,?,?,?,?) " +
-                        "ON CONFLICT (tenant_id, principal_id, operation_code, idempotency_key) DO UPDATE " +
-                        "SET response_status = EXCLUDED.response_status " +
-                        "WHERE hr_idempotency_records.request_fingerprint = EXCLUDED.request_fingerprint")) {
-            ps.setObject(1, ownerTenant);
-            ps.setObject(2, principal);
-            ps.setString(3, operation);
-            ps.setString(4, key);
-            ps.setString(5, fingerprint);
-            ps.setInt(6, responseStatus);
-            return ps.executeUpdate();
+        try {
+            connection.setAutoCommit(false);
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(connection, ownerTenant);
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO hr_idempotency_records (tenant_id, principal_id, operation_code, idempotency_key, " +
+                            "request_fingerprint, response_status) VALUES (?,?,?,?,?,?) " +
+                            "ON CONFLICT (tenant_id, principal_id, operation_code, idempotency_key) DO UPDATE " +
+                            "SET response_status = EXCLUDED.response_status " +
+                            "WHERE hr_idempotency_records.request_fingerprint = EXCLUDED.request_fingerprint")) {
+                ps.setObject(1, ownerTenant);
+                ps.setObject(2, principal);
+                ps.setString(3, operation);
+                ps.setString(4, key);
+                ps.setString(5, fingerprint);
+                ps.setInt(6, responseStatus);
+                return ps.executeUpdate();
+            }
+        } finally {
+            try {
+                connection.commit();
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 
@@ -288,24 +317,13 @@ class HrIdempotencyIntegrationTest {
 
     private RequestIdempotencyService newService() throws Exception {
         Class<?> svc = Class.forName(IDEMPOTENCY_SERVICE);
-        // Production wires the RLS-wrapped platform DataSource (tenant GUC is
-        // applied automatically); the test mirrors that contract with an
-        // explicit tenant-scoped DataSource proxy.
-        javax.sql.DataSource scoped = (javax.sql.DataSource) java.lang.reflect.Proxy.newProxyInstance(
-                javax.sql.DataSource.class.getClassLoader(), new Class[]{javax.sql.DataSource.class},
-                (proxy, method, args) -> {
-                    if ("getConnection".equals(method.getName())) {
-                        Connection c = (Connection) method.invoke(serviceDataSource, args);
-                        try (PreparedStatement ps = c.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-                            ps.setString(1, tenantId.toString());
-                            ps.execute();
-                        }
-                        return c;
-                    }
-                    return method.invoke(serviceDataSource, args);
-                });
+        // Signed RLS contract: the production service binds the signed tenant
+        // scope itself (TenantSignedConnectionBinder on each connection it
+        // opens). The former test-side DataSource proxy that pre-wrote the raw
+        // app.tenant_id GUC is deleted — the raw GUC is untrusted and the
+        // pool-hijack pattern is prohibited.
         return (RequestIdempotencyService) svc.getDeclaredConstructor(javax.sql.DataSource.class)
-                .newInstance(scoped);
+                .newInstance(serviceDataSource);
     }
 
     @Test
@@ -353,7 +371,7 @@ class HrIdempotencyIntegrationTest {
         RequestIdempotencyService service = newService();
         IdempotencyBeginResult begin = service.begin(tenantId, principalId, "HRM.EMPLOYEE.HIRE", "key-expired", "e".repeat(64));
         service.complete(begin.operationId(), 200, "{}");
-        executeUpdate("UPDATE hr_idempotency_records SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ?",
+        executeUpdate(tenantId, "UPDATE hr_idempotency_records SET expires_at = NOW() - INTERVAL '1 second' WHERE id = ?",
                 ps -> ps.setObject(1, begin.operationId()));
 
         IdempotencyBeginResult fresh = service.begin(tenantId, principalId, "HRM.EMPLOYEE.HIRE", "key-expired", "f".repeat(64));
@@ -408,27 +426,60 @@ class HrIdempotencyIntegrationTest {
         return new String(chars);
     }
 
+    /**
+     * Signed RLS contract: the raw {@code set_config('app.tenant_id')} fixture
+     * GUC is untrusted after V20261124_2. Tenant-data statements authenticate
+     * the fixture tenant through the production HMAC binding protocol
+     * (app_bind_tenant_ctx) in short explicit transactions instead.
+     */
+
+    /** Signed read scoped to the fixture tenant. */
     private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
+        return queryScalarAs(tenantId, sql);
+    }
+
+    /** Signed read scoped to an explicit fixture tenant (trusted re-scope). */
+    private String queryScalarAs(UUID actingTenant, String sql) throws Exception {
+        try {
+            connection.setAutoCommit(false);
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(connection, actingTenant);
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        } finally {
+            try {
+                connection.rollback();
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 
-    private void executeUpdate(String sql, SqlBinder binder) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            if (binder != null) binder.bind(ps);
-            ps.executeUpdate();
+    /** Signed short transaction for the acting tenant's own writes. */
+    private void executeUpdate(UUID actingTenant, String sql, SqlBinder binder) throws Exception {
+        try {
+            connection.setAutoCommit(false);
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(connection, actingTenant);
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                if (binder != null) binder.bind(ps);
+                ps.executeUpdate();
+            }
+            connection.commit();
+        } catch (Exception e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            try {
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 
     private interface SqlBinder {
         void bind(PreparedStatement ps) throws Exception;
-    }
-
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString()); ps.execute();
-        }
     }
 }

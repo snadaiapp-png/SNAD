@@ -5,6 +5,9 @@ import com.sanad.platform.hr.assignment.domain.AssignmentType;
 import com.sanad.platform.hr.assignment.domain.HrAssignment;
 import com.sanad.platform.hr.assignment.domain.OccupancyMode;
 import com.sanad.platform.hr.assignment.infrastructure.JdbcHrAssignmentRepository;
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -41,6 +44,7 @@ class HrAssignmentTemporalConstraintTest {
 
     private JdbcHrAssignmentRepository repository;
     private HrAssignmentService assignmentService;
+    private TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -66,16 +70,31 @@ class HrAssignmentTemporalConstraintTest {
         conn.setAutoCommit(true);
         repository = new JdbcHrAssignmentRepository(dataSource);
         assignmentService = new HrAssignmentService(repository);
+        // Signed RLS contract (V20261124_2 + G1 strict gate): PostgreSQL-Direct
+        // tests run without a Spring container, so the disposable signed
+        // fixture policy is installed here (P6). The production repository
+        // path binds its own transactions via TenantSignedConnectionBinder and
+        // the fixture seeding statements below bind the same protocol.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
     }
 
     @AfterEach
     void cleanup() throws Exception {
-        if (conn != null && !conn.isClosed()) conn.close();
+        try {
+            if (conn != null && !conn.isClosed()) conn.close();
+        } finally {
+            // Signed RLS contract: manually managed connections MUST clear the
+            // thread-scoped marker; restore the prior runtime policy.
+            TenantSignedConnectionBinder.clearThreadBinding();
+            PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== FIXTURE HELPERS ====================
 
     private void seedTenant(UUID tenantId) throws Exception {
+        // tenants has no RLS; the autocommit statement is allowed unbound.
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) VALUES (?, 'Test', ?, 'ACTIVE', NOW(), NOW())")) {
             ps.setObject(1, tenantId);
@@ -84,82 +103,117 @@ class HrAssignmentTemporalConstraintTest {
         }
     }
 
+    /** One tenant-scoped block (signed RLS contract — V20261124_2). */
+    private interface ScopeBlock {
+        void run() throws Exception;
+    }
+
+    /**
+     * Execute the block inside ONE signed-bound explicit transaction on the
+     * fixture connection. The V20261124_2 policies consume the HMAC-validated
+     * context (app_bind_tenant_ctx / app_tenant_ctx_text); a raw session GUC
+     * is no longer trusted. The connection stays unbound between scopes.
+     */
+    private void inTenantScope(UUID tenantId, ScopeBlock block) throws Exception {
+        boolean previousAutoCommit = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(conn, tenantId);
+            block.run();
+            conn.commit();
+        } catch (Throwable failure) {
+            try {
+                conn.rollback();
+            } catch (Exception suppressed) {
+                failure.addSuppressed(suppressed);
+            }
+            throw failure;
+        } finally {
+            conn.setAutoCommit(previousAutoCommit);
+            TenantSignedConnectionBinder.clearThreadBinding();
+        }
+    }
+
     private UUID seedOrganization(UUID tenantId) throws Exception {
         UUID orgId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) VALUES (?, ?, 'Test Org ' || substring(md5(random()::text), 1, 8), 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, orgId);
-            ps.setObject(2, tenantId);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) VALUES (?, ?, 'Test Org ' || substring(md5(random()::text), 1, 8), 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, orgId);
+                ps.setObject(2, tenantId);
+                ps.executeUpdate();
+            }
+        });
         return orgId;
     }
 
     private UUID seedLegalEntity(UUID tenantId, String code) throws Exception {
         UUID leId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, leId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, code);
-            ps.setString(4, "Test LE " + code);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, leId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, code);
+                ps.setString(4, "Test LE " + code);
+                ps.executeUpdate();
+            }
+        });
         return leId;
     }
 
     private UUID seedPerson(UUID tenantId, String first, String last) throws Exception {
         UUID personId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_people (id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
-                "VALUES (?, ?, NULL, ?, ?, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, personId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, first);
-            ps.setString(4, last);
-            ps.setString(5, first + " " + last);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_people (id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
+                    "VALUES (?, ?, NULL, ?, ?, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, personId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, first);
+                ps.setString(4, last);
+                ps.setString(5, first + " " + last);
+                ps.executeUpdate();
+            }
+        });
         return personId;
     }
 
     private UUID seedEmployment(UUID tenantId, UUID personId, UUID legalEntityId, String empNum) throws Exception {
         UUID empId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employees (id, tenant_id, person_id, legal_entity_id, employee_number, " +
-                "first_name, last_name, display_name, employment_type, status, hire_date, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, 0, NOW(), NOW())")) {
-            ps.setObject(1, empId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, personId);
-            ps.setObject(4, legalEntityId);
-            ps.setString(5, empNum);
-            ps.setString(6, "Test");
-            ps.setString(7, "Employee");
-            ps.setString(8, "Test Employee");
-            ps.setString(9, "2026-01-01");
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employees (id, tenant_id, person_id, legal_entity_id, employee_number, " +
+                    "first_name, last_name, display_name, employment_type, status, hire_date, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, 0, NOW(), NOW())")) {
+                ps.setObject(1, empId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, personId);
+                ps.setObject(4, legalEntityId);
+                ps.setString(5, empNum);
+                ps.setString(6, "Test");
+                ps.setString(7, "Employee");
+                ps.setString(8, "Test Employee");
+                ps.setString(9, "2026-01-01");
+                ps.executeUpdate();
+            }
+        });
         return empId;
     }
 
     private UUID seedLegacyPosition(UUID tenantId) throws Exception {
         UUID posId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_positions (id, tenant_id, title, code, status, created_at, updated_at) VALUES (?, ?, 'Test Pos', ?, 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, posId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, "POS-" + posId.toString().substring(0, 8));
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_positions (id, tenant_id, title, code, status, created_at, updated_at) VALUES (?, ?, 'Test Pos', ?, 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, posId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, "POS-" + posId.toString().substring(0, 8));
+                ps.executeUpdate();
+            }
+        });
         return posId;
-    }
-
-    private void setTenant(UUID tenantId) throws Exception {
-        try (Statement s = conn.createStatement()) {
-            s.execute("SET app.tenant_id = '" + tenantId + "'");
-        }
     }
 
     private static final LocalDate D1 = LocalDate.of(2026, 1, 1);
@@ -175,7 +229,6 @@ class HrAssignmentTemporalConstraintTest {
     void assignment_persistedWithCorrectFields() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-A");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -202,7 +255,6 @@ class HrAssignmentTemporalConstraintTest {
     void assignment_linkedToEmployment() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-B");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -225,7 +277,6 @@ class HrAssignmentTemporalConstraintTest {
     void primaryOverlap_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-C");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -253,7 +304,6 @@ class HrAssignmentTemporalConstraintTest {
     void primaryAdjacentPeriods_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-D");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -280,7 +330,6 @@ class HrAssignmentTemporalConstraintTest {
     void positionOccupyingOverlap_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-E");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -312,7 +361,6 @@ class HrAssignmentTemporalConstraintTest {
     void positionAdjacentOccupancy_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-F");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -343,7 +391,6 @@ class HrAssignmentTemporalConstraintTest {
     void nonOccupying_doesNotConsumeSeat() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-G");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -375,7 +422,6 @@ class HrAssignmentTemporalConstraintTest {
     void allocation_zero_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-H");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -397,7 +443,6 @@ class HrAssignmentTemporalConstraintTest {
     void allocation_overHundred_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-I");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -437,7 +482,6 @@ class HrAssignmentTemporalConstraintTest {
     void noTenantContext_failClosed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-U");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -449,10 +493,10 @@ class HrAssignmentTemporalConstraintTest {
                 AssignmentType.PRIMARY, OccupancyMode.NON_OCCUPYING,
                 HUNDRED, D1, null);
 
-        // Reset tenant context — SELECT must return 0 rows.
-        try (Statement s = conn.createStatement()) {
-            s.execute("RESET app.tenant_id");
-        }
+        // Signed RLS contract: the raw GUC reset is obsolete — the fixture
+        // connection is unbound between signed scopes and the V20261124_2
+        // policies fail closed (app_tenant_ctx_text() returns NULL), so the
+        // SELECT below must return 0 rows.
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT COUNT(*) FROM hr_employee_assignments")) {
             try (ResultSet rs = ps.executeQuery()) {
@@ -469,7 +513,6 @@ class HrAssignmentTemporalConstraintTest {
     void allocation_negative_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-H2");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -491,7 +534,6 @@ class HrAssignmentTemporalConstraintTest {
     void totalEffectiveAllocation_100Percent_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-J");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -516,7 +558,6 @@ class HrAssignmentTemporalConstraintTest {
     void totalEffectiveAllocation_over100_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-J2");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -545,7 +586,6 @@ class HrAssignmentTemporalConstraintTest {
     void allocation_periodAware_nonOverlappingAllowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-J3");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -572,7 +612,6 @@ class HrAssignmentTemporalConstraintTest {
     void legalEntityOrgEligibility_eligibleOrg_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-K");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -592,7 +631,6 @@ class HrAssignmentTemporalConstraintTest {
     void legalEntityOrgEligibility_ineligibleOrg_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID orgId2 = seedOrganization(tenantId); // second org, no eligibility
         UUID leId = seedLegalEntity(tenantId, "LE-K2");
@@ -617,7 +655,6 @@ class HrAssignmentTemporalConstraintTest {
     void orgUnitEffectiveness_expiredOrgUnit_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-K2B");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -642,7 +679,6 @@ class HrAssignmentTemporalConstraintTest {
     void orgUnitEffectiveness_effectiveOrgUnit_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-K2C");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -667,7 +703,6 @@ class HrAssignmentTemporalConstraintTest {
     void positionEffectiveness_noVersion_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-K3");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -690,7 +725,6 @@ class HrAssignmentTemporalConstraintTest {
     void positionEffectiveness_effectiveVersion_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID leId = seedLegalEntity(tenantId, "LE-K3B");
         seedOrgLegalEntity(tenantId, orgId, leId);
@@ -715,7 +749,6 @@ class HrAssignmentTemporalConstraintTest {
         UUID tenantB = UUID.randomUUID();
         seedTenant(tenantA);
         seedTenant(tenantB);
-        setTenant(tenantA);
         UUID orgA = seedOrganization(tenantA);
         UUID leA = seedLegalEntity(tenantA, "LE-V");
         seedOrgLegalEntity(tenantA, orgA, leA);
@@ -729,7 +762,7 @@ class HrAssignmentTemporalConstraintTest {
                 HUNDRED, D1, null);
 
         // Tenant B tries to read Tenant A's assignment → must not find it
-        setTenant(tenantB);
+        // (the repository binds Tenant B's signed scope itself).
         var found = repository.findAssignmentById(tenantB, a.id());
         assertThat(found)
                 .as("Tenant B must not see Tenant A's assignment")
@@ -744,7 +777,6 @@ class HrAssignmentTemporalConstraintTest {
         UUID tenantB = UUID.randomUUID();
         seedTenant(tenantA);
         seedTenant(tenantB);
-        setTenant(tenantA);
         UUID orgA = seedOrganization(tenantA);
         UUID leA = seedLegalEntity(tenantA, "LE-W");
         seedOrgLegalEntity(tenantA, orgA, leA);
@@ -757,7 +789,7 @@ class HrAssignmentTemporalConstraintTest {
                 HUNDRED, D1, null);
 
         // Tenant B tries to revise Tenant A's assignment → must be rejected
-        setTenant(tenantB);
+        // (the repository binds Tenant B's signed scope itself).
         assertThatThrownBy(() ->
                 assignmentService.reviseAssignment(
                         tenantB, a.id(), D1, null, null,
@@ -768,64 +800,70 @@ class HrAssignmentTemporalConstraintTest {
     // ==================== FIXTURE HELPERS (additional) ====================
 
     private void seedOrgLegalEntity(UUID tenantId, UUID orgId, UUID leId) throws Exception {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, " +
-                "effective_from, effective_to, status, created_at) " +
-                "VALUES (?, ?, ?, ?, ?::date, NULL, 'ACTIVE', NOW())")) {
-            ps.setObject(1, UUID.randomUUID());
-            ps.setObject(2, tenantId);
-            ps.setObject(3, orgId);
-            ps.setObject(4, leId);
-            ps.setString(5, "2026-01-01");
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, " +
+                    "effective_from, effective_to, status, created_at) " +
+                    "VALUES (?, ?, ?, ?, ?::date, NULL, 'ACTIVE', NOW())")) {
+                ps.setObject(1, UUID.randomUUID());
+                ps.setObject(2, tenantId);
+                ps.setObject(3, orgId);
+                ps.setObject(4, leId);
+                ps.setString(5, "2026-01-01");
+                ps.executeUpdate();
+            }
+        });
     }
 
     private UUID seedOrgUnitWithVersion(UUID tenantId, UUID orgId, String code,
                                           LocalDate from, LocalDate to) throws Exception {
         UUID orgUnitId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_org_units (id, tenant_id, organization_id, stable_code, created_at) " +
-                "VALUES (?, ?, ?, ?, NOW())")) {
-            ps.setObject(1, orgUnitId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, orgId);
-            ps.setString(4, code);
-            ps.executeUpdate();
-        }
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_org_unit_versions (id, tenant_id, org_unit_id, name, code, unit_type, " +
-                "parent_org_unit_id, effective_from, effective_to, status) " +
-                "VALUES (?, ?, ?, ?, ?, 'DEPARTMENT', NULL, ?::date, ?::date, 'ACTIVE')")) {
-            ps.setObject(1, UUID.randomUUID());
-            ps.setObject(2, tenantId);
-            ps.setObject(3, orgUnitId);
-            ps.setString(4, code);
-            ps.setString(5, code);
-            ps.setString(6, from.toString());
-            if (to != null) ps.setString(7, to.toString());
-            else ps.setNull(7, java.sql.Types.DATE);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_org_units (id, tenant_id, organization_id, stable_code, created_at) " +
+                    "VALUES (?, ?, ?, ?, NOW())")) {
+                ps.setObject(1, orgUnitId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, orgId);
+                ps.setString(4, code);
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_org_unit_versions (id, tenant_id, org_unit_id, name, code, unit_type, " +
+                    "parent_org_unit_id, effective_from, effective_to, status) " +
+                    "VALUES (?, ?, ?, ?, ?, 'DEPARTMENT', NULL, ?::date, ?::date, 'ACTIVE')")) {
+                ps.setObject(1, UUID.randomUUID());
+                ps.setObject(2, tenantId);
+                ps.setObject(3, orgUnitId);
+                ps.setString(4, code);
+                ps.setString(5, code);
+                ps.setString(6, from.toString());
+                if (to != null) ps.setString(7, to.toString());
+                else ps.setNull(7, java.sql.Types.DATE);
+                ps.executeUpdate();
+            }
+        });
         return orgUnitId;
     }
 
     private void seedPositionVersion(UUID tenantId, UUID posId, UUID orgId,
                                         String title, LocalDate from, LocalDate to) throws Exception {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_position_versions (id, tenant_id, position_id, organization_id, " +
-                "job_id, org_unit_id, title, effective_from, effective_to, status) " +
-                "VALUES (?, ?, ?, ?, NULL, NULL, ?, ?::date, ?::date, 'ACTIVE')")) {
-            ps.setObject(1, UUID.randomUUID());
-            ps.setObject(2, tenantId);
-            ps.setObject(3, posId);
-            ps.setObject(4, orgId);
-            ps.setString(5, title);
-            ps.setString(6, from.toString());
-            if (to != null) ps.setString(7, to.toString());
-            else ps.setNull(7, java.sql.Types.DATE);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_position_versions (id, tenant_id, position_id, organization_id, " +
+                    "job_id, org_unit_id, title, effective_from, effective_to, status) " +
+                    "VALUES (?, ?, ?, ?, NULL, NULL, ?, ?::date, ?::date, 'ACTIVE')")) {
+                ps.setObject(1, UUID.randomUUID());
+                ps.setObject(2, tenantId);
+                ps.setObject(3, posId);
+                ps.setObject(4, orgId);
+                ps.setString(5, title);
+                ps.setString(6, from.toString());
+                if (to != null) ps.setString(7, to.toString());
+                else ps.setNull(7, java.sql.Types.DATE);
+                ps.executeUpdate();
+            }
+        });
     }
 
 }

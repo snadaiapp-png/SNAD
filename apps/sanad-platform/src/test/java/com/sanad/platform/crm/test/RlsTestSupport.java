@@ -46,6 +46,19 @@ public final class RlsTestSupport {
     }
 
     /**
+     * Named-parameter overload for fixture code built on
+     * {@link NamedParameterJdbcTemplate}. The underlying classic
+     * {@link org.springframework.jdbc.core.JdbcTemplate} shares the same
+     * {@link javax.sql.DataSource} as the surrounding transaction, so the
+     * signed binding applies to the transaction's own connection.
+     */
+    public static void bindSignedTenant(NamedParameterJdbcTemplate jdbc,
+                                        UUID fixtureTenantId) {
+        new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc.getJdbcTemplate())
+                .applyForCurrentTransaction(fixtureTenantId);
+    }
+
+    /**
      * Set SecurityContextHolder with the given tenant/user identity.
      * The tenant_id is placed in Authentication.details so
      * TenantRlsConnectionHandler can extract it and apply

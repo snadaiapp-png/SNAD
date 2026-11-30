@@ -2,6 +2,7 @@ package com.sanad.platform.hr.recruitment.application;
 
 import com.sanad.platform.hr.compliance.domain.HrCommandContext;
 import com.sanad.platform.hr.recruitment.infrastructure.JdbcHrOfferRepository;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.workflow.application.WorkflowApprovalService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -69,9 +70,11 @@ class HrT7EvidenceAtomicityTest {
     private void seed(String sql, Object... args) {
         try (java.sql.Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);
-            try (var st = c.createStatement()) {
-                st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
-            }
+            // Signed RLS contract (V20261124_2 + G1-i strict gate): the raw
+            // set_config GUC write is untrusted and rejected by the strict
+            // gate; bind the signed tenant context through the production
+            // protocol before any statement of this transaction.
+            TenantSignedConnectionBinder.bind(c, tenantId);
             try (var ps = c.prepareStatement(sql)) {
                 for (int i = 0; i < args.length; i++) {
                     ps.setObject(i + 1, args[i]);
@@ -81,6 +84,10 @@ class HrT7EvidenceAtomicityTest {
             c.commit();
         } catch (java.sql.SQLException e) {
             throw new RuntimeException(e);
+        } finally {
+            // Signed RLS contract: a manually managed connection must never
+            // leak its thread-scoped binding marker past its transaction.
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 
@@ -97,9 +104,10 @@ class HrT7EvidenceAtomicityTest {
     private <T> T qObj(String sql, Class<T> type, Object... args) {
         try (java.sql.Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);
-            try (var st = c.createStatement()) {
-                st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
-            }
+            // Signed RLS contract (V20261124_2 + G1-i strict gate): bind the
+            // signed tenant context through the production protocol before any
+            // statement of this transaction.
+            TenantSignedConnectionBinder.bind(c, tenantId);
             try (var ps = c.prepareStatement(sql)) {
                 for (int i = 0; i < args.length; i++) {
                     ps.setObject(i + 1, args[i]);
@@ -123,6 +131,10 @@ class HrT7EvidenceAtomicityTest {
             }
         } catch (java.sql.SQLException e) {
             throw new RuntimeException(e);
+        } finally {
+            // Signed RLS contract: a manually managed connection must never
+            // leak its thread-scoped binding marker past its transaction.
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 
@@ -186,7 +198,6 @@ class HrT7EvidenceAtomicityTest {
         seedComplianceCompliantJurisdiction();
         applicationId = seedCandidateOpeningApplication();
         bindTenantToSecurityContext();
-        bindPoolToTenant();
     }
 
     @AfterEach
@@ -195,7 +206,10 @@ class HrT7EvidenceAtomicityTest {
         executeDdl("DROP FUNCTION IF EXISTS " + AUDIT_PROBE_FN + "()");
         executeDdl("DROP TRIGGER IF EXISTS " + OUTBOX_PROBE_TRG + " ON hr_domain_event_outbox");
         executeDdl("DROP FUNCTION IF EXISTS " + OUTBOX_PROBE_FN + "()");
-        resetPoolTenant();
+        // Signed RLS contract: the pool-hijack prewarm (session SET app.tenant_id)
+        // is obsolete — production paths bind the signed scope per transaction;
+        // only the thread-scoped marker cleanup remains here.
+        TenantSignedConnectionBinder.clearThreadBinding();
         org.springframework.security.core.context.SecurityContextHolder.clearContext();
     }
 
@@ -268,9 +282,10 @@ class HrT7EvidenceAtomicityTest {
     private Map<String, Object> firstRequest(UUID instanceId) {
         try (java.sql.Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);
-            try (var st = c.createStatement()) {
-                st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
-            }
+            // Signed RLS contract (V20261124_2 + G1-i strict gate): bind the
+            // signed tenant context through the production protocol before any
+            // statement of this transaction.
+            TenantSignedConnectionBinder.bind(c, tenantId);
             try (var ps = c.prepareStatement(
                     "SELECT id, requested_from_user_id, version FROM workflow_approval_requests "
                             + "WHERE workflow_instance_id = ? ORDER BY created_at LIMIT 1")) {
@@ -287,6 +302,10 @@ class HrT7EvidenceAtomicityTest {
             }
         } catch (java.sql.SQLException e) {
             throw new RuntimeException(e);
+        } finally {
+            // Signed RLS contract: a manually managed connection must never
+            // leak its thread-scoped binding marker past its transaction.
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 
@@ -307,42 +326,6 @@ class HrT7EvidenceAtomicityTest {
                 "user_id", tenantId.toString()));
         org.springframework.security.core.context.SecurityContextHolder.getContext()
                 .setAuthentication(token);
-    }
-
-    private void bindPoolToTenant() throws Exception {
-        java.util.List<java.sql.Connection> held = new java.util.ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            try {
-                java.sql.Connection c = dataSource.getConnection();
-                held.add(c);
-                try (var st = c.createStatement()) {
-                    st.execute("SET app.tenant_id = '" + tenantId + "'");
-                }
-            } catch (Exception e) {
-                break;
-            }
-        }
-        for (java.sql.Connection c : held) {
-            c.close();
-        }
-    }
-
-    private void resetPoolTenant() throws Exception {
-        java.util.List<java.sql.Connection> held = new java.util.ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            try {
-                java.sql.Connection c = dataSource.getConnection();
-                held.add(c);
-                try (var st = c.createStatement()) {
-                    st.execute("RESET app.tenant_id");
-                }
-            } catch (Exception e) {
-                break;
-            }
-        }
-        for (java.sql.Connection c : held) {
-            c.close();
-        }
     }
 
     /** Drives a real offer to PENDING_APPROVAL with the Y2 cycle APPROVED. */

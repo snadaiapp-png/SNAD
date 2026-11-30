@@ -1,5 +1,8 @@
 package com.sanad.platform.hr.employment;
 
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -68,6 +71,7 @@ class HrEmploymentLifecycleIntegrationTest {
     private EmploymentCommandService commands;
     private MigrationTenantStateRepository migrationStateRepository;
     private LegacyEmployeeMappingService legacyMappingService;
+    private TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -97,16 +101,31 @@ class HrEmploymentLifecycleIntegrationTest {
         commands = new JdbcEmploymentCommandService(employmentRepository);
         migrationStateRepository = new JdbcMigrationTenantStateRepository(dataSource);
         legacyMappingService = new DefaultLegacyEmployeeMappingService(dataSource);
+        // Signed RLS contract (V20261124_2 + G1 strict gate): PostgreSQL-Direct
+        // tests run without a Spring container, so the disposable signed
+        // fixture policy is installed here (P6). Production repositories bind
+        // their own transactions via TenantSignedConnectionBinder and the
+        // fixture seeding statements below bind the same protocol.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
     }
 
     @AfterEach
     void cleanup() throws Exception {
-        if (conn != null && !conn.isClosed()) conn.close();
+        try {
+            if (conn != null && !conn.isClosed()) conn.close();
+        } finally {
+            // Signed RLS contract: manually managed connections MUST clear the
+            // thread-scoped marker; restore the prior runtime policy.
+            TenantSignedConnectionBinder.clearThreadBinding();
+            PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== FIXTURE HELPERS ====================
 
     private void seedTenant(UUID tenantId) throws Exception {
+        // tenants has no RLS; the autocommit statement is allowed unbound.
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) VALUES (?, 'Test Tenant', ?, 'ACTIVE', NOW(), NOW())")) {
             ps.setObject(1, tenantId);
@@ -115,39 +134,68 @@ class HrEmploymentLifecycleIntegrationTest {
         }
     }
 
+    /** One tenant-scoped block (signed RLS contract — V20261124_2). */
+    private interface ScopeBlock {
+        void run() throws Exception;
+    }
+
+    /**
+     * Execute the block inside ONE signed-bound explicit transaction on the
+     * fixture connection. The V20261124_2 policies consume the HMAC-validated
+     * context (app_bind_tenant_ctx / app_tenant_ctx_text); a raw session GUC
+     * is no longer trusted. The connection stays unbound between scopes.
+     */
+    private void inTenantScope(UUID tenantId, ScopeBlock block) throws Exception {
+        boolean previousAutoCommit = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(conn, tenantId);
+            block.run();
+            conn.commit();
+        } catch (Throwable failure) {
+            try {
+                conn.rollback();
+            } catch (Exception suppressed) {
+                failure.addSuppressed(suppressed);
+            }
+            throw failure;
+        } finally {
+            conn.setAutoCommit(previousAutoCommit);
+            TenantSignedConnectionBinder.clearThreadBinding();
+        }
+    }
+
     private UUID seedLegalEntity(UUID tenantId, String code) throws Exception {
         UUID legalEntityId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, legalEntityId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, code);
-            ps.setString(4, "Test Legal Entity " + code);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, legalEntityId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, code);
+                ps.setString(4, "Test Legal Entity " + code);
+                ps.executeUpdate();
+            }
+        });
         return legalEntityId;
     }
 
     private UUID seedPerson(UUID tenantId, String first, String last) throws Exception {
         UUID personId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_people (id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
-                "VALUES (?, ?, NULL, ?, ?, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, personId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, first);
-            ps.setString(4, last);
-            ps.setString(5, first + " " + last);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_people (id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
+                    "VALUES (?, ?, NULL, ?, ?, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, personId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, first);
+                ps.setString(4, last);
+                ps.setString(5, first + " " + last);
+                ps.executeUpdate();
+            }
+        });
         return personId;
-    }
-
-    private void setTenant(UUID tenantId) throws Exception {
-        try (Statement s = conn.createStatement()) {
-            s.execute("SET app.tenant_id = '" + tenantId + "'");
-        }
     }
 
     /**
@@ -158,23 +206,25 @@ class HrEmploymentLifecycleIntegrationTest {
     private UUID seedEmployment(UUID tenantId, UUID personId, UUID legalEntityId,
                                   String employeeNumber, EmploymentStatus status) throws Exception {
         UUID employmentId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employees (id, tenant_id, person_id, legal_entity_id, employee_number, " +
-                "first_name, last_name, display_name, " +
-                "employment_type, status, hire_date, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', ?, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, employmentId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, personId);
-            ps.setObject(4, legalEntityId);
-            ps.setString(5, employeeNumber);
-            ps.setString(6, "Test");
-            ps.setString(7, "Employee");
-            ps.setString(8, "Test Employee");
-            ps.setString(9, status.name());
-            ps.setObject(10, java.sql.Date.valueOf(LocalDate.of(2026, 1, 1)));
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employees (id, tenant_id, person_id, legal_entity_id, employee_number, " +
+                    "first_name, last_name, display_name, " +
+                    "employment_type, status, hire_date, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', ?, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, employmentId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, personId);
+                ps.setObject(4, legalEntityId);
+                ps.setString(5, employeeNumber);
+                ps.setString(6, "Test");
+                ps.setString(7, "Employee");
+                ps.setString(8, "Test Employee");
+                ps.setString(9, status.name());
+                ps.setObject(10, java.sql.Date.valueOf(LocalDate.of(2026, 1, 1)));
+                ps.executeUpdate();
+            }
+        });
         return employmentId;
     }
 
@@ -183,18 +233,20 @@ class HrEmploymentLifecycleIntegrationTest {
                                      UUID canonicalPersonId,
                                      LegacyMappingClassification classification,
                                      String reviewReason) throws Exception {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_legacy_employee_mappings " +
-                "(id, tenant_id, legacy_employee_id, canonical_person_id, classification, review_reason, created_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, NOW())")) {
-            ps.setObject(1, UUID.randomUUID());
-            ps.setObject(2, tenantId);
-            ps.setObject(3, legacyEmployeeId);
-            ps.setObject(4, canonicalPersonId);
-            ps.setString(5, classification.name());
-            ps.setString(6, reviewReason);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_legacy_employee_mappings " +
+                    "(id, tenant_id, legacy_employee_id, canonical_person_id, classification, review_reason, created_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, NOW())")) {
+                ps.setObject(1, UUID.randomUUID());
+                ps.setObject(2, tenantId);
+                ps.setObject(3, legacyEmployeeId);
+                ps.setObject(4, canonicalPersonId);
+                ps.setString(5, classification.name());
+                ps.setString(6, reviewReason);
+                ps.executeUpdate();
+            }
+        });
     }
 
     private static final LocalDate EFFECTIVE = LocalDate.of(2026, 1, 1);
@@ -281,7 +333,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void employment_persistsPersonLink() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, "Person", "Link");
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-PER");
 
@@ -302,7 +353,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void employment_persistsLegalEntityEmployerLink() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, "Legal", "Entity");
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-EMP");
 
@@ -323,7 +373,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void employeeNumber_uniquenessEnforcedForLegalEntityScope() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-001");
         UUID personA = seedPerson(tenantId, "Alice", "Smith");
         UUID personB = seedPerson(tenantId, "Bob", "Jones");
@@ -349,7 +398,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void maxOneNonTerminalEmployment_perPersonLegalEntity() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-MAX");
         UUID personId = seedPerson(tenantId, "Max", "One");
 
@@ -383,7 +431,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void rehire_createsNewEmploymentRow_notReactivatesTerminated() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-REHIRE");
         UUID personId = seedPerson(tenantId, "Re", "Hire");
         UUID priorEmploymentId = seedEmployment(tenantId, personId, legalEntity,
@@ -410,7 +457,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void terminatedEmployment_cannotTransitionToActive() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-TERM");
         UUID personId = seedPerson(tenantId, "Term", "Inated");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -428,7 +474,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void voidedEmployment_cannotTransitionToActive() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-VOID");
         UUID personId = seedPerson(tenantId, "Void", "Ed");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -461,7 +506,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void statusHistory_persistedAfterTransition() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-HIST");
         UUID personId = seedPerson(tenantId, "Hist", "Ory");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -483,15 +527,16 @@ class HrEmploymentLifecycleIntegrationTest {
     void statusPeriods_noOverlapForSameEmployment() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-OVL");
         UUID personId = seedPerson(tenantId, "Over", "Lap");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
                 "EMP-OVL", EmploymentStatus.ACTIVE);
 
         // Try to insert an overlapping ACTIVE period via direct JDBC — must be
-        // rejected by the EXCLUDE constraint (or DB-level guard).
-        assertThatThrownBy(() -> {
+        // rejected by the EXCLUDE constraint (or DB-level guard). The insert
+        // runs inside the tenant's signed-bound scope so the EXCLUDE constraint
+        // (not an RLS refusal) produces the expected SQLException.
+        assertThatThrownBy(() -> inTenantScope(tenantId, () -> {
             try (PreparedStatement ps = conn.prepareStatement(
                     "INSERT INTO hr_employment_status_periods " +
                     "(id, tenant_id, employment_id, status, effective_from, effective_to, created_at) " +
@@ -502,7 +547,7 @@ class HrEmploymentLifecycleIntegrationTest {
                 ps.setString(4, "2026-01-01");
                 ps.executeUpdate();
             }
-        }).isInstanceOf(java.sql.SQLException.class);
+        })).isInstanceOf(java.sql.SQLException.class);
     }
 
     // ==================== L. HISTORICAL PERIOD IMMUTABILITY ====================
@@ -511,25 +556,27 @@ class HrEmploymentLifecycleIntegrationTest {
     void closedStatusPeriod_isImmutable() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-IMM");
         UUID personId = seedPerson(tenantId, "Imm", "Utable");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
                 "EMP-IMM", EmploymentStatus.ACTIVE);
 
-        // Insert a closed period via direct JDBC.
+        // Insert a closed period via direct JDBC (inside the tenant's
+        // signed-bound scope).
         UUID periodId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employment_status_periods " +
-                "(id, tenant_id, employment_id, status, effective_from, effective_to, created_at) " +
-                "VALUES (?, ?, ?, 'PENDING_ONBOARDING', ?::date, ?::date, NOW())")) {
-            ps.setObject(1, periodId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, employmentId);
-            ps.setString(4, "2026-01-01");
-            ps.setString(5, "2026-01-15");
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employment_status_periods " +
+                    "(id, tenant_id, employment_id, status, effective_from, effective_to, created_at) " +
+                    "VALUES (?, ?, ?, 'PENDING_ONBOARDING', ?::date, ?::date, NOW())")) {
+                ps.setObject(1, periodId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, employmentId);
+                ps.setString(4, "2026-01-01");
+                ps.setString(5, "2026-01-15");
+                ps.executeUpdate();
+            }
+        });
 
         // Update attempt on closed period must be rejected (RLS or trigger or app policy).
         // We assert the contract at the repository layer: repository.saveStatusPeriod
@@ -552,7 +599,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void currentStatus_projectionMatchesLatestPeriod() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-PROJ");
         UUID personId = seedPerson(tenantId, "Proj", "Ection");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -579,7 +625,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void transition_draftToPendingOnboarding_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-T1");
         UUID personId = seedPerson(tenantId, "T1", "Person");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -595,7 +640,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void transition_pendingOnboardingToActive_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-T2");
         UUID personId = seedPerson(tenantId, "T2", "Person");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -610,7 +654,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void transition_activeToOnLeave_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-T3");
         UUID personId = seedPerson(tenantId, "T3", "Person");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -625,7 +668,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void transition_onLeaveToActive_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-T4");
         UUID personId = seedPerson(tenantId, "T4", "Person");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -640,7 +682,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void transition_activeToSuspended_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-T5");
         UUID personId = seedPerson(tenantId, "T5", "Person");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -655,7 +696,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void transition_suspendedToActive_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-T6");
         UUID personId = seedPerson(tenantId, "T6", "Person");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -670,7 +710,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void transition_activeToTerminated_allowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntity = seedLegalEntity(tenantId, "LE-T7");
         UUID personId = seedPerson(tenantId, "T7", "Person");
         UUID employmentId = seedEmployment(tenantId, personId, legalEntity,
@@ -720,7 +759,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void legacyMapping_singleAuthoritativeMatch_autoMigrate() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, "Auto", "Migrate");
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-AUTO");
         UUID legacyEmployeeId = seedEmployment(tenantId, personId, legalEntityId,
@@ -738,7 +776,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void legacyMapping_multiplePlausibleMatches_reviewRequired() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, "Review", "Required");
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-REV");
         UUID legacyEmployeeId = seedEmployment(tenantId, personId, legalEntityId,
@@ -756,7 +793,6 @@ class HrEmploymentLifecycleIntegrationTest {
     void legacyMapping_noAuthoritativeMatch_blocked() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, "Blocked", "Mapping");
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-BLK");
         UUID legacyEmployeeId = seedEmployment(tenantId, personId, legalEntityId,

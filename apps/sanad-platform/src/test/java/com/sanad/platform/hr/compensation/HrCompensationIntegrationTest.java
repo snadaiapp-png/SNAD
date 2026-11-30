@@ -1,7 +1,11 @@
 package com.sanad.platform.hr.compensation;
 
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -44,6 +48,7 @@ class HrCompensationIntegrationTest {
     private UUID legalEntityId;
     private UUID personId;
     private UUID employmentId;
+    private TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -80,10 +85,68 @@ class HrCompensationIntegrationTest {
         personId = UUID.randomUUID();
         employmentId = UUID.randomUUID();
         insertTenant();
-        setTenant(tenantId);
-        insertLegalEntity();
-        insertPerson();
-        insertEmployment();
+        // Signed RLS contract: legal_entities / hr_people / hr_employees have
+        // FORCE RLS — the rows are written inside the tenant's signed-bound
+        // transaction (raw session GUC is untrusted).
+        inTenantScope(tenantId, () -> {
+            insertLegalEntity();
+            insertPerson();
+            insertEmployment();
+        });
+    }
+
+    @AfterEach
+    void restoreSignedRlsFixture() {
+        // Signed RLS contract: manually managed connections MUST clear the
+        // thread-scoped marker; restore the prior runtime policy.
+        TenantSignedConnectionBinder.clearThreadBinding();
+        PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+    }
+
+    // ==================== signed tenant-scope plumbing ====================
+
+    /** One tenant-scoped block (signed RLS contract — V20261124_2). */
+    private interface ScopeBlock {
+        void run() throws Exception;
+    }
+
+    /** One tenant-scoped query returning a value. */
+    private interface ScopeQuery<T> {
+        T run() throws Exception;
+    }
+
+    /**
+     * Execute the block inside ONE signed-bound explicit transaction on the
+     * fixture connection. The V20261124_2 policies consume the HMAC-validated
+     * context (app_bind_tenant_ctx / app_tenant_ctx_text); a raw session GUC
+     * is no longer trusted. The connection stays unbound between scopes.
+     */
+    private <T> T inTenantScopeQuery(UUID tenant, ScopeQuery<T> action) throws Exception {
+        boolean previousAutoCommit = connection.getAutoCommit();
+        connection.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(connection, tenant);
+            T result = action.run();
+            connection.commit();
+            return result;
+        } catch (Throwable failure) {
+            try {
+                connection.rollback();
+            } catch (Exception suppressed) {
+                failure.addSuppressed(suppressed);
+            }
+            throw failure;
+        } finally {
+            connection.setAutoCommit(previousAutoCommit);
+            TenantSignedConnectionBinder.clearThreadBinding();
+        }
+    }
+
+    private void inTenantScope(UUID tenant, ScopeBlock block) throws Exception {
+        inTenantScopeQuery(tenant, () -> {
+            block.run();
+            return null;
+        });
     }
 
     // ==================== temporal exclusivity ====================
@@ -226,47 +289,52 @@ class HrCompensationIntegrationTest {
 
     private void insertPackage(UUID id, String currency, String payFrequency,
                                String effectiveFrom, String effectiveTo, String status) throws Exception {
-        executeUpdate("INSERT INTO hr_compensation_packages (id, tenant_id, employment_id, currency_code, "
-                        + "pay_frequency, effective_from, effective_to, status) VALUES (?,?,?,?,?,?::date,?::date,?)",
-                ps -> {
-                    ps.setObject(1, id);
-                    ps.setObject(2, tenantId);
-                    ps.setObject(3, employmentId);
-                    ps.setString(4, currency);
-                    ps.setString(5, payFrequency);
-                    ps.setString(6, effectiveFrom);
-                    ps.setString(7, effectiveTo);
-                    ps.setString(8, status);
-                });
+        // Signed RLS contract: hr_compensation_packages has FORCE RLS — the
+        // row is written inside the tenant's signed-bound transaction (an RLS
+        // refusal never substitutes for the asserted constraint violations).
+        inTenantScope(tenantId, () ->
+                executeUpdate("INSERT INTO hr_compensation_packages (id, tenant_id, employment_id, currency_code, "
+                                + "pay_frequency, effective_from, effective_to, status) VALUES (?,?,?,?,?,?::date,?::date,?)",
+                        ps -> {
+                            ps.setObject(1, id);
+                            ps.setObject(2, tenantId);
+                            ps.setObject(3, employmentId);
+                            ps.setString(4, currency);
+                            ps.setString(5, payFrequency);
+                            ps.setString(6, effectiveFrom);
+                            ps.setString(7, effectiveTo);
+                            ps.setString(8, status);
+                        }));
     }
 
     private void insertComponent(UUID id, UUID packageId, String type, String code,
                                  String amount, String percentage) throws Exception {
-        executeUpdate("INSERT INTO hr_compensation_components (id, tenant_id, package_id, component_type, code, amount, percentage) "
-                        + "VALUES (?,?,?,?,?,?::numeric,?::numeric)",
-                ps -> {
-                    ps.setObject(1, id);
-                    ps.setObject(2, tenantId);
-                    ps.setObject(3, packageId);
-                    ps.setString(4, type);
-                    ps.setString(5, code);
-                    ps.setString(6, amount);
-                    ps.setString(7, percentage);
-                });
-    }
-
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString());
-            ps.execute();
-        }
+        // Signed RLS contract: hr_compensation_components has FORCE RLS — the
+        // row is written inside the tenant's signed-bound transaction.
+        inTenantScope(tenantId, () ->
+                executeUpdate("INSERT INTO hr_compensation_components (id, tenant_id, package_id, component_type, code, amount, percentage) "
+                                + "VALUES (?,?,?,?,?,?::numeric,?::numeric)",
+                        ps -> {
+                            ps.setObject(1, id);
+                            ps.setObject(2, tenantId);
+                            ps.setObject(3, packageId);
+                            ps.setString(4, type);
+                            ps.setString(5, code);
+                            ps.setString(6, amount);
+                            ps.setString(7, percentage);
+                        }));
     }
 
     private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
-        }
+        // Signed RLS contract: tenant-data verification reads run inside the
+        // tenant's signed-bound transaction (an unbound read is fail-closed →
+        // 0 rows; pg_class reads are unaffected by the binding).
+        return inTenantScopeQuery(tenantId, () -> {
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        });
     }
 
     private void executeUpdate(String sql, SqlBinder binder) throws Exception {

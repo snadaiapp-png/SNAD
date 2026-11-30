@@ -105,10 +105,9 @@ class ContactParticipantInvariantPostgresTest {
             del("crm_accounts");
             del("users");
         });
-        // Clear GUC outside the cleanup transaction so subsequent seeding
-        // (which runs without a transaction) doesn't accidentally inherit it.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', NULL, false)",
-                new MapSqlParameterSource(), String.class);
+        // Transaction-local signed bindings end at the cleanup transaction's
+        // rollback — no session-level GUC carries over, so the deprecated raw
+        // GUC reset is no longer needed (and is no longer trusted anyway).
         ensureTenant(TENANT_A, "Tenant A");
         ensureTenant(TENANT_B, "Tenant B");
         ensureUser(USER_A, TENANT_A);
@@ -283,11 +282,16 @@ class ContactParticipantInvariantPostgresTest {
     @DisplayName("M. Missing app.tenant_id fails closed for participant insert")
     void m_missingGucFailsClosed() {
         UUID contactId = seedContact(TENANT_A, "Contact", null);
-        // Attempt insert WITHOUT GUC
+        // Attempt insert WITHOUT a signed tenant context. Under the current
+        // strict-gate contract the driver-level gate refuses the statement
+        // before it reaches PostgreSQL (stronger, earlier fail-closed than the
+        // historical DB-level 42501 marker).
         assertThatThrownBy(() -> transactions.executeWithoutResult(s -> {
             jdbc.update("SELECT set_config('app.tenant_id', '', false)", new MapSqlParameterSource());
             insertParticipant(UUID.randomUUID(), TENANT_A, "CONTACT", contactId, USER_A, "COLLABORATOR");
-        })).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        }))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasMessageContaining("Tenant RLS context missing");
     }
 
     // ── N. Wrong app.tenant_id fails closed ──
@@ -407,8 +411,10 @@ class ContactParticipantInvariantPostgresTest {
     // ── HELPERS ──────────────────────────────────────────────────────────
 
     private void setGuc(UUID t) {
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                p("t", t.toString()), String.class);
+        // Signed RLS contract (V20261124_2): the raw GUC write is untrusted and
+        // rejected by the strict gate. Bind through the production HMAC protocol
+        // instead — same transaction-local scope, verified by app_bind_tenant_ctx.
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, t);
     }
 
     private void tx(UUID t, Runnable r) {

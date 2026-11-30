@@ -2,10 +2,12 @@ package com.sanad.platform.hr.integration;
 
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import javax.sql.DataSource;
@@ -73,6 +75,7 @@ class HrIamPolicyConsumerIntegrationTest {
     private UUID personId;
     private UUID userId;
     private UUID employmentId;
+    private com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -116,7 +119,12 @@ class HrIamPolicyConsumerIntegrationTest {
             ps.setString(3, "ws4t7-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(tenantId);
+        // Signed RLS contract (V20261124_2 + G1-i strict gate): no Spring context
+        // exists in this PostgreSQL-Direct fixture, so the documented disposable
+        // signing policy is installed explicitly and restored after each test;
+        // every tenant-data statement below opens its own signed transaction.
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(
+                new JdbcTemplate(ds));
         insertLegalEntity(tenantId);
         insertPerson(personId, tenantId);
         insertEmployment(employmentId, personId, tenantId, "ACTIVE");
@@ -125,6 +133,16 @@ class HrIamPolicyConsumerIntegrationTest {
         policyClass = Class.forName(IAM_POLICY);
         recordingPort = new RecordingPort(portClass);
         consumer = newConsumer();
+    }
+
+    @AfterEach
+    void restoreSignedRlsFixture() throws Exception {
+        try {
+            if (connection != null && !connection.isClosed()) connection.close();
+        } finally {
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== RED: discovery ====================
@@ -239,11 +257,9 @@ class HrIamPolicyConsumerIntegrationTest {
         // hr_people.id is globally unique), but the event arrives under tenant A
         // — tenant A has no binding, so the decision must fail closed and
         // tenant B's binding must remain untouched.
-        setTenant(tenantB);
         UUID personB = UUID.randomUUID();
         insertPerson(personB, tenantB);
         insertBinding(tenantB, personB, userId, "HR_MANAGED");
-        setTenant(tenantId);
 
         HrOutboxEvent foreignEvent = event(EVENT_TERMINATED, personId, userId);
         consume(foreignEvent);
@@ -362,7 +378,7 @@ class HrIamPolicyConsumerIntegrationTest {
     // ==================== fixtures ====================
 
     private void insertLegalEntity(UUID tenant) throws Exception {
-        executeUpdate(
+        executeUpdate(tenant,
                 "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status) "
                         + "VALUES (?,?,?,?,?,?,?)",
                 ps -> {
@@ -377,7 +393,7 @@ class HrIamPolicyConsumerIntegrationTest {
     }
 
     private void insertPerson(UUID person, UUID tenant) throws Exception {
-        executeUpdate(
+        executeUpdate(tenant,
                 "INSERT INTO hr_people (id, tenant_id, first_name, last_name, display_name) VALUES (?,?,?,?,?)",
                 ps -> {
                     ps.setObject(1, person);
@@ -389,7 +405,7 @@ class HrIamPolicyConsumerIntegrationTest {
     }
 
     private void insertEmployment(UUID id, UUID person, UUID tenant, String status) throws Exception {
-        executeUpdate(
+        executeUpdate(tenant,
                 "INSERT INTO hr_employees (id, tenant_id, person_id, legal_entity_id, employee_number, "
                         + "first_name, last_name, display_name, employment_type, status, version, created_at, updated_at) "
                         + "VALUES (?,?,?,?,?, 'Test','Employee','Test Employee','FULL_TIME',?,1,NOW(),NOW())",
@@ -408,7 +424,7 @@ class HrIamPolicyConsumerIntegrationTest {
     }
 
     private void insertBinding(UUID tenant, UUID person, UUID user, String accessMode) throws Exception {
-        executeUpdate(
+        executeUpdate(tenant,
                 "INSERT INTO hr_iam_access_bindings (tenant_id, person_id, user_id, access_mode, status) "
                         + "VALUES (?,?,?,?,'ACTIVE')",
                 ps -> {
@@ -419,24 +435,51 @@ class HrIamPolicyConsumerIntegrationTest {
                 });
     }
 
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString());
-            ps.execute();
-        }
-    }
+    /**
+     * Signed RLS contract: the raw {@code set_config('app.tenant_id')} fixture
+     * GUC is untrusted after V20261124_2. Tenant-data statements authenticate
+     * the fixture tenant through the production HMAC binding protocol
+     * (app_bind_tenant_ctx) in short explicit transactions instead.
+     */
 
+    /** Signed read scoped to the fixture tenant. */
     private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
+        try {
+            connection.setAutoCommit(false);
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(connection, tenantId);
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        } finally {
+            try {
+                connection.rollback();
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 
-    private void executeUpdate(String sql, SqlBinder binder) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            if (binder != null) binder.bind(ps);
-            ps.executeUpdate();
+    /** Signed short transaction for the acting tenant's own writes. */
+    private void executeUpdate(UUID actingTenant, String sql, SqlBinder binder) throws Exception {
+        try {
+            connection.setAutoCommit(false);
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(connection, actingTenant);
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                if (binder != null) binder.bind(ps);
+                ps.executeUpdate();
+            }
+            connection.commit();
+        } catch (Exception e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            try {
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 

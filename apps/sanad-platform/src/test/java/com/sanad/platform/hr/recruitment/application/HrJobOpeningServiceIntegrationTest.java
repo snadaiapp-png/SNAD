@@ -8,8 +8,12 @@ import com.sanad.platform.hr.compliance.domain.HrCommandContext;
 import com.sanad.platform.hr.compliance.infrastructure.JdbcComplianceDecisionRepository;
 import com.sanad.platform.hr.integration.JdbcHrEvidenceWriter;
 import com.sanad.platform.hr.recruitment.domain.RecruitmentReasonCodes;
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -19,9 +23,11 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.HashMap;
 import java.util.List;
@@ -68,6 +74,7 @@ class HrJobOpeningServiceIntegrationTest {
 
     private DataSource dataSource;
     private JdbcTemplate jdbc;
+    private TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private Object repository;
     private Object service;
     private Map<String, Boolean> grants;
@@ -108,9 +115,16 @@ class HrJobOpeningServiceIntegrationTest {
         flyway.migrate();
         dataSource = ds;
         tenantId = UUID.randomUUID();
-        // FORCE RLS on hr_* tables: every seed/assertion connection carries the
-        // test tenant GUC at session scope (single-tenant per test method).
-        jdbc = new JdbcTemplate(sessionTenantDataSource(ds, tenantId));
+        // Signed RLS contract (V20261124_2 + G1-i strict gate): this is a
+        // PostgreSQL-Direct harness without a Spring container, so the
+        // disposable signed fixture policy is installed here (P6). The
+        // production repository binds its own transactions via the signed
+        // protocol and the fixture statements below do the same per connection.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(new JdbcTemplate(ds));
+        // FORCE RLS on hr_* tables: every seed/assertion connection is bound
+        // to the test tenant through the HMAC-signed binding protocol
+        // (single-tenant per test method).
+        jdbc = new JdbcTemplate(signedTenantDataSource(ds, tenantId));
 
         managerUserId = UUID.randomUUID();
         publisherUserId = UUID.randomUUID();
@@ -134,7 +148,7 @@ class HrJobOpeningServiceIntegrationTest {
         grants.put(CAP_PUBLISH, true);
         Object port = stubPort(grants);
 
-        JdbcTemplate engineJdbc = new JdbcTemplate(sessionTenantDataSource(ds, tenantId));
+        JdbcTemplate engineJdbc = new JdbcTemplate(signedTenantDataSource(ds, tenantId));
         JdbcComplianceDecisionRepository decisionRepository = new JdbcComplianceDecisionRepository(engineJdbc);
         CountryPolicyResolver resolver = new CountryPolicyResolver(
                 engineJdbc, new WorkerClassificationResolver(engineJdbc));
@@ -154,6 +168,14 @@ class HrJobOpeningServiceIntegrationTest {
     }
 
     // ==================== T7 — Workflow Y2 opening-approval wiring ====================
+
+    @AfterEach
+    void clearSignedBinding() {
+        // Signed RLS contract: manually managed connections MUST clear the
+        // thread-scoped signed-binding marker; restore the prior policy.
+        TenantSignedConnectionBinder.clearThreadBinding();
+        PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+    }
 
     private final java.util.Map<UUID, UUID> seedInstanceToOpening = new java.util.HashMap<>();
     private static final UUID SEED_DEFINITION_VERSION =
@@ -532,23 +554,66 @@ class HrJobOpeningServiceIntegrationTest {
     }
 
     /**
-     * DataSource proxy that sets the session-scope tenant GUC on every new
-     * connection — FORCE-RLS tables are writable/readable for the test tenant.
-     * Transaction-local GUCs set by the code under test always win inside
-     * their transaction, so this never weakens tenant isolation.
+     * Signed RLS contract (V20261124_2): the raw session GUC write
+     * (set_config('app.tenant_id', ...)) is no longer trusted by the enforced
+     * policies — they consume the HMAC-validated signed context bound through
+     * app_bind_tenant_ctx. Each connection handed to the test-side JdbcTemplate
+     * therefore opens ONE explicit transaction bound via
+     * TenantSignedConnectionBinder and commits it when the JdbcTemplate
+     * releases the connection — preserving the previous per-statement
+     * persistence semantics without any raw GUC write.
      */
-    private DataSource sessionTenantDataSource(DataSource base, UUID tenant) {
+    private DataSource signedTenantDataSource(DataSource base, UUID tenant) {
         return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
                 new Class<?>[]{DataSource.class},
                 (proxy, method, args) -> {
                     if (method.getName().equals("getConnection")) {
-                        Connection c = (Connection) method.invoke(base, args);
-                        try (var st = c.createStatement()) {
-                            st.execute("SELECT set_config('app.tenant_id', '" + tenant + "', false)");
-                        }
-                        return c;
+                        return signedTenantConnection((Connection) method.invoke(base, args), tenant);
                     }
                     return method.invoke(base, args);
+                });
+    }
+
+    private Connection signedTenantConnection(Connection raw, UUID tenant) throws SQLException {
+        boolean previousAutoCommit = raw.getAutoCommit();
+        raw.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(raw, tenant);
+        } catch (SQLException | RuntimeException bindFailure) {
+            try {
+                raw.close();
+            } catch (SQLException suppressed) {
+                bindFailure.addSuppressed(suppressed);
+            }
+            throw bindFailure;
+        }
+        return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (connectionProxy, method, args) -> {
+                    if (method.getName().equals("close")) {
+                        try {
+                            try {
+                                raw.commit();
+                            } catch (SQLException aborted) {
+                                // an expected-throw probe left the transaction
+                                // aborted — discard it instead of re-committing
+                                raw.rollback();
+                            }
+                        } finally {
+                            try {
+                                raw.setAutoCommit(previousAutoCommit);
+                            } finally {
+                                TenantSignedConnectionBinder.clearThreadBinding();
+                                raw.close();
+                            }
+                        }
+                        return null;
+                    }
+                    try {
+                        return method.invoke(raw, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
                 });
     }
 

@@ -6,10 +6,12 @@ import com.sanad.platform.test.MigrationTestSchemaSupport;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import javax.sql.DataSource;
@@ -53,6 +55,7 @@ class HrAuditOutboxAtomicityIntegrationTest {
     private Connection connection;
     private UUID tenantId;
     private DriverManagerDataSource dataSource;
+    private com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -93,7 +96,22 @@ class HrAuditOutboxAtomicityIntegrationTest {
             ps.setString(3, "ws4t3-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(tenantId);
+        // Signed RLS contract (V20261124_2 + G1-i strict gate): no Spring context
+        // exists in this PostgreSQL-Direct fixture, so the documented disposable
+        // signing policy is installed explicitly and restored after each test;
+        // every tenant-data statement below opens its own signed transaction.
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(
+                new JdbcTemplate(ds));
+    }
+
+    @AfterEach
+    void restoreSignedRlsFixture() throws Exception {
+        try {
+            if (connection != null && !connection.isClosed()) connection.close();
+        } finally {
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== AUDIT LEDGER ====================
@@ -199,9 +217,10 @@ class HrAuditOutboxAtomicityIntegrationTest {
         UUID eventId = UUID.randomUUID();
         insertOutboxEvent(eventId, tenantId);
 
-        // No tenant context → zero rows (fail closed).
-        resetTenant();
-        assertThat(queryScalar("SELECT COUNT(*) FROM hr_domain_event_outbox")).isEqualTo("0");
+        // No tenant binding → zero rows (fail closed). The deprecated raw
+        // set_config('','') reset is replaced by a fresh autocommit statement
+        // with no signed context — the V20261124_2 validator returns NULL.
+        assertThat(queryScalarUnbound("SELECT COUNT(*) FROM hr_domain_event_outbox")).isEqualTo("0");
 
         // Wrong tenant → zero rows.
         UUID otherTenant = UUID.randomUUID();
@@ -212,15 +231,14 @@ class HrAuditOutboxAtomicityIntegrationTest {
             ps.setString(3, "ws4t3b-" + otherTenant.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(otherTenant);
-        assertThat(queryScalar("SELECT COUNT(*) FROM hr_domain_event_outbox")).isEqualTo("0");
+        assertThat(queryScalarAs(otherTenant, "SELECT COUNT(*) FROM hr_domain_event_outbox")).isEqualTo("0");
 
-        // Cross-tenant write → rejected by WITH CHECK.
-        assertThatThrownBy(() -> insertOutboxEvent(UUID.randomUUID(), tenantId))
+        // Cross-tenant write → rejected by WITH CHECK (bound as otherTenant,
+        // row tenant_id = tenantId).
+        assertThatThrownBy(() -> insertOutboxEventAs(otherTenant, UUID.randomUUID(), tenantId))
                 .isInstanceOf(SQLException.class);
 
         // Restore context and confirm the row is still only visible to its owner.
-        setTenant(tenantId);
         assertThat(queryScalar("SELECT COUNT(*) FROM hr_domain_event_outbox")).isEqualTo("1");
     }
 
@@ -232,71 +250,109 @@ class HrAuditOutboxAtomicityIntegrationTest {
 
     private UUID appendAuditWithState(String beforeState, String afterState, String result) throws Exception {
         UUID auditId = UUID.randomUUID();
-        String sql = "INSERT INTO hr_audit_ledger (id, tenant_id, actor_user_id, action, resource_type, resource_id, " +
-                "data_classification, before_state, after_state, result, occurred_at) " +
-                "VALUES (?,?,?, 'TEST.ACTION', 'EMPLOYMENT', ?, 'OPERATIONAL', ?::jsonb, ?::jsonb, ?, NOW())";
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            ps.setObject(1, auditId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, UUID.randomUUID());
-            ps.setObject(4, UUID.randomUUID());
-            ps.setString(5, beforeState);
-            ps.setString(6, afterState);
-            ps.setString(7, result);
-            ps.executeUpdate();
-        }
+        executeUpdate(
+                "INSERT INTO hr_audit_ledger (id, tenant_id, actor_user_id, action, resource_type, resource_id, " +
+                        "data_classification, before_state, after_state, result, occurred_at) " +
+                        "VALUES (?,?,?, 'TEST.ACTION', 'EMPLOYMENT', ?, 'OPERATIONAL', ?::jsonb, ?::jsonb, ?, NOW())",
+                ps -> {
+                    ps.setObject(1, auditId);
+                    ps.setObject(2, tenantId);
+                    ps.setObject(3, UUID.randomUUID());
+                    ps.setObject(4, UUID.randomUUID());
+                    ps.setString(5, beforeState);
+                    ps.setString(6, afterState);
+                    ps.setString(7, result);
+                });
         return auditId;
     }
 
     private void insertOutboxEvent(String payload) throws Exception {
-        insertOutboxEvent(UUID.randomUUID(), tenantId, payload);
+        insertOutboxEventAs(tenantId, UUID.randomUUID(), tenantId, payload);
     }
 
     private void insertOutboxEvent(UUID eventId, UUID ownerTenantId) throws Exception {
-        insertOutboxEvent(eventId, ownerTenantId, "{\"state\":\"redacted\"}");
+        // Positive path only: the acting tenant equals the row owner tenant.
+        insertOutboxEventAs(ownerTenantId, eventId, ownerTenantId, "{\"state\":\"redacted\"}");
     }
 
-    private void insertOutboxEvent(UUID eventId, UUID ownerTenantId, String payload) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
+    private void insertOutboxEventAs(UUID actingTenant, UUID eventId, UUID ownerTenantId) throws Exception {
+        insertOutboxEventAs(actingTenant, eventId, ownerTenantId, "{\"state\":\"redacted\"}");
+    }
+
+    private void insertOutboxEventAs(UUID actingTenant, UUID eventId, UUID ownerTenantId, String payload) throws Exception {
+        executeUpdateAs(actingTenant,
                 "INSERT INTO hr_domain_event_outbox (event_id, tenant_id, event_type, event_version, aggregate_type, " +
                         "aggregate_id, payload, occurred_at) VALUES (?,?, 'HRM.TEST.EVENT.v1', 1, 'EMPLOYMENT', ?, " +
-                        "?::jsonb, NOW())")) {
-            ps.setObject(1, eventId);
-            ps.setObject(2, ownerTenantId);
-            ps.setObject(3, UUID.randomUUID());
-            ps.setString(4, payload);
-            ps.executeUpdate();
+                        "?::jsonb, NOW())",
+                ps -> {
+                    ps.setObject(1, eventId);
+                    ps.setObject(2, ownerTenantId);
+                    ps.setObject(3, UUID.randomUUID());
+                    ps.setString(4, payload);
+                });
+    }
+
+    /** Signed read scoped to the fixture tenant (raw session GUC is untrusted after V20261124_2). */
+    private String queryScalar(String sql) throws Exception {
+        return queryScalarAs(tenantId, sql);
+    }
+
+    /** Signed read scoped to an explicit fixture tenant (trusted re-scope, last-call-wins). */
+    private String queryScalarAs(UUID actingTenant, String sql) throws Exception {
+        try {
+            connection.setAutoCommit(false);
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(connection, actingTenant);
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        } finally {
+            try {
+                connection.rollback();
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 
-    private String queryScalar(String sql) throws Exception {
+    /** Unbound autocommit read — proves fail-closed visibility (no signed tenant context). */
+    private String queryScalarUnbound(String sql) throws Exception {
         try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
             rs.next();
             return rs.getString(1);
         }
     }
 
+    /** Signed short transaction for the fixture tenant's own writes. */
     private void executeUpdate(String sql, SqlBinder binder) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            if (binder != null) binder.bind(ps);
-            ps.executeUpdate();
+        executeUpdateAs(tenantId, sql, binder);
+    }
+
+    /** Signed short transaction for an explicit acting tenant (trusted re-scope). */
+    private void executeUpdateAs(UUID actingTenant, String sql, SqlBinder binder) throws Exception {
+        try {
+            connection.setAutoCommit(false);
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(connection, actingTenant);
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                if (binder != null) binder.bind(ps);
+                ps.executeUpdate();
+            }
+            connection.commit();
+        } catch (Exception e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            try {
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 
     private interface SqlBinder {
         void bind(PreparedStatement ps) throws Exception;
-    }
-
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString()); ps.execute();
-        }
-    }
-
-    private void resetTenant() throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', '', false)")) {
-            ps.execute();
-        }
     }
 
     // ============================================================
@@ -502,17 +558,31 @@ class HrAuditOutboxAtomicityIntegrationTest {
 
     @Test
     void auditAndOutboxRedactSensitiveKeysIncludingCaseAndNesting() throws Throwable {
-        setTenant(tenantId);
         Object auditService = newAuditService();
         Object before = JSON.readTree("{\"worker\":{\"nationalId\":\"RAW-PII-SENTINEL-1\",\"displayName\":\"Safe Display\"},\"PassWord\":\"RAW-SECRET-SENTINEL-2\"}");
         Object after = JSON.readTree("{\"notes\":[{\"Iban\":\"RAW-PII-SENTINEL-3\"},\"safe-note\"],\"apiKey\":\"RAW-KEY-SENTINEL-4\"}");
         Object record = auditRecord(tenantId, null, "HRM.EMPLOYEE.ACTIVATED", "EMPLOYMENT",
                 UUID.randomUUID(), before, after);
+        // Signed RLS contract: the caller-managed connection participates in an
+        // explicit signed transaction (autocommit sessions cannot carry a
+        // trusted tenant binding; the deprecated session set_config is untrusted).
         try (Connection raw = dataSource.getConnection()) {
-            raw.setAutoCommit(true);
-            setTenantOn(raw, tenantId);
-            invoke(auditService, "appendMutationAudit",
-                    new Class<?>[]{Connection.class, record.getClass()}, raw, record);
+            raw.setAutoCommit(false);
+            try {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(raw, tenantId);
+                invoke(auditService, "appendMutationAudit",
+                        new Class<?>[]{Connection.class, record.getClass()}, raw, record);
+                raw.commit();
+            } catch (Throwable t) {
+                try { raw.rollback(); } catch (SQLException rb) { t.addSuppressed(rb); }
+                throw t;
+            } finally {
+                try {
+                    raw.setAutoCommit(true);
+                } finally {
+                    com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+                }
+            }
         }
 
         String ledgerText = queryScalar(
@@ -534,10 +604,22 @@ class HrAuditOutboxAtomicityIntegrationTest {
                 "HRM.EMPLOYEE.ACTIVATED.v1", 1, "EMPLOYMENT", UUID.randomUUID(), tenantId,
                 null, null, Instant.now(), null, null, null, "OPERATIONAL", payload);
         try (Connection raw = dataSource.getConnection()) {
-            raw.setAutoCommit(true);
-            setTenantOn(raw, tenantId);
-            invoke(publisher, "publish", new Class<?>[]{Connection.class, DomainEventEnvelope.class},
-                    raw, envelope);
+            raw.setAutoCommit(false);
+            try {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(raw, tenantId);
+                invoke(publisher, "publish", new Class<?>[]{Connection.class, DomainEventEnvelope.class},
+                        raw, envelope);
+                raw.commit();
+            } catch (Throwable t) {
+                try { raw.rollback(); } catch (SQLException rb) { t.addSuppressed(rb); }
+                throw t;
+            } finally {
+                try {
+                    raw.setAutoCommit(true);
+                } finally {
+                    com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+                }
+            }
         }
 
         String outboxText = queryScalar(
@@ -828,62 +910,73 @@ class HrAuditOutboxAtomicityIntegrationTest {
 
     private UUID seedOrganization(UUID tenantId) throws Exception {
         UUID orgId = UUID.randomUUID();
-        try (PreparedStatement ps = connection.prepareStatement(
+        executeUpdate(
                 "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) " +
-                        "VALUES (?, ?, 'Task4 Org', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, orgId);
-            ps.setObject(2, tenantId);
-            ps.executeUpdate();
-        }
+                        "VALUES (?, ?, 'Task4 Org', 'ACTIVE', NOW(), NOW())",
+                ps -> {
+                    ps.setObject(1, orgId);
+                    ps.setObject(2, tenantId);
+                });
         return orgId;
     }
 
     private void linkOrganizationLegalEntity(UUID tenantId, UUID organizationId, UUID legalEntityId) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
+        executeUpdate(
                 "INSERT INTO organization_legal_entities (tenant_id, organization_id, legal_entity_id, effective_from, status) " +
-                        "VALUES (?, ?, ?, DATE '2026-01-01', 'ACTIVE')")) {
-            ps.setObject(1, tenantId);
-            ps.setObject(2, organizationId);
-            ps.setObject(3, legalEntityId);
-            ps.executeUpdate();
-        }
+                        "VALUES (?, ?, ?, DATE '2026-01-01', 'ACTIVE')",
+                ps -> {
+                    ps.setObject(1, tenantId);
+                    ps.setObject(2, organizationId);
+                    ps.setObject(3, legalEntityId);
+                });
     }
 
     private UUID seedUser(UUID tenantId) throws Exception {
         UUID userId = UUID.randomUUID();
-        try (PreparedStatement ps = connection.prepareStatement(
+        executeUpdate(
                 "INSERT INTO users (id, tenant_id, email, status, created_at, updated_at) " +
-                        "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, userId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, userId + "@ws4t4.example.invalid");
-            ps.executeUpdate();
-        }
+                        "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())",
+                ps -> {
+                    ps.setObject(1, userId);
+                    ps.setObject(2, tenantId);
+                    ps.setString(3, userId + "@ws4t4.example.invalid");
+                });
         return userId;
     }
 
     private UUID seedExceptionRule() throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
+        UUID packId = UUID.fromString(executeUpdateReturning(
                 "INSERT INTO hr_country_packs (country_code, pack_code, pack_version, status, effective_from, " +
                         "legal_reviewed_at, legal_reviewed_by, certification_reference) " +
                         "VALUES ('SA', 'WS4-T4-PACK', '1', 'ACTIVE', DATE '2026-01-01', NOW(), 'legal-review', 'TEST-CERT') " +
-                        "RETURNING id")) {
-            try (ResultSet rs = ps.executeQuery()) {
+                        "RETURNING id::text"));
+        return UUID.fromString(executeUpdateReturning(
+                "INSERT INTO hr_compliance_rules (country_pack_id, rule_code, rule_version, operation_code, " +
+                        "enforcement_level, exception_allowed, parameters, official_source_uri, legal_citation, " +
+                        "source_snapshot_sha256, effective_from, last_legal_review_at, reviewed_by, status) " +
+                        "VALUES ('" + packId + "', 'WS4_T4_RULE', '1', 'HRM.STATUTORY.LOCAL_ACTION', 'MANDATORY_WITH_EXCEPTION', " +
+                        "TRUE, '{}'::jsonb, 'https://official-source.test/rule', 'Test citation', REPEAT('a', 64), " +
+                        "DATE '2026-01-01', NOW(), 'legal-review', 'ACTIVE') RETURNING id::text"));
+    }
+
+    /**
+     * Signed short transaction returning a single value from INSERT ... RETURNING
+     * (raw session GUC is untrusted after V20261124_2).
+     */
+    private String executeUpdateReturning(String sql) throws Exception {
+        try {
+            connection.setAutoCommit(false);
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(connection, tenantId);
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
                 rs.next();
-                UUID packId = UUID.fromString(rs.getString(1));
-                try (PreparedStatement ins = connection.prepareStatement(
-                        "INSERT INTO hr_compliance_rules (country_pack_id, rule_code, rule_version, operation_code, " +
-                                "enforcement_level, exception_allowed, parameters, official_source_uri, legal_citation, " +
-                                "source_snapshot_sha256, effective_from, last_legal_review_at, reviewed_by, status) " +
-                                "VALUES (?, 'WS4_T4_RULE', '1', 'HRM.STATUTORY.LOCAL_ACTION', 'MANDATORY_WITH_EXCEPTION', " +
-                                "TRUE, '{}'::jsonb, 'https://official-source.test/rule', 'Test citation', REPEAT('a', 64), " +
-                                "DATE '2026-01-01', NOW(), 'legal-review', 'ACTIVE') RETURNING id")) {
-                    ins.setObject(1, packId);
-                    try (ResultSet rs2 = ins.executeQuery()) {
-                        rs2.next();
-                        return UUID.fromString(rs2.getString(1));
-                    }
-                }
+                return rs.getString(1);
+            }
+        } finally {
+            try {
+                connection.commit();
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
             }
         }
     }
@@ -892,38 +985,31 @@ class HrAuditOutboxAtomicityIntegrationTest {
         legalEntityId = UUID.randomUUID();
         UUID personId = UUID.randomUUID();
         UUID employmentId = UUID.randomUUID();
-        try (PreparedStatement ps = connection.prepareStatement(
+        executeUpdate(
                 "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
-                        "VALUES (?, ?, ?, 'Task4 LE', 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, legalEntityId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, "LE-" + legalEntityId.toString().substring(0, 8));
-            ps.executeUpdate();
-        }
-        try (PreparedStatement ps = connection.prepareStatement(
-                "INSERT INTO hr_people (id, tenant_id, first_name, last_name, display_name) VALUES (?, ?, 'Task', 'Four', 'Task Four')")) {
-            ps.setObject(1, personId);
-            ps.setObject(2, tenantId);
-            ps.executeUpdate();
-        }
-        try (PreparedStatement ps = connection.prepareStatement(
+                        "VALUES (?, ?, ?, 'Task4 LE', 'SA', 'SA', 'ACTIVE', NOW(), NOW())",
+                ps -> {
+                    ps.setObject(1, legalEntityId);
+                    ps.setObject(2, tenantId);
+                    ps.setString(3, "LE-" + legalEntityId.toString().substring(0, 8));
+                });
+        executeUpdate(
+                "INSERT INTO hr_people (id, tenant_id, first_name, last_name, display_name) VALUES (?, ?, 'Task', 'Four', 'Task Four')",
+                ps -> {
+                    ps.setObject(1, personId);
+                    ps.setObject(2, tenantId);
+                });
+        executeUpdate(
                 "INSERT INTO hr_employees (id, tenant_id, person_id, legal_entity_id, employee_number, " +
                         "first_name, last_name, display_name, employment_type, status, hire_date, version, created_at, updated_at) " +
-                        "VALUES (?, ?, ?, ?, ?, 'Task', 'Four', 'Task Four', 'FULL_TIME', 'PENDING_ONBOARDING', DATE '2026-01-01', 0, NOW(), NOW())")) {
-            ps.setObject(1, employmentId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, personId);
-            ps.setObject(4, legalEntityId);
-            ps.setString(5, "E-" + employmentId.toString().substring(0, 8));
-            ps.executeUpdate();
-        }
+                        "VALUES (?, ?, ?, ?, ?, 'Task', 'Four', 'Task Four', 'FULL_TIME', 'PENDING_ONBOARDING', DATE '2026-01-01', 0, NOW(), NOW())",
+                ps -> {
+                    ps.setObject(1, employmentId);
+                    ps.setObject(2, tenantId);
+                    ps.setObject(3, personId);
+                    ps.setObject(4, legalEntityId);
+                    ps.setString(5, "E-" + employmentId.toString().substring(0, 8));
+                });
         return employmentId;
-    }
-
-    private void setTenantOn(Connection raw, UUID tenant) throws Exception {
-        try (PreparedStatement ps = raw.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString());
-            ps.execute();
-        }
     }
 }

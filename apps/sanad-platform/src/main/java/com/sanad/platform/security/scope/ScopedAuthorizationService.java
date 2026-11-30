@@ -6,6 +6,7 @@ import com.sanad.platform.hr.security.HrAuthorizationResourceContext;
 import com.sanad.platform.hr.security.HrResourceContextResolver;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -27,6 +28,18 @@ public class ScopedAuthorizationService {
         this.resourceContextResolver = Objects.requireNonNull(resourceContextResolver, "resourceContextResolver");
     }
 
+    /**
+     * V20261124_2 signed-RLS contract: BOTH halves of the decision — the
+     * coarse capability evaluation AND the effective-scope-grant query — must
+     * execute inside ONE transaction that carries the HMAC-signed tenant
+     * binding. Without this boundary the scope-grant query ran in autocommit
+     * on an unbound pooled connection; FORCE RLS on access_scope_grants
+     * correctly returned zero rows and every not-transactional caller was
+     * denied (fail-closed, but wrongly). Read-only: this method never writes.
+     * Unauthenticated callers keep the strict-gate fail-closed refusal of
+     * TenantRlsConnectionHandler (no bypass — the binding stays HMAC-signed).
+     */
+    @Transactional(readOnly = true)
     public ScopedAuthorizationDecision authorize(ScopedAuthorizationRequest request) {
         if (request == null || request.tenantId() == null || request.userId() == null
                 || request.capabilityCode() == null || request.capabilityCode().isBlank()

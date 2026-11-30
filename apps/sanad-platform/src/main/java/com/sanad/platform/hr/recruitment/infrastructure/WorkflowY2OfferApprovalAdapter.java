@@ -1,6 +1,7 @@
 package com.sanad.platform.hr.recruitment.infrastructure;
 
 import com.sanad.platform.hr.recruitment.application.OfferApprovalWorkflowPort;
+import org.springframework.transaction.annotation.Transactional;
 import com.sanad.platform.workflow.application.WorkflowEntitlementGuard;
 import com.sanad.platform.workflow.application.WorkflowExecutionService;
 import com.sanad.platform.workflow.application.WorkflowGraphExecutionService;
@@ -77,6 +78,7 @@ public class WorkflowY2OfferApprovalAdapter implements OfferApprovalWorkflowPort
     }
 
     @Override
+    @Transactional
     public UUID startOfferApproval(UUID tenantId, UUID offerId, UUID offerVersionId, UUID submittedBy) {
         entitlementGuard.requireWorkflowEnabled(tenantId);
         WorkflowDefinition definition = findOrPublishDefinition(tenantId, submittedBy);
@@ -108,6 +110,7 @@ public class WorkflowY2OfferApprovalAdapter implements OfferApprovalWorkflowPort
     }
 
     @Override
+    @Transactional(readOnly = true)
     public ApprovalSnapshot loadApprovalOutcome(UUID tenantId, UUID workflowInstanceId) {
         Optional<WorkflowInstance> instance = instanceRepository.findById(tenantId, workflowInstanceId);
         if (instance.isEmpty()) {
