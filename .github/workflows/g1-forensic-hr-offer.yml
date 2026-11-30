@@ -1,0 +1,401 @@
+name: G1 Forensic HR Offer Timeout (isolated evidence only)
+
+on:
+  push:
+    branches: [forensic/g1-offer-timeout-20261201]
+    paths:
+      - '.github/workflows/g1-forensic-hr-offer.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: G1 Forensic HR Offer Isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://127.0.0.1:5432/sanad?prepareThreshold=0
+      SPRING_DATASOURCE_USERNAME: sanad
+      SPRING_DATASOURCE_DRIVER_CLASS_NAME: org.postgresql.Driver
+      # ORDER 11: dedicated control-plane connection identity (password via
+      # GITHUB_ENV from the provisioning step; never committed).
+      SANAD_CONTROL_PLANE_DB_URL: jdbc:postgresql://127.0.0.1:5432/sanad?prepareThreshold=0
+      SANAD_CONTROL_PLANE_DB_USERNAME: sanad_control_plane
+      SPRING_PROFILES_ACTIVE: default
+      FLYWAY_ENABLED: 'true'
+      FLYWAY_BASELINE_ON_MIGRATE: 'true'
+      FLYWAY_VALIDATE_ON_MIGRATE: 'false'
+      JPA_DDL_AUTO: validate
+
+    defaults:
+      run:
+        working-directory: apps/sanad-platform
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Security evidence classifier regression
+        working-directory: ${{ github.workspace }}
+        run: python3 tests/security/test_rls_evidence.py
+
+      - name: Unified Workflow final-closure contract
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/ci/test_workflow_final_closure_unified.py
+
+      - name: Subscription #1055 comprehensive closure contract
+        working-directory: ${{ github.workspace }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/ci/test_subscription_1055_comprehensive_closure.py
+
+      - name: Start host-native PostgreSQL (no containers)
+        # G0 reconciliation directive: GITHUB_POSTGRES_SERVICE_CONTAINER is
+        # forbidden. The runner image ships a real PostgreSQL server — start
+        # it natively and prove availability, or FAIL CLOSED.
+        run: |
+          set -euo pipefail
+          command -v psql >/dev/null 2>&1 || {
+            echo "::error::ENVIRONMENT_BLOCKER=HOST_NATIVE_POSTGRESQL_UNAVAILABLE (psql not found on runner)"
+            exit 1
+          }
+          psql --version
+          sudo systemctl start postgresql || {
+            echo "::error::ENVIRONMENT_BLOCKER=HOST_NATIVE_POSTGRESQL_UNAVAILABLE (cluster failed to start)"
+            exit 1
+          }
+          for i in $(seq 1 30); do
+            if pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          pg_isready -h 127.0.0.1 -p 5432
+
+      - name: Provision application role + databases + test RLS user
+        # Connects as the `postgres` bootstrap SUPERUSER (peer auth over the
+        # unix socket — no passwords in logs) to provision:
+        #   1. The `sanad` application role (NOSUPERUSER NOCREATEDB
+        #      NOCREATEROLE NOBYPASSRLS, LOGIN with a per-run ephemeral password).
+        #   2. The disposable `sanad` database, owned by `sanad` so Flyway
+        #      tables are owned by the application role and FORCE RLS
+        #      applies to the owner (the RC-1 security contract).
+        #   3. The disposable `test_migration` database owned by `sanad`
+        #      (used by MigrationTestSchemaSupport-leveraging tests +
+        #      the least-privilege R0-C test).
+        #   4. CONNECT on the `postgres` maintenance DB for `sanad`.
+        #   5. USAGE + CREATE on schema public for `sanad`.
+        #   6. The `crm_contact_rls_test_user` role (C2 RLS test user).
+        # NOTE: the heredoc body is SQL — only -- comments are allowed inside it.
+        run: |
+          # Generate a per-run credential for the disposable RLS test role.
+          # It is never committed and is masked in Actions logs.
+          app_password="$(openssl rand -hex 24)"
+          rls_test_password="$(openssl rand -hex 24)"
+          test -n "$app_password" && test -n "$rls_test_password"
+          echo "::add-mask::$app_password"
+          echo "::add-mask::$rls_test_password"
+          echo "SPRING_DATASOURCE_PASSWORD=$app_password" >> "$GITHUB_ENV"
+          # D6 probe uses the existing restricted sanad identity (NOBYPASSRLS).
+          echo "SPRING_PROBE_USERNAME=sanad" >> "$GITHUB_ENV"
+          echo "SPRING_PROBE_PASSWORD=$app_password" >> "$GITHUB_ENV"
+          echo "CRM_RLS_TEST_PASSWORD=$rls_test_password" >> "$GITHUB_ENV"
+          # ORDER 11: per-run ephemeral control-plane connection credential.
+          cp_password="$(openssl rand -hex 24)"
+          test -n "$cp_password"
+          echo "::add-mask::$cp_password"
+          echo "SANAD_CONTROL_PLANE_DB_PASSWORD=$cp_password" >> "$GITHUB_ENV"
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -v app_password="$app_password" -v rls_test_password="$rls_test_password" -v cp_password="$cp_password" <<'SQL'
+          -- 1. Application role `sanad` (least-privilege LOGIN).
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sanad') THEN
+              CREATE ROLE sanad WITH LOGIN;
+            END IF;
+          END $$;
+          ALTER ROLE sanad PASSWORD :'app_password';
+          ALTER ROLE sanad NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+          -- P0 migrator/runtime separation (V20261103_1): the chain requires the
+          -- dedicated migration role to exist cluster-wide (NOLOGIN: CI runs the
+          -- chain as `sanad` in the fixture topology; the separated topology is
+          -- certified by tests/security/migrator-separation/run-separation-cert.sh).
+          SELECT 'CREATE ROLE sanad_migrator NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sanad_migrator')\gexec
+
+          -- P0 V20261111_1 (service_callback_replay RLS closure): the chain
+          -- requires the dedicated expired-row cleanup role cluster-wide, with a
+          -- NON-INHERITING (SET-only) membership for the runtime identity — the
+          -- scheduled sweep switches to it inside its own transaction, but the
+          -- runtime must never inherit its cross-tenant expired-row visibility.
+          SELECT 'CREATE ROLE sanad_callback_replay_cleanup NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sanad_callback_replay_cleanup')\gexec
+          ALTER ROLE sanad_callback_replay_cleanup NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_auth_members m
+                             JOIN pg_roles g ON g.oid = m.roleid
+                             JOIN pg_roles r ON r.oid = m.member
+                            WHERE g.rolname = 'sanad_callback_replay_cleanup'
+                              AND r.rolname = 'sanad') THEN
+              GRANT sanad_callback_replay_cleanup TO sanad WITH INHERIT FALSE;
+            END IF;
+          END $$;
+
+          -- ORDER 11 / G1-C4 PR-2 (V20261118_1/V20261118_2): dedicated
+          -- control-plane CONNECTION identity holding the tenants +
+          -- access_capabilities lifecycle DML. LOGIN with a per-run
+          -- ephemeral password (masked, GITHUB_ENV only — never committed).
+          -- There is deliberately NO membership between sanad and
+          -- sanad_control_plane in either direction: the runtime must not
+          -- be able to SET ROLE into the control plane. Any cluster
+          -- provisioned earlier with the deprecated membership contract is
+          -- corrected here (fail-closed REVOKE).
+          SELECT 'CREATE ROLE sanad_control_plane LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sanad_control_plane')\gexec
+          ALTER ROLE sanad_control_plane NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS LOGIN;
+          ALTER ROLE sanad_control_plane PASSWORD :'cp_password';
+          DO $$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_auth_members m
+                         JOIN pg_roles g ON g.oid = m.roleid
+                         JOIN pg_roles r ON r.oid = m.member
+                        WHERE g.rolname = 'sanad_control_plane'
+                          AND r.rolname = 'sanad') THEN
+              REVOKE sanad_control_plane FROM sanad;
+            END IF;
+          END $$;
+          DO $$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_auth_members m
+                         JOIN pg_roles g ON g.oid = m.roleid
+                         JOIN pg_roles r ON r.oid = m.member
+                        WHERE g.rolname = 'sanad'
+                          AND r.rolname = 'sanad_control_plane') THEN
+              REVOKE sanad FROM sanad_control_plane;
+            END IF;
+          END $$;
+
+          -- 2. The disposable application database, owned by `sanad`.
+          SELECT 'CREATE DATABASE sanad OWNER sanad'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'sanad')\gexec
+          ALTER DATABASE sanad OWNER TO sanad;
+
+          -- 3. Pre-provision the disposable `test_migration` database
+          --    (used by MigrationTestSchemaSupport-leveraging tests).
+          --    Owned by `sanad` so the application role can Flyway-migrate
+          --    it without needing CREATEDB.
+          SELECT 'CREATE DATABASE test_migration OWNER sanad'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'test_migration')\gexec
+
+          -- 4. CONNECT on the maintenance DB for `sanad`.
+          GRANT CONNECT ON DATABASE postgres TO sanad;
+
+          -- 5. Schema privileges for `sanad` on the `sanad` database.
+          GRANT USAGE, CREATE ON SCHEMA public TO sanad;
+
+          -- Mirror the schema privileges on the test_migration database
+          -- (Flyway will run there as `sanad` too).
+          \c test_migration
+          GRANT USAGE, CREATE ON SCHEMA public TO sanad;
+          \c sanad
+
+          -- 6. Pre-provision the C2 test RLS user (ContactRlsPostgresTest
+          --    asserts presence and refuses to CREATE ROLE itself because
+          --    the production least-privilege contract forbids CREATEROLE
+          --    on the application role).
+          DO $$
+          BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'crm_contact_rls_test_user') THEN
+              CREATE ROLE crm_contact_rls_test_user WITH LOGIN;
+            END IF;
+          END $$;
+          ALTER ROLE crm_contact_rls_test_user PASSWORD :'rls_test_password';
+          ALTER ROLE crm_contact_rls_test_user NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+          SQL
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Restore isolated Maven CI cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/snad-ci-central-v1
+          key: snad-ci-central-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/pom.xml', 'scripts/ci/prepare-maven-central.sh', 'tests/ci/test_maven_central_transport.py') }}
+          restore-keys: |
+            snad-ci-central-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: Configure Maven Central transport
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          python3 tests/ci/test_maven_central_transport.py
+          bash scripts/ci/prepare-maven-central.sh
+
+      - name: Generate ephemeral CRM encryption key
+        shell: bash
+        run: |
+          key="$(openssl rand -base64 32 | tr -d '\n')"
+          test -n "$key"
+          echo "::add-mask::$key"
+          echo "CRM_CUSTOM_FIELD_ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
+
+      - name: Explicit CRM intermediate RLS migration-order gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          class_name="CrmRlsMigrationIntermediateStatePostgresTest"
+          report="target/surefire-reports/TEST-com.sanad.platform.security.rls.${class_name}.xml"
+          rm -f "$report"
+          mvn test -B -ntp -Dtest="${class_name}" -Dsurefire.useFile=false
+          test -s "$report" || {
+            echo "::error::Required PostgreSQL Direct RLS intermediate-state Surefire report was not produced."
+            exit 1
+          }
+          python3 - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          path = sys.argv[1]
+          root = ET.parse(path).getroot()
+          tests = int(root.attrib.get("tests", "0"))
+          failures = int(root.attrib.get("failures", "0"))
+          errors = int(root.attrib.get("errors", "0"))
+          skipped = int(root.attrib.get("skipped", "0"))
+          print(f"INTERMEDIATE_RLS_GATE tests={tests} failures={failures} errors={errors} skipped={skipped}")
+          if tests != 1 or failures or errors or skipped:
+              raise SystemExit("Required intermediate-state PostgreSQL test did not pass exactly once without skips.")
+          PY
+
+      - name: Run tests (PostgreSQL Direct, host-native)
+        env:
+          # Required by ProductionSecurityGuard (prod profile) — ephemeral per-run key
+          CRM_CUSTOM_FIELD_ENCRYPTION_KEY: ${{ env.CRM_CUSTOM_FIELD_ENCRYPTION_KEY }}
+        run: |
+          set +e
+          log_file="${RUNNER_TEMP}/maven-test-console.log"
+          mvn test -B -ntp -Dtest=HrOfferApprovalWorkflowIntegrationTest -DfailIfNoTests=true -Dsurefire.useFile=false > "$log_file" 2>&1 &
+          maven_pid=$!
+          (
+            sleep 75
+            for n in 1 2 3; do
+              if ! kill -0 "$maven_pid" 2>/dev/null; then break; fi
+              echo "=== FORENSIC SNAPSHOT $n ==="
+              date -u
+              jps -lv || true
+              for p in $(jps -q || true); do
+                echo "JVM_PID=$p"
+                timeout 20s jcmd "$p" Thread.print -l 2>&1 | tail -n 3500 || true
+              done
+              sudo -u postgres psql -d sanad -P pager=off -c "SELECT pid,usename,state,wait_event_type,wait_event,now()-xact_start AS xact_age,now()-query_start AS query_age,pg_blocking_pids(pid) AS blockers,md5(query) AS query_md5 FROM pg_stat_activity WHERE datname='sanad' ORDER BY pid;" || true
+              sudo -u postgres psql -d sanad -P pager=off -c "SELECT locktype,mode,granted,count(*) AS n FROM pg_locks GROUP BY 1,2,3 ORDER BY 1,2,3;" || true
+              sleep 75
+            done
+          ) > "$RUNNER_TEMP/hr-offer-forensic-snapshots.log" 2>&1 &
+          watcher=$!
+          ( sleep 450; kill -TERM "$maven_pid" 2>/dev/null || true ) &
+          stopper=$!
+          wait "$maven_pid"
+          maven_status=$?
+          kill "$watcher" "$stopper" 2>/dev/null || true
+          cat "$RUNNER_TEMP/hr-offer-forensic-snapshots.log" || true
+          echo "FORENSIC_MAVEN_EXIT_CODE=$maven_status"
+          maven_status=$?
+          echo "MAVEN_TEST_EXIT_CODE=$maven_status"
+          echo "MAVEN_TEST_LOG_BYTES=$(wc -c < "$log_file")"
+          echo "---- Maven output tail (last 250 lines) ----"
+          tail -n 250 "$log_file"
+          exit "$maven_status"
+
+      - name: Upload Maven execution log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forensic-hr-offer-maven-console
+          path: ${{ runner.temp }}/maven-test-console.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload JVM and PostgreSQL forensic snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-forensic-hr-offer-snapshots
+          path: ${{ runner.temp }}/hr-offer-forensic-snapshots.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Forensic Surefire failure summary
+        if: failure()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import xml.etree.ElementTree as ET
+
+          root = pathlib.Path("target/surefire-reports")
+          out = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"])
+          records = []
+          scanned = 0
+          for file in sorted(root.glob("TEST-*.xml")):
+              scanned += 1
+              try:
+                  tree = ET.parse(file)
+                  for case in tree.iter("testcase"):
+                      for result in case:
+                          if result.tag not in ("failure", "error"):
+                              continue
+                          name = case.attrib.get("classname", "?") + "." + case.attrib.get("name", "?")
+                          message = result.attrib.get("message", "")
+                          trace = (result.text or "").strip()
+                          detail = message or (trace.splitlines()[0] if trace else "No exception details")
+                          records.append((result.tag, name, detail[:320]))
+              except ET.ParseError as exc:
+                  records.append(("xml-error", file.name, str(exc)[:320]))
+          with out.open("a", encoding="utf-8") as report:
+              report.write("\n## Maven Surefire forensic failures\n")
+              report.write(f"Scanned {scanned} XML reports; failure/error records: {len(records)}\n\n")
+              for kind, name, detail in records[:35]:
+                  report.write(f"- **{kind}** \`{name}\`: {detail.replace(chr(10), ' ') }\n")
+              if len(records) > 35:
+                  report.write(f"\nTruncated list: {len(records) - 35} more failures in uploaded reports.\n")
+              if not records:
+                  report.write("No failing testcase XML found; inspect Maven process failure, fork crash, or workflow logs.\n")
+          print(f"FORENSIC_SUREFIRE_REPORTS={scanned} FAILURES={len(records)}")
+          for kind, name, detail in records[:20]:
+              print(f"FORENSIC {kind} {name}: {detail[:240]}")
+          PY
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: apps/sanad-platform/target/surefire-reports/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Test summary
+        if: always()
+        run: |
+          echo "## Test Results" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          # Parse surefire reports for summary
+          find target/surefire-reports -name "*.txt" -exec grep -H "Tests run:" {} \; 2>/dev/null | \
+            awk -F'[, ]' '{runs+=$4; fail+=$6; err+=$8; skip+=$10} END {print "Total: "runs" tests, "fail" failures, "err" errors, "skip" skipped"}' >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+  # ============================================================
+  # CRM-022 — CRM-specific test gate.
+  # Runs the CRM integration test classes (package
+  # com.sanad.platform.crm.**) in isolation from the full Maven
+  # suite. Intended as a required status check on main.
+  # Reference: docs/crm/CRM-ENTERPRISE-EXECUTION-ROADMAP.md
+  #            (EXEC-PROMPT-CRM-022)
+  # ============================================================
