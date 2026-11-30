@@ -2,6 +2,7 @@ package com.sanad.platform.subscription.rbac;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sanad.platform.crm.test.RlsTestSupport;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -84,10 +85,9 @@ class G1GDynamic403ForensicPostgresTest {
 
         UUID controlTenantId = UUID.fromString(CONTROL_PLANE_TENANT_ID);
         // V20261029_1: roles is FORCE RLS — the lookup must run under the
-        // control-plane tenant GUC (fail-closed otherwise).
+        // HMAC-signed control-plane tenant context (fail-closed otherwise).
         controlRoleId = tx.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, controlTenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, controlTenantId);
             return jdbc.queryForObject(
                     "SELECT id FROM roles WHERE tenant_id = ? AND code = 'ADMIN' AND status = 'ACTIVE' ORDER BY created_at LIMIT 1",
                     UUID.class, controlTenantId);
@@ -98,14 +98,14 @@ class G1GDynamic403ForensicPostgresTest {
         controlAdminEmail = "g1g-control-" + controlUserId + "@forensic.sanad.test";
         // public.users is FORCE RLS (V20261011_3). This test class is NOT @Transactional,
         // so HikariCP returns a different physical connection per jdbc.update() call.
-        // Wrap set_config + INSERT INTO users in ONE tx.executeWithoutResult block so
-        // both share the tx-bound physical connection. is_local=true scopes the GUC to
-        // this transaction only — no session-level leak when the connection is returned
-        // to HikariCP. Control-plane user is in the control tenant (CONTROL_PLANE_TENANT_ID).
+        // Wrap the HMAC-signed tenant binding + INSERT INTO users in ONE
+        // tx.executeWithoutResult block so both share the tx-bound physical
+        // connection. The signed binding is transaction-local (SET LOCAL inside
+        // app_bind_tenant_ctx, HMAC verified against the caller's own txid/pid) —
+        // no session-level leak when the connection is returned to HikariCP.
+        // Control-plane user is in the control tenant (CONTROL_PLANE_TENANT_ID).
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, controlTenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, controlTenantId);
             jdbc.update("""
                     INSERT INTO users (id, tenant_id, email, display_name, status,
                                        password_hash, must_change_password, platform_admin,
@@ -115,10 +115,9 @@ class G1GDynamic403ForensicPostgresTest {
                     passwordEncoder.encode(controlAdminCredential), Timestamp.from(now), Timestamp.from(now));
         });
         // V20261029_1: user_role_assignments is FORCE RLS — seed under the
-        // control-plane tenant GUC.
+        // HMAC-signed control-plane tenant context.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, controlTenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, controlTenantId);
             jdbc.update("""
                     INSERT INTO user_role_assignments
                         (id, tenant_id, user_id, role_id, organization_id, status, created_at, updated_at)
@@ -137,14 +136,12 @@ class G1GDynamic403ForensicPostgresTest {
                 INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at)
                 VALUES (?, 'G1-G Forensic Tenant', ?, 'ACTIVE', ?, ?)
                 """, forensicTenantId, forensicSubdomain, Timestamp.from(now), Timestamp.from(now));
-        // public.users is FORCE RLS (V20261011_3) — wrap set_config + INSERT INTO
-        // users for the forensic tenant admin in ONE tx.executeWithoutResult block
-        // so both share the tx-bound physical connection.
+        // public.users is FORCE RLS (V20261011_3) — wrap the HMAC-signed tenant
+        // binding + INSERT INTO users for the forensic tenant admin in ONE
+        // tx.executeWithoutResult block so both share the tx-bound physical connection.
         UUID forensicTenantIdFinal = forensicTenantId;
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, forensicTenantIdFinal.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, forensicTenantIdFinal);
             jdbc.update("""
                     INSERT INTO users (id, tenant_id, email, display_name, status,
                                        password_hash, must_change_password, platform_admin,
@@ -154,10 +151,10 @@ class G1GDynamic403ForensicPostgresTest {
                     passwordEncoder.encode(tenantAdminCredential), Timestamp.from(now), Timestamp.from(now));
         });
         // V20261029_1: roles / role_capabilities / user_role_assignments are
-        // FORCE RLS — seed the forensic tenant's RBAC chain under its own GUC.
+        // FORCE RLS — seed the forensic tenant's RBAC chain under its own
+        // HMAC-signed tenant context.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, forensicTenantIdFinal.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, forensicTenantIdFinal);
             jdbc.update("""
                     INSERT INTO roles (id, tenant_id, code, name, description, status, created_at, updated_at)
                     VALUES (?, ?, 'ADMIN', 'Administrator', 'G1-G forensic tenant admin', 'ACTIVE', ?, ?)
@@ -178,11 +175,11 @@ class G1GDynamic403ForensicPostgresTest {
         UUID planId = jdbc.queryForObject(
                 "SELECT id FROM saas_plans WHERE status = 'ACTIVE' ORDER BY created_at LIMIT 1", UUID.class);
         // V20261029_1: tenant_subscriptions is FORCE RLS — seed the forensic
-        // tenant's subscription under its own GUC (same tx-scoped pattern as
-        // the identity chain above); fail-closed predicate unchanged.
+        // tenant's subscription under its own HMAC-signed tenant context (same
+        // tx-scoped pattern as the identity chain above); fail-closed predicate
+        // unchanged.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, forensicTenantIdFinal.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, forensicTenantIdFinal);
             jdbc.update("""
                     INSERT INTO tenant_subscriptions (id, tenant_id, plan_id, status, billing_cycle,
                             seat_quantity, credit_balance_minor, started_at, current_period_start,
@@ -221,12 +218,11 @@ class G1GDynamic403ForensicPostgresTest {
             // reference the user. Fix: delete refresh_tokens by tenant_id first.
             // V20261029_1: tenant_subscriptions / user_role_assignments /
             // role_capabilities / roles are FORCE RLS — delete them inside the
-            // tenant-scoped transaction (an unbound DELETE matches zero rows
-            // and would leave rows blocking the tenants delete via FK).
+            // tenant-scoped transaction under the HMAC-signed tenant context (an
+            // unbound DELETE matches zero rows and would leave rows blocking the
+            // tenants delete via FK).
             tx.executeWithoutResult(txStatus -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update("DELETE FROM refresh_tokens WHERE tenant_id = ?", tenantId);
                 jdbc.update("DELETE FROM tenant_subscriptions WHERE tenant_id = ?", tenantId);
                 jdbc.update("DELETE FROM user_role_assignments WHERE tenant_id = ?", tenantId);
@@ -238,15 +234,14 @@ class G1GDynamic403ForensicPostgresTest {
         }
         UUID controlTenantId = UUID.fromString(CONTROL_PLANE_TENANT_ID);
         for (UUID userId : disposableUsers) {
-            // public.users FORCE RLS — wrap set_config + DELETE in tx. Disposable users
-            // are either in the control tenant (CONTROL_PLANE_TENANT_ID) or the forensic
-            // tenant (already deleted in the loop above). Setting control tenant context
+            // public.users FORCE RLS — wrap the HMAC-signed tenant binding + DELETE
+            // in tx. Disposable users are either in the control tenant
+            // (CONTROL_PLANE_TENANT_ID) or the forensic tenant (already deleted in
+            // the loop above). Binding the control-plane tenant (HMAC-signed)
             // covers the control-plane user; for already-deleted forensic users the
             // DELETE is a no-op (RLS USING returns 0 rows).
             tx.executeWithoutResult(txStatus -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, controlTenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, controlTenantId);
                 jdbc.update("DELETE FROM users WHERE id = ?", userId);
             });
         }

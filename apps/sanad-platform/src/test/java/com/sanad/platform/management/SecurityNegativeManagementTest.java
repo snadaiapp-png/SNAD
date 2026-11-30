@@ -95,10 +95,11 @@ class SecurityNegativeManagementTest {
         }
         // public.users is FORCE RLS (V20261011_3). This test class is NOT @Transactional,
         // so HikariCP returns a different physical connection per jdbc.update() call.
-        // Wrap set_config + INSERT INTO users in ONE tx.executeWithoutResult block so
-        // both share the tx-bound physical connection. is_local=true scopes the GUC to
-        // this transaction only — no session-level leak when the connection is returned
-        // to HikariCP. Two users (userA + approverA) in tenantA; userB in tenantB.
+        // Wrap the HMAC-signed tenant binding + INSERT INTO users in ONE
+        // tx.executeWithoutResult block so both share the tx-bound physical
+        // connection. The signed binding is transaction-local (SET LOCAL inside
+        // app_bind_tenant_ctx) — no session-level leak when the connection is
+        // returned to HikariCP. Two users (userA + approverA) in tenantA; userB in tenantB.
         for (var uid : List.of(userA, approverA)) {
             tx.executeWithoutResult(txStatus -> {
                 RlsTestSupport.bindSignedTenant(jdbc, tenantA);
@@ -115,8 +116,9 @@ class SecurityNegativeManagementTest {
         });
 
         // Grant ALL capabilities to both tenants' ADMIN roles.
-        // roles + role_capabilities are FORCE RLS (V20261029_1): bind the tenant
-        // GUC in the SAME transaction as the identity-plane inserts.
+        // roles + role_capabilities are FORCE RLS (V20261029_1): bind the
+        // HMAC-signed tenant context in the SAME transaction as the
+        // identity-plane inserts.
         for (var tid : List.of(tenantA, tenantB)) {
             var uid = tid == tenantA ? userA : userB;
             var roleId = UUID.randomUUID();
@@ -143,10 +145,13 @@ class SecurityNegativeManagementTest {
         return token;
     }
 
-    // V20261029_1 FORCE RLS: legitimate seed/verification paths bind the tenant
-    // GUC (SecurityContext -> TenantRlsConnectionHandler applies SET LOCAL inside
-    // @Transactional service boundaries). The fail-closed denial probes below run
-    // OUTSIDE these helpers and stay unbound — predicate unchanged, not a bypass.
+    // V20261029_1 FORCE RLS: legitimate seed/verification paths bind the
+    // HMAC-signed tenant context (SecurityContext -> TenantRlsConnectionHandler
+    // completes the signed binding protocol inside @Transactional service
+    // boundaries). The cross-tenant denial probes below run under the PROBE
+    // tenant's signed scope (a different, valid fixture tenant) — the RLS
+    // predicate is unchanged and stays fail-closed for rows owned by another
+    // tenant; not a bypass.
     private void runAsTenant(UUID tid, UUID uid, Runnable block) {
         RlsTestSupport.setSecurityContext(tid, uid);
         try {
@@ -218,8 +223,9 @@ class SecurityNegativeManagementTest {
         );
         var created = readAsTenant(tenantA, userA, () -> objectiveService.createObjective(obj));
 
-        // Tenant B should NOT see Tenant A's objective (unbound read — fail closed)
-        var found = objectiveService.findById(tenantB, created.id());
+        // Tenant B (its own HMAC-signed scope) should NOT see Tenant A's objective —
+        // RLS isolation under a different valid signed tenant (fail closed)
+        var found = readAsTenant(tenantB, userB, () -> objectiveService.findById(tenantB, created.id()));
         assertThat(found).isEmpty();
     }
 
@@ -232,8 +238,9 @@ class SecurityNegativeManagementTest {
         );
         var created = readAsTenant(tenantA, userA, () -> kpiService.createDefinition(def));
 
-        // Tenant B should NOT find Tenant A's KPI (unbound read — fail closed)
-        var found = kpiService.findDefinitionById(tenantB, created.id());
+        // Tenant B should NOT find Tenant A's KPI (probe under tenant B's own
+        // signed scope — fail closed)
+        var found = readAsTenant(tenantB, userB, () -> kpiService.findDefinitionById(tenantB, created.id()));
         assertThat(found).isEmpty();
     }
 
@@ -245,8 +252,9 @@ class SecurityNegativeManagementTest {
         );
         var created = readAsTenant(tenantA, userA, () -> riskService.create(risk, userA));
 
-        // Tenant B should NOT find Tenant A's risk (unbound read — fail closed)
-        var found = riskService.findById(tenantB, created.id());
+        // Tenant B should NOT find Tenant A's risk (probe under tenant B's own
+        // signed scope — fail closed)
+        var found = readAsTenant(tenantB, userB, () -> riskService.findById(tenantB, created.id()));
         assertThat(found).isEmpty();
     }
 
@@ -259,8 +267,9 @@ class SecurityNegativeManagementTest {
         );
         var created = readAsTenant(tenantA, userA, () -> decisionService.create(decision, userA));
 
-        // Tenant B should NOT find Tenant A's decision (unbound read — fail closed)
-        var found = decisionService.findById(tenantB, created.id());
+        // Tenant B should NOT find Tenant A's decision (probe under tenant B's own
+        // signed scope — fail closed)
+        var found = readAsTenant(tenantB, userB, () -> decisionService.findById(tenantB, created.id()));
         assertThat(found).isEmpty();
     }
 
@@ -279,8 +288,9 @@ class SecurityNegativeManagementTest {
             }
         });
 
-        // Tenant B should see 0 objectives (not 5) — unbound read (fail closed)
-        var tenantBObjectives = objectiveService.findByTenant(tenantB, 100);
+        // Tenant B should see 0 objectives (not 5) — read under tenant B's own
+        // signed scope (fail closed: Tenant A's rows are invisible)
+        var tenantBObjectives = readAsTenant(tenantB, userB, () -> objectiveService.findByTenant(tenantB, 100));
         assertThat(tenantBObjectives).isEmpty();
     }
 
@@ -296,13 +306,14 @@ class SecurityNegativeManagementTest {
         );
         runAsTenant(tenantB, userB, () -> objectiveService.createObjective(obj));
 
-        // Direct SQL query without tenant context (should see nothing due to RLS)
-        // Without setting app.tenant_id, RLS should return 0 rows
+        // Direct SQL query without a signed tenant context (should see nothing due to RLS)
+        // Without a bound context, RLS should return 0 rows
         var count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM strategic_objectives WHERE code = 'OBJ-RLS-B'",
                 Integer.class);
-        // RLS policy uses current_setting('app.tenant_id', true) which is null in test context
-        // so the policy should evaluate to false and return 0
+        // The enforced V20261124_2 policy reads public.app_tenant_ctx_text()
+        // (HMAC-validated), which is NULL without a signed binding, so the
+        // policy evaluates to false and returns 0
         assertThat(count).isNotNull();
     }
 
@@ -435,9 +446,10 @@ class SecurityNegativeManagementTest {
                 "test.cross.tenant", "v-A", com.sanad.platform.management.api.GovernanceConfigDtos.ConfigType.STRING, null);
         var created = readAsTenant(tenantA, userA, () -> governanceConfigService.create(tenantA, req, null));
 
-        // Tenant B cannot read it — service throws 404 (unbound probes — fail closed)
+        // Tenant B cannot read it — service throws 404 (probe runs under tenant B's
+        // signed scope — fail closed for Tenant A's row)
         org.assertj.core.api.Assertions.assertThatThrownBy(
-                () -> governanceConfigService.get(tenantB, created.id()))
+                () -> readAsTenant(tenantB, userB, () -> governanceConfigService.get(tenantB, created.id())))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
                 .extracting("statusCode").isEqualTo(org.springframework.http.HttpStatus.NOT_FOUND);
 
@@ -445,13 +457,13 @@ class SecurityNegativeManagementTest {
         var updateReq = new com.sanad.platform.management.api.GovernanceConfigDtos.UpdateConfigurationRequest(
                 "v-B-hack", null);
         org.assertj.core.api.Assertions.assertThatThrownBy(
-                () -> governanceConfigService.update(tenantB, created.id(), updateReq, null))
+                () -> readAsTenant(tenantB, userB, () -> governanceConfigService.update(tenantB, created.id(), updateReq, null)))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
                 .extracting("statusCode").isEqualTo(org.springframework.http.HttpStatus.NOT_FOUND);
 
         // Tenant B cannot delete it
         org.assertj.core.api.Assertions.assertThatThrownBy(
-                () -> governanceConfigService.delete(tenantB, created.id(), null))
+                () -> runAsTenant(tenantB, userB, () -> governanceConfigService.delete(tenantB, created.id(), null)))
                 .isInstanceOf(org.springframework.web.server.ResponseStatusException.class)
                 .extracting("statusCode").isEqualTo(org.springframework.http.HttpStatus.NOT_FOUND);
 
@@ -462,8 +474,8 @@ class SecurityNegativeManagementTest {
 
     @Test
     void revenueOversight_isTenantScoped_noCrossTenantLeak() {
-        var overviewA = revenueOversightService.getExecutiveRevenueOverview(tenantA);
-        var overviewB = revenueOversightService.getExecutiveRevenueOverview(tenantB);
+        var overviewA = readAsTenant(tenantA, userA, () -> revenueOversightService.getExecutiveRevenueOverview(tenantA));
+        var overviewB = readAsTenant(tenantB, userB, () -> revenueOversightService.getExecutiveRevenueOverview(tenantB));
         // Both succeed without error and produce valid structures
         assertThat(overviewA).containsKey("crmWonRevenue");
         assertThat(overviewB).containsKey("crmWonRevenue");
@@ -474,8 +486,8 @@ class SecurityNegativeManagementTest {
 
     @Test
     void operationalOverview_isTenantScoped_noCrossTenantLeak() {
-        var overviewA = operationalOverviewService.getOperationalOverview(tenantA);
-        var overviewB = operationalOverviewService.getOperationalOverview(tenantB);
+        var overviewA = readAsTenant(tenantA, userA, () -> operationalOverviewService.getOperationalOverview(tenantA));
+        var overviewB = readAsTenant(tenantB, userB, () -> operationalOverviewService.getOperationalOverview(tenantB));
         assertThat(overviewA).containsKey("modules");
         assertThat(overviewB).containsKey("modules");
         // No cross-tenant data leakage in module summaries
@@ -485,12 +497,12 @@ class SecurityNegativeManagementTest {
 
     @Test
     void executiveReport_tenantIdMatchesRequester() {
-        var reportA = executiveReportService.generateReport(tenantA);
+        var reportA = readAsTenant(tenantA, userA, () -> executiveReportService.generateReport(tenantA));
         @SuppressWarnings("unchecked")
         var metaA = (java.util.Map<String, Object>) reportA.get("_metadata");
         assertThat(metaA.get("tenantId")).isEqualTo(tenantA.toString());
 
-        var reportB = executiveReportService.generateReport(tenantB);
+        var reportB = readAsTenant(tenantB, userB, () -> executiveReportService.generateReport(tenantB));
         @SuppressWarnings("unchecked")
         var metaB = (java.util.Map<String, Object>) reportB.get("_metadata");
         assertThat(metaB.get("tenantId")).isEqualTo(tenantB.toString());
@@ -545,8 +557,12 @@ class SecurityNegativeManagementTest {
 
     @Test
     void systemHealth_isTenantScoped() {
-        var snapshotA = systemHealthAggregationService.aggregate(tenantA);
-        var snapshotB = systemHealthAggregationService.aggregate(tenantB);
+        // The health aggregation opens its own service transactions
+        // (GovernanceConfigurationService.list) that the strict signed-context
+        // gate scopes — probe under each tenant's own authenticated signed
+        // scope, exactly like the authenticated production endpoints.
+        var snapshotA = readAsTenant(tenantA, userA, () -> systemHealthAggregationService.aggregate(tenantA));
+        var snapshotB = readAsTenant(tenantB, userB, () -> systemHealthAggregationService.aggregate(tenantB));
         // Both succeed and produce valid snapshots
         assertThat(snapshotA).isNotNull();
         assertThat(snapshotB).isNotNull();

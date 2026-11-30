@@ -1,5 +1,6 @@
 package com.sanad.platform.security.rls;
 
+import com.sanad.platform.crm.test.RlsTestSupport;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -31,7 +32,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Cause A verification — Hibernate's deferred-flush model is structurally
  * incompatible with multi-tenant JPA fixtures under {@code @Transactional} +
- * {@link TenantRlsConnectionHandler}'s per-tx GUC setting model.
+ * {@link TenantRlsConnectionHandler}'s per-tx signed-context binding model
+ * (V20261124_1/V20261124_2).
  *
  * <h3>Hypothesis to prove</h3>
  * <ol>
@@ -41,12 +43,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  *       INSERT for userA still flushes later (at tx commit or at the next
  *       query). At flush time, the handler fires and EITHER throws
  *       "Tenant identity changed" (if tenantAppliedFor was set during a prior
- *       query) OR sets GUC=tenantB and the row.tenant_id=tenantA INSERT fails
- *       RLS rejection.
+ *       query) OR binds tenantB's signed context and the row.tenant_id=tenantA
+ *       INSERT fails RLS rejection.
  *   <li>In contrast, raw {@code JdbcTemplate.update("INSERT INTO users...")}
- *       with preceding {@code set_config('app.tenant_id', tenantA, true)} on
- *       the SAME tx-bound Connection executes the INSERT immediately with
- *       the correct GUC, with no deferral.
+ *       with a preceding HMAC-SIGNED tenant binding (slot → mint →
+ *       app_bind_tenant_ctx) for tenantA on the SAME tx-bound Connection
+ *       executes the INSERT immediately under the signed scope, with no
+ *       deferral.
  * </ol>
  *
  * <p>The test uses real PostgreSQL with the actual {@code sanad} app role
@@ -68,8 +71,8 @@ class CauseAHibernateDeferredFlushTest {
     /**
      * Prove A1: when the SecurityContextHolder is bound to tenantA and the test
      * re-binds to tenantB mid-tx (before any flush), the deferred INSERT for
-     * userA fails at flush time because the GUC at flush time is tenantB
-     * (the LAST set context), but row.tenant_id=tenantA.
+     * userA fails at flush time because the signed context at flush time is
+     * tenantB (the LAST bound context), but row.tenant_id=tenantA.
      *
      * <p>This is the structural cause for the failures in
      * {@code AccessPersistenceIntegrationTest},
@@ -86,15 +89,20 @@ class CauseAHibernateDeferredFlushTest {
         UUID userB = UUID.randomUUID();
         Instant now = Instant.now();
         try {
-            // Seed tenants (no RLS on tenants)
-            for (UUID tid : List.of(tenantA, tenantB)) {
-                jdbc.update(
-                        "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
-                                + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
-                        tid, "Tenant " + tid.toString().substring(0, 8),
-                        "t-" + tid.toString().substring(0, 8),
-                        Timestamp.from(now), Timestamp.from(now));
-            }
+            // Seed tenants (no RLS on tenants) — pre-authentication control-plane
+            // bootstrap (Idiom 1): the explicit classification keeps the driver
+            // transparent; no signed binding is established and no RLS policy
+            // is bypassed.
+            TenantRlsPreAuthScope.run(() -> {
+                for (UUID tid : List.of(tenantA, tenantB)) {
+                    jdbc.update(
+                            "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
+                                    + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
+                            tid, "Tenant " + tid.toString().substring(0, 8),
+                            "t-" + tid.toString().substring(0, 8),
+                            Timestamp.from(now), Timestamp.from(now));
+                }
+            });
 
             // 1. bindContext(tenantA)
             bindTenantContext(tenantA);
@@ -118,11 +126,12 @@ class CauseAHibernateDeferredFlushTest {
             //      - autoCommit=false ✓
             //      - tenantAppliedFor=NULL (first prepareStatement in this tx)
             //      - currentTenantId()=tenantB (the LAST bind)
-            //      - SET LOCAL app.tenant_id='tenantB', tenantAppliedFor=tenantB
+            //      - handler binds tenantB's HMAC-SIGNED context (app_bind_tenant_ctx),
+            //        tenantAppliedFor=tenantB
             //    Then Hibernate flushes:
             //      - INSERT INTO users (userA, tenant_id=tenantA) → handler sees
             //        tenantAppliedFor=tenantB, currentTenantId()=tenantB → match, no throw
-            //      - INSERT runs with GUC=tenantB
+            //      - INSERT runs under tenantB's signed scope
             //      - Row tenant_id=tenantA → RLS WITH CHECK rejects (tenantA != tenantB)
             assertThatThrownBy(() -> {
                 // Use a JdbcTemplate query that triggers Hibernate's auto-flush by
@@ -130,7 +139,7 @@ class CauseAHibernateDeferredFlushTest {
                 // SaveAndFlush forces Hibernate to flush pending INSERTs.
                 userRepository.saveAndFlush(userBEntity);
             })
-                    .as("Deferred INSERT for userA (tenant_id=tenantA) flushes with GUC=tenantB → RLS rejects")
+                    .as("Deferred INSERT for userA (tenant_id=tenantA) flushes under tenantB's signed scope → RLS rejects")
                     .hasMessageContaining("new row violates row-level security policy for table \"users\"");
         } finally {
             SecurityContextHolder.clearContext();
@@ -139,39 +148,45 @@ class CauseAHibernateDeferredFlushTest {
 
     /**
      * Prove A2: in contrast, raw {@code JdbcTemplate.update("INSERT INTO users...")}
-     * with preceding {@code set_config('app.tenant_id', tenantA, true)} on the SAME
-     * tx-bound Connection executes the INSERT immediately with the correct GUC.
+     * with a preceding HMAC-SIGNED tenant binding for tenantA on the SAME
+     * tx-bound Connection executes the INSERT immediately under the signed scope.
      *
      * <p>This is the production-validated Pattern A2 fix (proven across 23 fixed
-     * test classes at commit 203970b3). The INSERT succeeds because:
+     * test classes at commit 203970b3), migrated to the V20261124_1/V20261124_2
+     * signed contract (the raw GUC is untrusted and fails closed). The INSERT
+     * succeeds because:
      * <ol>
-     *   <li>{@code set_config(is_local=true)} scopes the GUC to the current tx
+     *   <li>the signed binding is transaction-local ({@code SET LOCAL} inside
+     *       {@code app_bind_tenant_ctx}) and validates the HMAC against the
+     *       caller's own txid/pid
      *   <li>{@code jdbc.update("INSERT...")} on the same tx-bound Connection
-     *       uses the GUC just set
+     *       runs under the HMAC-validated signed context the policies consume
      *   <li>No deferral — the INSERT executes immediately
      * </ol>
      */
     @Test
-    @DisplayName("A2: raw JdbcTemplate INSERT with set_config on same Connection succeeds (Pattern A2 mechanics)")
-    void rawJdbcTemplateInsertWithSetConfigSucceeds() {
+    @DisplayName("A2: raw JdbcTemplate INSERT with signed binding on same Connection succeeds (Pattern A2 mechanics)")
+    void rawJdbcTemplateInsertWithSignedBindingSucceeds() {
         TransactionTemplate tx = tx();
         UUID tenantA = UUID.randomUUID();
         UUID userA = UUID.randomUUID();
         Instant now = Instant.now();
         try {
-            jdbc.update(
-                    "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
-                            + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
-                    tenantA, "Tenant A",
-                    "t-" + tenantA.toString().substring(0, 8),
-                    Timestamp.from(now), Timestamp.from(now));
+            // Seed tenant (RLS-off control-plane table) — pre-auth classification
+            // (Idiom 1): driver transparent, no signed binding, no RLS bypass.
+            TenantRlsPreAuthScope.run(() ->
+                    jdbc.update(
+                            "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
+                                    + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
+                            tenantA, "Tenant A",
+                            "t-" + tenantA.toString().substring(0, 8),
+                            Timestamp.from(now), Timestamp.from(now)));
 
-            // Pattern A2: set_config + INSERT in same tx → INSERT executes immediately
-            // with the correct GUC. No Hibernate deferral.
+            // Pattern A2 (signed): HMAC-signed tenant binding + INSERT in the same
+            // tx → INSERT executes immediately under the signed scope. No Hibernate
+            // deferral.
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantA.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantA);
                 jdbc.update(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
@@ -181,14 +196,14 @@ class CauseAHibernateDeferredFlushTest {
                         Timestamp.from(now), Timestamp.from(now));
             });
 
-            // Verify the row was persisted (no SecurityContextHolder needed — raw JDBC)
+            // Verify the row was persisted (no SecurityContextHolder needed — the
+            // signed binding scopes the transaction)
             Integer count = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM users WHERE id = ?", Integer.class, userA);
-            assertThat(count).as("INSERT must succeed with Pattern A2 mechanics").isEqualTo(1);
+            assertThat(count).as("INSERT must succeed with Pattern A2 signed mechanics").isEqualTo(1);
         } finally {
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantA.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantA);
                 jdbc.update("DELETE FROM users WHERE id = ?", userA);
             });
             jdbc.update("DELETE FROM tenants WHERE id = ?", tenantA);
@@ -196,50 +211,52 @@ class CauseAHibernateDeferredFlushTest {
     }
 
     /**
-     * Prove A3: the GUC at INSERT execution time can be inspected via
-     * {@code current_setting('app.tenant_id', true)}. This proves the
-     * timing claim — when the INSERT executes, the GUC has a specific value
-     * that we can capture.
+     * Prove A3: the HMAC-validated signed context at INSERT execution time can
+     * be inspected via {@code public.app_tenant_ctx_text()} — the exact value
+     * the enforced V20261124_2 policies consume. This proves the timing claim —
+     * when the INSERT executes, the signed context has a specific value that we
+     * can capture.
      */
     @Test
-    @DisplayName("A3: GUC at INSERT execution can be inspected via current_setting()")
-    void gucAtInsertExecutionCanBeInspected() {
+    @DisplayName("A3: signed context at INSERT execution can be inspected via public.app_tenant_ctx_text()")
+    void signedContextAtInsertExecutionCanBeInspected() {
         TransactionTemplate tx = tx();
         UUID tenantA = UUID.randomUUID();
         UUID userA = UUID.randomUUID();
         Instant now = Instant.now();
         try {
-            jdbc.update(
-                    "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
-                            + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
-                    tenantA, "Tenant A",
-                    "t-" + tenantA.toString().substring(0, 8),
-                    Timestamp.from(now), Timestamp.from(now));
+            // Seed tenant (RLS-off control-plane table) — pre-auth classification
+            // (Idiom 1): driver transparent, no signed binding, no RLS bypass.
+            TenantRlsPreAuthScope.run(() ->
+                    jdbc.update(
+                            "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
+                                    + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
+                            tenantA, "Tenant A",
+                            "t-" + tenantA.toString().substring(0, 8),
+                            Timestamp.from(now), Timestamp.from(now)));
 
-            // Capture the GUC at INSERT execution time by using a single SQL statement
-            // that does INSERT ... RETURNING current_setting('app.tenant_id', true)
-            String gucAtInsert = tx.execute(s -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantA.toString());
+            // Capture the HMAC-validated signed context at INSERT execution time by
+            // using a single SQL statement that does
+            // INSERT ... RETURNING public.app_tenant_ctx_text()
+            String signedCtxAtInsert = tx.execute(s -> {
+                RlsTestSupport.bindSignedTenant(jdbc, tenantA);
                 return jdbc.queryForObject(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
                                 + "VALUES (?, ?, ?, 'Cause A User', 'ACTIVE', 'dummy', ?, ?) "
-                                + "RETURNING current_setting('app.tenant_id', true) AS guc_at_insert",
+                                + "RETURNING public.app_tenant_ctx_text() AS signed_ctx_at_insert",
                         String.class,
                         userA, tenantA,
                         "cause-a-guc-" + userA.toString().substring(0, 8) + "@example.test",
                         Timestamp.from(now), Timestamp.from(now));
             });
 
-            assertThat(gucAtInsert)
-                    .as("GUC at INSERT execution must match the tenant_id set by set_config")
+            assertThat(signedCtxAtInsert)
+                    .as("HMAC-validated context at INSERT execution must match the signed-bound tenant")
                     .isEqualTo(tenantA.toString());
         } finally {
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantA.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantA);
                 jdbc.update("DELETE FROM users WHERE id = ?", userA);
             });
             jdbc.update("DELETE FROM tenants WHERE id = ?", tenantA);
