@@ -6,11 +6,15 @@ import com.sanad.platform.hr.performance.domain.PerformanceReview;
 import com.sanad.platform.hr.performance.domain.PerformanceReview.ReviewStatus;
 import com.sanad.platform.hr.performance.infrastructure.PerformanceReviewRepository;
 import com.sanad.platform.hr.time.application.HrEmploymentScopeResolver;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.security.access.AccessDeniedException;
 
@@ -19,7 +23,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.UUID;
 
@@ -35,11 +38,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * canonical Person/Employment graphs and PRIMARY assignments are created
  * deterministically, so test order can never influence results.</p>
  *
- * <p>Tenant context: in production the platform middleware provides
- * {@code app.tenant_id} on every pooled connection before HR services run.
- * The harness reproduces that contract with a tenant-context DataSource
- * driven by the current test's tenant; repositories still re-assert the
- * tenant transaction-locally, and FORCE RLS stays fully enforced.</p>
+ * <p>Tenant context: in production the platform middleware provides the
+ * HMAC-signed tenant context on every pooled transaction before HR services
+ * run. The harness reproduces that contract with the SAME signed binding
+ * protocol (V20261124_1/_2): seed transactions carry an explicit signed bind,
+ * the scope resolver reads through a per-acquisition signed DataSource, and
+ * repositories re-assert the tenant transaction-locally. FORCE RLS stays
+ * fully enforced.</p>
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class HrG3ReviewServiceTest {
@@ -55,6 +60,7 @@ class HrG3ReviewServiceTest {
     private static final ThreadLocal<UUID> CURRENT_TENANT = new ThreadLocal<>();
 
     private DataSource dataSource;
+    private TenantGucDataSource scopeResolverDs;
     private HrEmploymentScopeResolver scopeResolver;
     private PerformanceReviewRepository repository;
     private HrPerformanceReviewService service;
@@ -66,8 +72,26 @@ class HrG3ReviewServiceTest {
                         || "sanad".equals(System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "")),
                 "PostgreSQL Direct tests require SPRING_DATASOURCE_URL"
         );
-        dataSource = new TenantContextDataSource();
-        scopeResolver = new HrEmploymentScopeResolver(new org.springframework.jdbc.core.JdbcTemplate(dataSource));
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the production repository's self-binding
+        // (TenantSignedConnectionBinder) and the fixture's signed seed
+        // transactions both mint macs the enforced policies accept. The policy
+        // mirrors TenantRlsSecurityConfig on a fixture topology — the
+        // documented fixture key that V20261124_2 provisions DB-side (or the
+        // env operator key). NEVER production evidence.
+        String keyHex = TenantGucDataSource.signingKeyHex();
+        boolean fixtureFallback =
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".equals(keyHex);
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(keyHex), fixtureFallback),
+                true));
+        dataSource = new DriverManagerDataSource(DB_URL, DB_USER, DB_PASSWORD);
+        // The scope resolver reads tenant-scoped HR tables on plain JdbcTemplate
+        // paths that carry no Spring tenant context, so its DataSource must
+        // establish the signed binding per acquisition (actAs switches the
+        // default tenant; acquisitions without a default fail closed).
+        scopeResolverDs = new TenantGucDataSource(dataSource, null);
+        scopeResolver = new HrEmploymentScopeResolver(new JdbcTemplate(scopeResolverDs));
         repository = new PerformanceReviewRepository(dataSource);
         service = new HrPerformanceReviewService(repository, scopeResolver);
     }
@@ -287,12 +311,16 @@ class HrG3ReviewServiceTest {
 
     private void actAs(UUID tenantId) {
         CURRENT_TENANT.set(tenantId);
+        // The scope resolver's acquisitions now carry the signed binding for
+        // this tenant (repository calls bind explicitly from their own args).
+        scopeResolverDs.setDefaultTenant(tenantId);
     }
 
     /** Seeds the tenant row exactly once per test; graph helpers never seed tenants. */
     private void seedTenantOnce(UUID tenantId) {
+        // tenants is ENABLE-RLS and the fixture connection is the table owner:
+        // no tenant binding is required (and none must be forged).
         try (Connection conn = dataSource.getConnection()) {
-            CURRENT_TENANT.remove();
             seedTenant(conn, tenantId);
         } catch (SQLException e) {
             throw new IllegalStateException("fixture failed: " + e.getMessage(), e);
@@ -306,7 +334,11 @@ class HrG3ReviewServiceTest {
 
     private UUID employmentOf(UUID tenantId, UUID userId) {
         try (Connection conn = dataSource.getConnection()) {
-            setTenant(conn, tenantId);
+            // Signed-bound read (V20261124_1/_2): the employment lookup joins
+            // FORCE-RLS tenant tables, so it runs inside ONE signed-bound
+            // explicit transaction.
+            conn.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(conn, tenantId);
             try (PreparedStatement ps = conn.prepareStatement(
                     "SELECT e.id FROM hr_employees e "
                     + "JOIN hr_people p ON p.id = e.person_id AND p.tenant_id = e.tenant_id "
@@ -319,6 +351,8 @@ class HrG3ReviewServiceTest {
                     }
                     return (UUID) rs.getObject(1);
                 }
+            } finally {
+                conn.rollback();
             }
         } catch (SQLException e) {
             throw new IllegalStateException("fixture failed: " + e.getMessage(), e);
@@ -332,14 +366,23 @@ class HrG3ReviewServiceTest {
 
     private UUID seedCanonicalEmployeeGraph(UUID tenantId, UUID userId, String first, String last) {
         try (Connection conn = dataSource.getConnection()) {
-            CURRENT_TENANT.remove(); // fixture connections set context explicitly
-            setTenant(conn, tenantId);
-            UUID seededUserId = seedUser(conn, tenantId, userId);
-            UUID personId = seedPerson(conn, tenantId, seededUserId, first, last);
-            UUID legalEntityId = seedLegalEntity(conn, tenantId);
-            seedEmployment(conn, tenantId, personId, legalEntityId);
-            return seededUserId;
-        } catch (SQLException e) {
+            // Signed-bound seed transaction (V20261124_1/_2 contract): users,
+            // people, legal entities and employments are tenant-scoped under
+            // enforced FORCE RLS.
+            conn.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(conn, tenantId);
+            try {
+                UUID seededUserId = seedUser(conn, tenantId, userId);
+                UUID personId = seedPerson(conn, tenantId, seededUserId, first, last);
+                UUID legalEntityId = seedLegalEntity(conn, tenantId);
+                seedEmployment(conn, tenantId, personId, legalEntityId);
+                conn.commit();
+                return seededUserId;
+            } catch (SQLException | RuntimeException failure) {
+                conn.rollback();
+                throw failure;
+            }
+        } catch (SQLException | RuntimeException e) {
             throw new IllegalStateException("fixture failed: " + e.getMessage(), e);
         }
     }
@@ -356,49 +399,31 @@ class HrG3ReviewServiceTest {
             String label,
             LocalDate managerAssignmentEffectiveTo) {
         try (Connection conn = dataSource.getConnection()) {
-            CURRENT_TENANT.remove(); // fixture connections set context explicitly
-            setTenant(conn, tenantId);
+            // Signed-bound seed transaction (V20261124_1/_2 contract).
+            conn.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(conn, tenantId);
+            try {
+                UUID orgId = seedOrganization(conn, tenantId);
+                UUID legalEntityId = seedLegalEntity(conn, tenantId);
 
-            UUID orgId = seedOrganization(conn, tenantId);
-            UUID legalEntityId = seedLegalEntity(conn, tenantId);
+                UUID mgrUserId = seedUser(conn, tenantId, managerUserId);
+                UUID mgrPersonId = seedPerson(conn, tenantId, mgrUserId, label, "Manager");
+                UUID mgrEmploymentId = seedEmployment(conn, tenantId, mgrPersonId, legalEntityId);
+                UUID mgrAssignmentId = seedAssignment(
+                        conn, tenantId, mgrEmploymentId, orgId, null, managerAssignmentEffectiveTo);
 
-            UUID mgrUserId = seedUser(conn, tenantId, managerUserId);
-            UUID mgrPersonId = seedPerson(conn, tenantId, mgrUserId, label, "Manager");
-            UUID mgrEmploymentId = seedEmployment(conn, tenantId, mgrPersonId, legalEntityId);
-            UUID mgrAssignmentId = seedAssignment(
-                    conn, tenantId, mgrEmploymentId, orgId, null, managerAssignmentEffectiveTo);
+                UUID empUserId = seedUser(conn, tenantId, employeeUserId);
+                UUID empPersonId = seedPerson(conn, tenantId, empUserId, label, "Employee");
+                UUID empEmploymentId = seedEmployment(conn, tenantId, empPersonId, legalEntityId);
+                seedAssignment(conn, tenantId, empEmploymentId, orgId, mgrAssignmentId, null);
 
-            UUID empUserId = seedUser(conn, tenantId, employeeUserId);
-            UUID empPersonId = seedPerson(conn, tenantId, empUserId, label, "Employee");
-            UUID empEmploymentId = seedEmployment(conn, tenantId, empPersonId, legalEntityId);
-            seedAssignment(conn, tenantId, empEmploymentId, orgId, mgrAssignmentId, null);
-        } catch (SQLException e) {
-            throw new IllegalStateException("fixture failed: " + e.getMessage(), e);
-        }
-    }
-
-    /**
-     * DataSource that reproduces the production middleware contract: every
-     * connection carries the acting tenant in {@code app.tenant_id} (session
-     * scope) before any repository or resolver statement runs.
-     */
-    private final class TenantContextDataSource extends DriverManagerDataSource {
-        private TenantContextDataSource() {
-            setUrl(DB_URL);
-            setUsername(DB_USER);
-            setPassword(DB_PASSWORD);
-        }
-
-        @Override
-        public Connection getConnection() throws SQLException {
-            Connection connection = super.getConnection();
-            UUID tenantId = CURRENT_TENANT.get();
-            if (tenantId != null) {
-                try (Statement st = connection.createStatement()) {
-                    st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
-                }
+                conn.commit();
+            } catch (SQLException | RuntimeException failure) {
+                conn.rollback();
+                throw failure;
             }
-            return connection;
+        } catch (SQLException | RuntimeException e) {
+            throw new IllegalStateException("fixture failed: " + e.getMessage(), e);
         }
     }
 
@@ -522,11 +547,5 @@ class HrG3ReviewServiceTest {
             ps.executeUpdate();
         }
         return assignmentId;
-    }
-
-    private void setTenant(Connection conn, UUID tenantId) throws SQLException {
-        try (Statement stmt = conn.createStatement()) {
-            stmt.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
-        }
     }
 }

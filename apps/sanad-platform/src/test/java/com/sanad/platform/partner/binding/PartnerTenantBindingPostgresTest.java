@@ -458,11 +458,12 @@ class PartnerTenantBindingPostgresTest {
     }
 
     private void setPlatformContext(Connection c) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, true)")) {
-            ps.setString(1, PLATFORM_TENANT_ID);
-            ps.execute();
-        }
+        // G1 signed-context contract (V20261124_1/_2): bind through the SAME
+        // HMAC signed protocol the production application executes — inside
+        // this test's OPEN explicit transaction. A raw app.tenant_id GUC is no
+        // longer authorized by the enforced policies. No RLS bypass.
+        com.sanad.platform.test.TenantGucDataSource.bindSignedContext(
+                c, UUID.fromString(PLATFORM_TENANT_ID));
     }
 
     private void setPartnerContext(Connection c, UUID partnerId) throws SQLException {

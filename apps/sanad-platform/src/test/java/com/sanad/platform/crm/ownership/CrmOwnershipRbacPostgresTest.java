@@ -10,13 +10,14 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 
 import java.util.List;
 import java.util.UUID;
-import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 
 class CrmOwnershipRbacPostgresTest {
 
@@ -38,6 +39,16 @@ class CrmOwnershipRbacPostgresTest {
         boolean postgresAvailable;
         postgresAvailable = Crm009TestEnvironment.requirePostgreSqlDirectOrSkip("testClassName");
         Assumptions.assumeTrue(postgresAvailable, "PostgreSQL Direct required for acceptance");
+        // G1 signed-context contract (V20261124_1/_2): no Spring context runs
+        // here, so install the documented fixture signer (disposable fixture
+        // topology only). The raw set_config('app.tenant_id', ...) write is
+        // untrusted and fails closed at the enforced HEAD schema (roles and
+        // role_capabilities are FORCE RLS via V20261029_1), so the seed and
+        // verification helpers bind the HMAC-signed tenant context instead.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
 
         // Step 1: Run V14 baseline (creates tenants + roles + capabilities tables).
         // (V15 was removed from the chain 2026-09-01; target stops at V14.)
@@ -139,11 +150,13 @@ class CrmOwnershipRbacPostgresTest {
 
     private static void seedTenantAndAdmin(UUID tenantId, String subdomain) {
         // roles + role_capabilities are FORCE RLS (V20261029_1): the whole
-        // per-tenant seed runs in ONE transaction with the tenant GUC bound.
+        // per-tenant seed runs in ONE transaction with the HMAC-signed tenant
+        // context bound. On the shared database the schema is already at HEAD
+        // (no pending migrations at target "14"), so the signed bind is
+        // REQUIRED for the INSERTs; on a fresh database the V14 baseline has
+        // no RLS at all and the conditional helper binds nothing.
         seedTx.executeWithoutResult(status -> {
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantId.toString());
+        bindSignedTenantContextIfAvailable(tenantId);
         jdbc.update("""
                 INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at)
                 VALUES (?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
@@ -277,9 +290,9 @@ class CrmOwnershipRbacPostgresTest {
 
     private int roleCapabilityCount(UUID tenantId, String roleCode) {
         Integer count = seedTx.execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed
+            // RLS); verification always runs at the fully-migrated HEAD schema.
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return jdbc.queryForObject("""
                 SELECT COUNT(*)
                   FROM role_capabilities rc
@@ -292,9 +305,9 @@ class CrmOwnershipRbacPostgresTest {
 
     private boolean hasCapability(UUID tenantId, String roleCode, String capabilityCode) {
         Boolean present = seedTx.execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed
+            // RLS); verification always runs at the fully-migrated HEAD schema.
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return jdbc.queryForObject("""
                 SELECT EXISTS (
                     SELECT 1
@@ -306,5 +319,25 @@ class CrmOwnershipRbacPostgresTest {
                 """, Boolean.class, tenantId, roleCode, capabilityCode);
         });
         return Boolean.TRUE.equals(present);
+    }
+
+    /**
+     * Bind the HMAC-signed tenant context when the V20261124_1 protocol
+     * objects exist (shared database migrated to HEAD). When this class seeds
+     * on a fresh database the V14 baseline is in place: the protocol objects
+     * do not exist yet and tenants/roles/role_capabilities carry no RLS at
+     * all, so the baseline seed needs no tenant context and none is written
+     * (the raw {@code set_config('app.tenant_id', ...)} GUC write is untrusted
+     * and fails closed at the enforced HEAD schema, so it is never used). Must
+     * be called inside an active Spring transaction.
+     */
+    private static void bindSignedTenantContextIfAvailable(UUID tenantId) {
+        Boolean protocolInstalled = jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
+                        + " WHERE n.nspname = 'public' AND p.proname = 'app_bind_tenant_ctx')",
+                Boolean.class);
+        if (Boolean.TRUE.equals(protocolInstalled)) {
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
+        }
     }
 }

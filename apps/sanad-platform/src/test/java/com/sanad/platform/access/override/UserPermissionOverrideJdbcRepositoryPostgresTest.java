@@ -1,8 +1,12 @@
 package com.sanad.platform.access.override;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -27,6 +31,10 @@ class UserPermissionOverrideJdbcRepositoryPostgresTest {
     private static final String PASSWORD = System.getenv().getOrDefault(
             "SPRING_DATASOURCE_PASSWORD", "");
 
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     @BeforeAll
     static void requirePostgres() {
         boolean available;
@@ -36,6 +44,21 @@ class UserPermissionOverrideJdbcRepositoryPostgresTest {
                 available,
                 "PostgreSQL Direct is required for UserPermissionOverrideJdbcRepositoryPostgresTest");
         MigrationTestSchemaSupport.ensureDatabase(SOURCE_URL, USER, PASSWORD);
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixture binds use the HMAC-signed tenant
+        // context — the raw set_config('app.tenant_id', ...) write is untrusted
+        // and fails closed since V20261124_2.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                true));
+    }
+
+    @AfterEach
+    void clearSignedTenantBindingMarker() {
+        // TenantSignedConnectionBinder contract: manually managed unwrapped
+        // connections must clear the thread-scoped binding marker after the
+        // transaction ends (including rollback paths).
+        TenantSignedConnectionBinder.clearThreadBinding();
     }
 
     @Test
@@ -43,7 +66,12 @@ class UserPermissionOverrideJdbcRepositoryPostgresTest {
         migrate();
         try (Connection connection = DriverManager.getConnection(isolatedUrl(), USER, PASSWORD)) {
             UUID tenantId = firstUuid(connection, "SELECT id FROM tenants ORDER BY id LIMIT 1");
-            setTenant(connection, tenantId);
+            // G1 REV3 — bind the HMAC-signed tenant context on an explicit
+            // caller-managed transaction (the raw session GUC is untrusted after
+            // V20261124_2); the seeded users row and the repository INSERT below
+            // are only visible/allowed under the signed binding.
+            connection.setAutoCommit(false);
+            TenantSignedConnectionBinder.bind(connection, tenantId);
             UUID userId = firstUuid(
                     connection,
                     "SELECT id FROM users WHERE tenant_id = '" + tenantId + "' ORDER BY id LIMIT 1");
@@ -83,6 +111,7 @@ class UserPermissionOverrideJdbcRepositoryPostgresTest {
                     assertThat(rs.getTimestamp("valid_until").toInstant()).isEqualTo(validUntil);
                 }
             }
+            connection.commit();
         }
     }
 
@@ -91,7 +120,12 @@ class UserPermissionOverrideJdbcRepositoryPostgresTest {
         migrate();
         try (Connection connection = DriverManager.getConnection(isolatedUrl(), USER, PASSWORD)) {
             UUID tenantId = firstUuid(connection, "SELECT id FROM tenants ORDER BY id LIMIT 1");
-            setTenant(connection, tenantId);
+            // G1 REV3 — bind the HMAC-signed tenant context on an explicit
+            // caller-managed transaction (the raw session GUC is untrusted after
+            // V20261124_2); the seeded users row and the repository INSERT below
+            // are only visible/allowed under the signed binding.
+            connection.setAutoCommit(false);
+            TenantSignedConnectionBinder.bind(connection, tenantId);
             UUID userId = firstUuid(
                     connection,
                     "SELECT id FROM users WHERE tenant_id = '" + tenantId + "' ORDER BY id LIMIT 1");
@@ -127,6 +161,7 @@ class UserPermissionOverrideJdbcRepositoryPostgresTest {
                     tenantId,
                     id);
             assertThat(count).isEqualTo(1);
+            connection.commit();
         }
     }
 
@@ -144,14 +179,6 @@ class UserPermissionOverrideJdbcRepositoryPostgresTest {
 
     private static String isolatedUrl() {
         return MigrationTestSchemaSupport.getIsolatedJdbcUrl(SOURCE_URL);
-    }
-
-    private static void setTenant(Connection connection, UUID tenantId) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString());
-            ps.executeQuery();
-        }
     }
 
     private static UUID firstUuid(Connection connection, String sql) throws Exception {

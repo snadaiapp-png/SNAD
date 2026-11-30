@@ -399,11 +399,11 @@ class PartnerMembershipBoundaryPostgresTest {
             ps.executeUpdate();
         }
 
-        // FORCE ROW LEVEL SECURITY on public.users (V20261011_3) rejects
-        // INSERT INTO users unless set_config('app.tenant_id', tenant, true)
-        // is set on the same Connection (transaction-local, since
-        // setAutoCommit(false) opens an implicit tx). Setting the tenant
-        // GUC here scopes the INSERT that follows.
+        // FORCE ROW LEVEL SECURITY on public.users (V20261011_3, enforced via
+        // V20261124_2) rejects INSERT INTO users unless the HMAC-SIGNED tenant
+        // context is bound on the same Connection (transaction-local, since
+        // setAutoCommit(false) opens an implicit tx). The signed bind scopes
+        // the INSERTs that follow; the raw GUC is no longer authorized.
         setTenantContext(c, tenantId);
         UUID[] userIds = new UUID[userCount];
         for (int i = 0; i < userCount; i++) {
@@ -459,11 +459,11 @@ class PartnerMembershipBoundaryPostgresTest {
     }
 
     private void setTenantContext(Connection c, UUID tenantId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, true)")) {
-            ps.setString(1, tenantId.toString());
-            ps.execute();
-        }
+        // G1 signed-context contract (V20261124_1/_2): bind through the SAME
+        // HMAC signed protocol the production application executes — inside
+        // this test's OPEN explicit transaction. A raw app.tenant_id GUC is no
+        // longer authorized by the enforced policies. No RLS bypass.
+        com.sanad.platform.test.TenantGucDataSource.bindSignedContext(c, tenantId);
     }
 
     private void clearPartnerContext(Connection c) throws SQLException {

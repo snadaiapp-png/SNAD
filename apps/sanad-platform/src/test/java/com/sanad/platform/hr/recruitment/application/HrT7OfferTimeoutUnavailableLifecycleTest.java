@@ -70,6 +70,24 @@ class HrT7OfferTimeoutUnavailableLifecycleTest {
     @Autowired
     private javax.sql.DataSource dataSource;
 
+    // Signed-context execution plumbing (G1 signed-RLS contract): the T1
+    // worker thread has an empty SecurityContext (thread-local), so the scoped
+    // authorization and workflow snapshot reads it triggers must run inside
+    // ONE Spring transaction carrying the HMAC-signed tenant binding.
+    @Autowired
+    private com.sanad.platform.security.rls.TenantRlsTransactionContext signedTenantContext;
+
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
+
+    private void asSignedTenant(Runnable work) {
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    work.run();
+                });
+    }
+
     private UUID tenantId;
     private UUID submitterId;
     private UUID approverUserId;
@@ -475,7 +493,7 @@ class HrT7OfferTimeoutUnavailableLifecycleTest {
             t1Started.countDown();
             try {
                 try {
-                    offerService.extendFromApproval(ctx(submitterId), offerId, instanceId);
+                    asSignedTenant(() -> offerService.extendFromApproval(ctx(submitterId), offerId, instanceId));
                 } catch (RuntimeException expected) {
                     t1StateObserved.set(expected.getMessage());
                 }

@@ -1,6 +1,8 @@
 package com.sanad.platform.e2e;
 
 import com.sanad.platform.businessprocess.BusinessProcessService;
+import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIf;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -17,10 +19,8 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
-import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 
 @SpringBootTest(properties = {
         "sanad.cors.allowed-origins=https://snad-app.vercel.app",
@@ -28,7 +28,12 @@ import com.sanad.platform.crm.integration.Crm009TestEnvironment;
         "management.health.mail.enabled=false",
         "spring.datasource.url=jdbc:postgresql://localhost:5432/sanad",
         "spring.datasource.username=sanad",
-        "spring.datasource.password="
+        "spring.datasource.password=",
+        // Disposable fixture topology (V20261124_1/_2): this E2E fixture runs on
+        // the disposable CI database; declaring the topology lets the signed
+        // binding protocol activate with the documented fixture key (DB-side
+        // provisioned by V20261124_2). Strict mode stays ON; RLS is untouched.
+        "snad.rls.deployment-topology=migration-fixture"
 })
 @ActiveProfiles("prod")
 @DisabledIf("postgresqlNotAvailable")
@@ -59,21 +64,25 @@ class IntegratedBusinessProcessesPostgresE2ETest {
 
     @Autowired BusinessProcessService service;
     @Autowired JdbcTemplate jdbc;
+    @Autowired TenantRlsTransactionContext signedTenantContext;
+    // Prod profile boots with lazy-initialization=true; forcing this bean here
+    // runs its @PostConstruct policy install deterministically before any bind.
+    @Autowired com.sanad.platform.security.rls.TenantRlsSecurityConfig tenantRlsSecurityConfig;
 
     @Test
     void executesAllGovernedProcessesAgainstRealPostgres() {
         UUID tenantId = UUID.fromString("91000000-0000-0000-0000-000000000001");
         UUID actorId = UUID.fromString("92000000-0000-0000-0000-000000000001");
         Timestamp now = Timestamp.from(Instant.now());
+        // V20261124_1/_2 signed-context contract: bind the HMAC-signed tenant
+        // context BEFORE any tenant-data SQL (the raw GUC write is untrusted
+        // and rejected by the strict TenantRlsConnectionHandler).
+        signedTenantContext.applyForCurrentTransaction(tenantId);
         jdbc.update("INSERT INTO tenants (id,subdomain,name,status,locale,timezone,currency_code,created_at,updated_at) VALUES (?,?,?,'ACTIVE','ar-SA','Asia/Riyadh','SAR',?,?)",
                 tenantId, "postgres-process-e2e", "PostgreSQL Process E2E", now, now);
         // public.users is FORCE RLS (V20261011_3). This test class is @Transactional,
-        // so all jdbc.update() calls share the tx-bound physical Connection. Calling
-        // set_config('app.tenant_id', ..., true) once before the INSERT INTO users
-        // makes the GUC active for the rest of this transaction.
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantId.toString());
+        // so all jdbc.update() calls share the tx-bound physical Connection and the
+        // signed binding above covers the INSERT INTO users for the whole transaction.
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,created_at,updated_at) VALUES (?,?,?,?,'ACTIVE',?,?)",
                 actorId, tenantId, "postgres-process-e2e@example.test", "PostgreSQL Process Actor", now, now);
 

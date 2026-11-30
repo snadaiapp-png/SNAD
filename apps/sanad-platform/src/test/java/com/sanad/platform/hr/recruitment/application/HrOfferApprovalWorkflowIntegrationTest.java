@@ -51,6 +51,24 @@ class HrOfferApprovalWorkflowIntegrationTest {
     @Autowired
     private javax.sql.DataSource dataSource;
 
+    // Signed-context execution plumbing (G1 signed-RLS contract): the cancel
+    // path drives plain-JdbcTemplate workflow repositories outside any
+    // transactional boundary; those reads/writes must execute inside ONE
+    // Spring transaction carrying the HMAC-signed tenant binding.
+    @Autowired
+    private com.sanad.platform.security.rls.TenantRlsTransactionContext signedTenantContext;
+
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
+
+    private void asSignedTenant(Runnable work) {
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    work.run();
+                });
+    }
+
     private UUID tenantId;
     private UUID submitterId;
     private UUID approverUserId;
@@ -416,7 +434,7 @@ class HrOfferApprovalWorkflowIntegrationTest {
         assertThat(requestsFor(instanceId).stream()
                 .anyMatch(r -> "PENDING".equals(r.get("status")))).isTrue();
 
-        offerService.cancelApprovalCycle(ctx(submitterId), offerId, instanceId, "OFFER_REJECTION");
+        asSignedTenant(() -> offerService.cancelApprovalCycle(ctx(submitterId), offerId, instanceId, "OFFER_REJECTION"));
 
         assertThat(offerState(offerId)).isEqualTo("DRAFT");
         assertThat(qObj(

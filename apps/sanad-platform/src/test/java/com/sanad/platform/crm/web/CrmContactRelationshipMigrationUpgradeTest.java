@@ -1,5 +1,9 @@
 package com.sanad.platform.crm.web;
 
+import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
@@ -10,15 +14,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
-import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 
 import java.time.OffsetDateTime;
 import java.util.UUID;
-import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 
 class CrmContactRelationshipMigrationUpgradeTest {
 
@@ -31,6 +32,15 @@ class CrmContactRelationshipMigrationUpgradeTest {
         postgresAvailable = Crm009TestEnvironment.requirePostgreSqlDirectOrSkip("testClassName");
         Assumptions.assumeTrue(postgresAvailable,
                 "PostgreSQL Direct is required for the CRM contact relationship upgrade test.");
+        // G1 signed-context contract (V20261124_1/_2): no Spring context runs
+        // here, so install the documented fixture signer (disposable fixture
+        // topology only) — the raw GUC write is untrusted and fails closed at
+        // the enforced HEAD schema, so the fixtures bind the HMAC-signed
+        // tenant context instead.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
         // Ensure the disposable test_migration database exists so that flyway.clean()
         // below only affects this isolated database (not the shared sanad database
         // that other @SpringBootTest contexts depend on).
@@ -68,14 +78,15 @@ class CrmContactRelationshipMigrationUpgradeTest {
                 """,
                 userId, tenantId, "migration@example.test", "Migration User",
                 "ACTIVE", "dummy", now, now);
-        // Set tenant GUC + INSERT crm_accounts + crm_contacts inside a single
-        // tenant-scoped transaction so set_config('app.tenant_id', tenantId, true)
-        // (transaction-local) actually persists on the same Connection used by
-        // the INSERTs. Outside an explicit transaction, set_config(...,true) is
-        // a no-op on autoCommit, leaving the GUC unset and triggering FORCE RLS
-        // rejection on crm_contacts (V20260823_1).
+        // Bind the signed tenant context + INSERT crm_accounts + crm_contacts
+        // inside a single tenant-scoped transaction so the (transaction-local)
+        // HMAC-signed context actually persists on the same Connection used by
+        // the INSERTs. Outside an explicit transaction the binding would die
+        // with its own statement, leaving the context unset and triggering
+        // FORCE RLS rejection on crm_contacts (V20260823_1).
         transactions.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             jdbc.update(
                     """
                     INSERT INTO crm_accounts
@@ -101,21 +112,24 @@ class CrmContactRelationshipMigrationUpgradeTest {
         // the same Connection used by the SELECT — otherwise RLS hides every
         // row and the count returns 0.
         Long contactCount = transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             return jdbc.queryForObject(
                     "SELECT COUNT(*) FROM crm_contacts WHERE tenant_id=?",
                     Long.class, tenantId);
         });
         assertThat(contactCount).isEqualTo(2L);
         UUID linkedAccountId = transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             return jdbc.queryForObject(
                     "SELECT account_id FROM crm_contacts WHERE tenant_id=? AND id=?",
                     UUID.class, tenantId, linkedContactId);
         });
         assertThat(linkedAccountId).isEqualTo(accountId);
         Long legacyRelCount = transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             return jdbc.queryForObject(
                     """
                     SELECT COUNT(*) FROM crm_contact_account_relationships
@@ -126,14 +140,16 @@ class CrmContactRelationshipMigrationUpgradeTest {
         });
         assertThat(legacyRelCount).isOne();
         Long standaloneRelCount = transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             return jdbc.queryForObject(
                     "SELECT COUNT(*) FROM crm_contact_account_relationships WHERE tenant_id=? AND contact_id=?",
                     Long.class, tenantId, standaloneContactId);
         });
         assertThat(standaloneRelCount).isZero();
         Long migratedHistoryCount = transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             return jdbc.queryForObject(
                     """
                     SELECT COUNT(*) FROM crm_contact_relationship_history
@@ -143,7 +159,8 @@ class CrmContactRelationshipMigrationUpgradeTest {
         });
         assertThat(migratedHistoryCount).isOne();
         String legalName = transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             return jdbc.queryForObject(
                     "SELECT legal_name FROM crm_contacts WHERE tenant_id=? AND id=?",
                     String.class, tenantId, linkedContactId);
@@ -152,14 +169,16 @@ class CrmContactRelationshipMigrationUpgradeTest {
 
         upgrade.migrate();
         Long linkedRelCountAfterRerun = transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             return jdbc.queryForObject(
                     "SELECT COUNT(*) FROM crm_contact_account_relationships WHERE tenant_id=? AND contact_id=?",
                     Long.class, tenantId, linkedContactId);
         });
         assertThat(linkedRelCountAfterRerun).isOne();
         Long linkedHistoryCountAfterRerun = transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             return jdbc.queryForObject(
                     "SELECT COUNT(*) FROM crm_contact_relationship_history WHERE tenant_id=? AND relationship_id=?",
                     Long.class, tenantId, linkedContactId);
@@ -186,14 +205,14 @@ class CrmContactRelationshipMigrationUpgradeTest {
 
         insertTenantAndUser(jdbc, tenantA, userA, "a", now);
         insertTenantAndUser(jdbc, tenantB, userB, "b", now);
-        // Set tenant GUC + INSERT crm_accounts + crm_contacts inside a single
-        // tenant-scoped transaction (per tenant) so set_config(...,true)
-        // (transaction-local) persists on the same Connection used by the
-        // INSERTs. Outside an explicit transaction, set_config has no effect,
-        // leaving the GUC unset and triggering FORCE RLS rejection on
-        // crm_contacts (V20260823_1).
+        // Bind the signed tenant context + INSERT crm_accounts + crm_contacts
+        // inside a single tenant-scoped transaction (per tenant) so the
+        // (transaction-local) HMAC-signed context persists on the same
+        // Connection used by the INSERTs. Outside an explicit transaction the
+        // binding has no effect, leaving the context unset and triggering
+        // FORCE RLS rejection on crm_contacts (V20260823_1).
         transactions.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantB.toString());
+            bindSignedTenantContextIfAvailable(jdbc, tenantB);
             jdbc.update(
                     """
                     INSERT INTO crm_accounts
@@ -209,7 +228,7 @@ class CrmContactRelationshipMigrationUpgradeTest {
             // insertLegacyContact requires the caller to have set the tenant
             // GUC on the same Connection (i.e. inside this tenant-scoped
             // transaction) before invoking the helper.
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantA.toString());
+            bindSignedTenantContextIfAvailable(jdbc, tenantA);
             insertLegacyContact(jdbc, contactA, tenantA, null, userA,
                     "Tenant", "A", "tenant-a@example.test", now);
         });
@@ -219,7 +238,7 @@ class CrmContactRelationshipMigrationUpgradeTest {
         // Wrap in tenant-scoped transaction so the GUC is set on the same
         // Connection used by the INSERT.
         assertThatThrownBy(() -> transactions.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantA.toString());
+            bindSignedTenantContextIfAvailable(jdbc, tenantA);
             jdbc.update(
                     """
                     INSERT INTO crm_contact_account_relationships
@@ -272,18 +291,17 @@ class CrmContactRelationshipMigrationUpgradeTest {
                 "tenant-" + suffix + "-" + tenantId.toString().substring(0, 8),
                 "ACTIVE", now, now);
         // FORCE ROW LEVEL SECURITY on public.users (V20261011_3) rejects
-        // INSERT INTO users unless set_config('app.tenant_id', tenant, true)
-        // is set on the same transaction-bound Connection. The JdbcTemplate
-        // uses a DriverManagerDataSource that returns a fresh Connection per
-        // call, so set_config(is_local=true) is reset immediately unless
-        // wrapped in an explicit TransactionTemplate — the
-        // DataSourceTransactionManager binds a Connection to the thread, and
-        // JdbcTemplate reuses it for both calls.
+        // INSERT INTO users unless the tenant context is bound on the same
+        // transaction-bound Connection. The JdbcTemplate uses a
+        // DriverManagerDataSource that returns a fresh Connection per call, so
+        // a transaction-local context is reset immediately unless wrapped in
+        // an explicit TransactionTemplate — the DataSourceTransactionManager
+        // binds a Connection to the thread, and JdbcTemplate reuses it for
+        // both calls.
         TransactionTemplate tx = new TransactionTemplate(
                 new DataSourceTransactionManager(jdbc.getDataSource()));
         tx.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             jdbc.update(
                     """
                     INSERT INTO users
@@ -293,6 +311,26 @@ class CrmContactRelationshipMigrationUpgradeTest {
                     userId, tenantId, suffix + "-migration@example.test", "User " + suffix,
                     "ACTIVE", "dummy", now, now);
         });
+    }
+
+    /**
+     * Bind the HMAC-signed tenant context when the V20261124_1 protocol
+     * objects exist (schema migrated to HEAD). During the legacy-schema phase
+     * of this upgrade test (Flyway target 20260716.4) the protocol objects do
+     * not exist yet and public.users / the CRM tables carry no RLS at all, so
+     * the legacy seed needs no tenant context and none is written (the raw
+     * {@code set_config('app.tenant_id', ...)} GUC write is untrusted and
+     * fails closed at the enforced HEAD schema, so it is never used). Must be
+     * called inside an active Spring transaction.
+     */
+    private static void bindSignedTenantContextIfAvailable(JdbcTemplate jdbc, UUID tenantId) {
+        Boolean protocolInstalled = jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
+                        + " WHERE n.nspname = 'public' AND p.proname = 'app_bind_tenant_ctx')",
+                Boolean.class);
+        if (Boolean.TRUE.equals(protocolInstalled)) {
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
+        }
     }
 
     private Flyway flyway(MigrationVersion target) {

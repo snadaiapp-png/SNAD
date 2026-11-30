@@ -9,7 +9,10 @@ import com.sanad.platform.hr.api.v2.dto.EmploymentResponse;
 import com.sanad.platform.security.crypto.BlindIndex;
 import com.sanad.platform.security.crypto.EncryptedValue;
 import com.sanad.platform.security.crypto.PlatformCryptographyService;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -20,6 +23,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
@@ -74,6 +78,17 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
         Assumptions.assumeTrue(ok, "PostgreSQL Direct is not available");
         MigrationTestSchemaSupport.ensureDatabase(DB_URL, DB_USER, DB_PASSWORD);
         ISOLATED_URL = MigrationTestSchemaSupport.getIsolatedJdbcUrl(DB_URL);
+        // G1 signed-context contract (V20261124_1/_2): the production
+        // JdbcHrPersonRepository/JdbcEmploymentRepository bind their own
+        // transactions via TenantSignedConnectionBinder, which requires a
+        // runtime signing policy. The policy below mirrors TenantRlsSecurityConfig
+        // on a fixture topology (documented disposable fixture key).
+        String keyHex = TenantGucDataSource.signingKeyHex();
+        boolean fixtureFallback =
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".equals(keyHex);
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(keyHex), fixtureFallback),
+                true));
     }
 
     @BeforeEach
@@ -111,6 +126,10 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
 
     private UUID seedLegalEntity(UUID tenantId, String code) throws Exception {
         UUID legalEntityId = UUID.randomUUID();
+        // Signed RLS contract (V20261124_1/_2): legal_entities is FORCE RLS —
+        // the seed runs in its own short signed-bound transaction.
+        conn.setAutoCommit(false);
+        TenantGucDataSource.bindSignedContext(conn, tenantId);
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
                 "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
@@ -120,27 +139,38 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
             ps.setString(4, "Legal Entity " + code);
             ps.executeUpdate();
         }
+        conn.commit();
+        conn.setAutoCommit(true);
         return legalEntityId;
-    }
-
-    private void setTenant(UUID tenantId) throws Exception {
-        try (Statement s = conn.createStatement()) {
-            s.execute("SET app.tenant_id = '" + tenantId + "'");
-        }
     }
 
     private record PersistedRow(String firstName, String lastName, String displayName, String employmentType) {}
 
     private PersistedRow readPersistedRow(UUID tenantId, UUID employmentId) throws Exception {
+        // Signed RLS contract (V20261124_1/_2): hr_employees is FORCE RLS —
+        // the verification read runs in its own short signed-bound transaction.
+        conn.setAutoCommit(false);
+        TenantGucDataSource.bindSignedContext(conn, tenantId);
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT first_name, last_name, display_name, employment_type FROM hr_employees "
                 + "WHERE tenant_id = ? AND id = ?")) {
             ps.setObject(1, tenantId);
             ps.setObject(2, employmentId);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) return null;
-                return new PersistedRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4));
+                if (!rs.next()) {
+                    conn.commit();
+                    conn.setAutoCommit(true);
+                    return null;
+                }
+                PersistedRow row = new PersistedRow(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4));
+                conn.commit();
+                conn.setAutoCommit(true);
+                return row;
             }
+        } catch (Exception e) {
+            try { if (!conn.getAutoCommit()) conn.rollback(); } catch (SQLException ignored) { }
+            try { conn.setAutoCommit(true); } catch (SQLException ignored) { }
+            throw e;
         }
     }
 
@@ -150,7 +180,6 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
     void canonicalWriteProjectsRealPersonNamesInsteadOfPlaceholders() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-" + tenantId.toString().substring(0, 8));
         HrPerson person = hrPersonService.createPerson(tenantId, "Salman", null, "Al-Otaibi");
 
@@ -160,7 +189,6 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
                 "FULL_TIME", EmploymentStatus.DRAFT,
                 LocalDate.of(2026, 9, 1), null, null, 0L);
 
-        setTenant(tenantId);
         employmentRepository.saveEmployment(employment);
 
         PersistedRow row = readPersistedRow(tenantId, employment.id());
@@ -176,7 +204,6 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
     void canonicalWritePersistsRealClassificationInsteadOfHardcodedFullTime() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-" + tenantId.toString().substring(0, 8));
         HrPerson person = hrPersonService.createPerson(tenantId, "Noura", null, "Al-Qahtani");
 
@@ -186,7 +213,6 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
                 "PART_TIME", EmploymentStatus.DRAFT,
                 LocalDate.of(2026, 9, 1), null, null, 0L);
 
-        setTenant(tenantId);
         employmentRepository.saveEmployment(employment);
 
         PersistedRow row = readPersistedRow(tenantId, employment.id());
@@ -199,7 +225,6 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
     void canonicalWriteFailsClosedWhenCanonicalPersonIsMissing() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-" + tenantId.toString().substring(0, 8));
         UUID missingPersonId = UUID.randomUUID();
 
@@ -209,7 +234,6 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
                 "FULL_TIME", EmploymentStatus.DRAFT,
                 LocalDate.of(2026, 9, 1), null, null, 0L);
 
-        setTenant(tenantId);
         assertThatThrownBy(() -> employmentRepository.saveEmployment(employment))
                 .isInstanceOf(Exception.class)
                 .hasMessageContaining(missingPersonId.toString());
@@ -222,7 +246,6 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
     void v2CreationEndToEndPersistsRealIdentity() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID legalEntityId = seedLegalEntity(tenantId, "LE-" + tenantId.toString().substring(0, 8));
         HrPerson person = hrPersonService.createPerson(tenantId, "Fahad", null, "Al-Harbi");
 
@@ -238,7 +261,6 @@ class HrEmploymentCanonicalWriteIntegrityIntegrationTest {
                 "SA",
                 "CONTRACT");
 
-        setTenant(tenantId);
         EmploymentResponse response = v2Service.create(tenantId, request);
 
         PersistedRow row = readPersistedRow(tenantId, response.employmentId());

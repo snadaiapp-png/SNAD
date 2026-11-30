@@ -6,6 +6,7 @@ import com.sanad.platform.security.domain.RefreshTokenStatus;
 import com.sanad.platform.security.dto.AuthResponse;
 import com.sanad.platform.security.dto.LoginRequest;
 import com.sanad.platform.security.dto.RefreshRequest;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -92,10 +93,15 @@ class RefreshTokenConcurrencyPostgresTest {
         // tenant-scoped assertions, and @AfterEach removes exactly the owned
         // rows in FK-safe order. No global wipe, no canonical destruction.
 
-        Tenant tenant = tenantRepository.save(new Tenant(
+        // Tenant creation is a pre-authentication control-plane bootstrap: the
+        // save is explicitly classified via TenantRlsPreAuthScope so the strict
+        // signed-binding contract (V20261124_1/_2) passes it through.
+        Tenant[] tenantBox = new Tenant[1];
+        TenantRlsPreAuthScope.run(() -> tenantBox[0] = tenantRepository.save(new Tenant(
                 "Refresh Lock Tenant",
                 "refresh-lock-" + UUID.randomUUID(),
-                TenantStatus.ACTIVE));
+                TenantStatus.ACTIVE)));
+        Tenant tenant = tenantBox[0];
         tenantId = tenant.getId();
         // Unique per run: a prior run's user row must never force this run to
         // wipe shared identity tables just to satisfy the users.email unique
@@ -143,13 +149,12 @@ class RefreshTokenConcurrencyPostgresTest {
             assertThat(outcomes).containsExactlyInAnyOrder(true, false);
 
             // D6 (V20261028_2): refresh_tokens is now FORCE RLS fail-closed, so the
-            // family read must establish the trusted tenant scope explicitly — the
-            // same contract production callers follow. The assertion intent is
-            // unchanged (USED x1, REVOKED x1, ACTIVE x0 after concurrent rotation).
+            // family read must establish the trusted tenant scope explicitly via
+            // the HMAC-signed binding — the same contract production callers
+            // follow. The assertion intent is unchanged (USED x1, REVOKED x1,
+            // ACTIVE x0 after concurrent rotation).
             tx.executeWithoutResult(txStatus -> {
-                jdbcTemplate.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbcTemplate, tenantId);
                 List<RefreshToken> family =
                         refreshTokenRepository.findAllByTenantIdAndUserId(tenantId, userId);
                 assertThat(family.stream()
@@ -188,13 +193,12 @@ class RefreshTokenConcurrencyPostgresTest {
             return;
         }
         // D6 (V20261028_2): refresh_tokens is FORCE RLS fail-closed — the owned
-        // cleanup must run under the tenant scope or it would silently filter to
-        // zero rows and block the users DELETE via fk_refresh_tokens_user.
+        // cleanup must run under the HMAC-signed tenant binding or it would
+        // silently filter to zero rows and block the users DELETE via
+        // fk_refresh_tokens_user.
         UUID cleanupTenantId = tenantId;
         tx.executeWithoutResult(txStatus -> {
-            jdbcTemplate.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, cleanupTenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbcTemplate, cleanupTenantId);
             jdbcTemplate.update(
                     "UPDATE refresh_tokens SET replaced_by_id = NULL WHERE tenant_id = ?",
                     cleanupTenantId);
@@ -205,12 +209,10 @@ class RefreshTokenConcurrencyPostgresTest {
             jdbcTemplate.update("DELETE FROM saas_plans WHERE id = ?", planId);
         }
         if (userId != null) {
-            // public.users is FORCE RLS (V20261011_3) — wrap set_config + DELETE in tx.
+            // public.users is FORCE RLS (V20261011_3) — wrap signed bind + DELETE in tx.
             UUID userTenantId = tenantId;
             tx.executeWithoutResult(txStatus -> {
-                jdbcTemplate.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, userTenantId.toString());
+                com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbcTemplate, userTenantId);
                 jdbcTemplate.update("DELETE FROM users WHERE id = ?", userId);
             });
         }

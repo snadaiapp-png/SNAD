@@ -1,5 +1,6 @@
 package com.sanad.platform.crm.ownership.web;
 
+import com.sanad.platform.crm.test.RlsTestSupport;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -30,6 +31,13 @@ final class CrmOwnershipControllerTestSupport {
         UUID userId = UUID.randomUUID();
         Timestamp now = Timestamp.from(Instant.now());
 
+        // V20261124_1/V20261124_2 signed-context contract: bind the HMAC-signed
+        // tenant context for the fixture tenant BEFORE any tenant-data SQL. The
+        // raw GUC write (set_config('app.tenant_id', ...)) is untrusted and
+        // rejected by the strict TenantRlsConnectionHandler; the signed binding
+        // is the documented fixture contract (G1 CI-remediation 2026-11-30).
+        RlsTestSupport.bindSignedTenant(jdbc, tenantId);
+
         jdbc.update("""
                 INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at)
                 VALUES (:id,:name,:subdomain,'ACTIVE',:now,:now)
@@ -39,13 +47,9 @@ final class CrmOwnershipControllerTestSupport {
                 .addValue("subdomain", key + "-" + tenantId.toString().substring(0, 8))
                 .addValue("now", now));
 
-        // FORCE ROW LEVEL SECURITY on public.users (V20261011_3) rejects
-        // INSERT INTO users unless set_config('app.tenant_id', tenant, true)
-        // is set on the same transaction-bound Connection. All four V1
-        // ownership controller tests are @Transactional, so the Spring-
-        // managed tx provides a single physical connection for both calls.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                p().addValue("t", tenantId.toString()), String.class);
+        // public.users is FORCE RLS (V20261011_3). The signed binding above is
+        // transaction-local and applies to the Spring-managed test transaction's
+        // physical connection, so the INSERT INTO users is accepted by RLS.
         jdbc.update("""
                 INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at)
                 VALUES (:id,:tenantId,:email,'CRM Test User','ACTIVE','dummy',:now,:now)

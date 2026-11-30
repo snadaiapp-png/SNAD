@@ -1,5 +1,9 @@
 package com.sanad.platform.crm.web;
 
+import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
@@ -30,6 +34,15 @@ class CrmAddressCommunicationMigrationUpgradeTest {
         postgresAvailable = Crm009TestEnvironment.requirePostgreSqlDirectOrSkip("testClassName");
         Assumptions.assumeTrue(postgresAvailable,
                 "PostgreSQL Direct is required for the CRM address and communication upgrade test.");
+        // G1 signed-context contract (V20261124_1/_2): no Spring context runs
+        // here, so install the documented fixture signer (disposable fixture
+        // topology only) — the raw GUC write is untrusted and fails closed at
+        // the enforced HEAD schema, so the fixtures bind the HMAC-signed
+        // tenant context instead.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
         // Ensure the disposable test_migration database exists so that flyway.clean()
         // below only affects this isolated database (not the shared sanad database
         // that other @SpringBootTest contexts depend on).
@@ -177,18 +190,17 @@ class CrmAddressCommunicationMigrationUpgradeTest {
                 "tenant-" + suffix + "-" + tenantId.toString().substring(0, 8),
                 "ACTIVE", now, now);
         // FORCE ROW LEVEL SECURITY on public.users (V20261011_3) rejects
-        // INSERT INTO users unless set_config('app.tenant_id', tenant, true)
-        // is set on the same transaction-bound Connection. The JdbcTemplate
-        // uses a DriverManagerDataSource that returns a fresh Connection per
-        // call, so set_config(is_local=true) is reset immediately unless
-        // wrapped in an explicit TransactionTemplate — the
-        // DataSourceTransactionManager binds a Connection to the thread, and
-        // JdbcTemplate reuses it for both calls.
+        // INSERT INTO users unless the tenant context is bound on the same
+        // transaction-bound Connection. The JdbcTemplate uses a
+        // DriverManagerDataSource that returns a fresh Connection per call, so
+        // a transaction-local context is reset immediately unless wrapped in
+        // an explicit TransactionTemplate — the DataSourceTransactionManager
+        // binds a Connection to the thread, and JdbcTemplate reuses it for
+        // both calls.
         TransactionTemplate tx = new TransactionTemplate(
                 new DataSourceTransactionManager(jdbc.getDataSource()));
         tx.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            bindSignedTenantContextIfAvailable(jdbc, tenantId);
             jdbc.update(
                     """
                     INSERT INTO users
@@ -201,16 +213,36 @@ class CrmAddressCommunicationMigrationUpgradeTest {
     }
 
     /** FORCE RLS (V20261029_1): tenant-owned CRM rows are fail-closed — run
-     *  seed/verification statements inside a transaction-local app.tenant_id
-     *  scope on the fixture connection (same pattern as insertTenantAndUser). */
+     *  seed/verification statements inside the HMAC-SIGNED tenant context on
+     *  the fixture connection (same pattern as insertTenantAndUser). This
+     *  helper only ever runs against the HEAD schema, where the
+     *  signed-context protocol objects exist. */
     private static void inTenantScope(JdbcTemplate jdbc, UUID tenantId, Runnable body) {
         TransactionTemplate tx = new TransactionTemplate(
                 new DataSourceTransactionManager(jdbc.getDataSource()));
         tx.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             body.run();
         });
+    }
+
+    /**
+     * Bind the HMAC-signed tenant context when the V20261124_1 protocol
+     * objects exist (schema migrated to HEAD). During the legacy-schema phase
+     * of this upgrade test (Flyway target 20260717.3) the protocol objects do
+     * not exist yet and public.users carries no RLS at all, so the legacy
+     * seed needs no tenant context and none is written (the raw
+     * {@code set_config('app.tenant_id', ...)} GUC write is untrusted and
+     * fails closed at the enforced HEAD schema, so it is never used).
+     */
+    private static void bindSignedTenantContextIfAvailable(JdbcTemplate jdbc, UUID tenantId) {
+        Boolean protocolInstalled = jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
+                        + " WHERE n.nspname = 'public' AND p.proname = 'app_bind_tenant_ctx')",
+                Boolean.class);
+        if (Boolean.TRUE.equals(protocolInstalled)) {
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
+        }
     }
 
     private Flyway flyway(MigrationVersion target) {

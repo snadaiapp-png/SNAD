@@ -1,6 +1,7 @@
 package com.sanad.platform.hrmfoundation.platform;
 
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.UUID;
@@ -52,12 +54,6 @@ class LegalEntityOrganizationEligibilityIntegrationTest {
         if (conn != null && !conn.isClosed()) conn.close();
     }
 
-    private void setTenant(UUID tenantId) throws Exception {
-        try (var s = conn.createStatement()) {
-            s.execute("SET app.tenant_id = '" + tenantId + "'");
-        }
-    }
-
     private void seedTenant(UUID tenantId) throws Exception {
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) VALUES (?, 'Test Tenant', ?, 'ACTIVE', NOW(), NOW())")) {
@@ -69,17 +65,27 @@ class LegalEntityOrganizationEligibilityIntegrationTest {
 
     private UUID seedOrg(UUID tenantId) throws Exception {
         UUID orgId = UUID.randomUUID();
+        // organizations is FORCE RLS (V20261029_1): bind the HMAC-signed tenant
+        // context inside the seed transaction (the raw session GUC is untrusted
+        // and fails closed since V20261124_2).
+        conn.setAutoCommit(false);
+        TenantGucDataSource.bindSignedContext(conn, tenantId);
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) VALUES (?, ?, 'Test Org', 'ACTIVE', NOW(), NOW())")) {
             ps.setObject(1, orgId);
             ps.setObject(2, tenantId);
             ps.executeUpdate();
         }
+        conn.commit();
+        conn.setAutoCommit(true);
         return orgId;
     }
 
     private UUID seedLE(UUID tenantId) throws Exception {
         UUID leId = UUID.randomUUID();
+        // legal_entities is FORCE RLS — signed-bound seed transaction.
+        conn.setAutoCommit(false);
+        TenantGucDataSource.bindSignedContext(conn, tenantId);
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
             ps.setObject(1, leId);
@@ -88,19 +94,34 @@ class LegalEntityOrganizationEligibilityIntegrationTest {
             ps.setString(4, "Test LE");
             ps.executeUpdate();
         }
+        conn.commit();
+        conn.setAutoCommit(true);
         return leId;
     }
 
     private void insertElig(UUID tenantId, UUID orgId, UUID leId, String from, String to, String status) throws Exception {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, effective_from, effective_to, status, created_at) VALUES (gen_random_uuid(), ?, ?, ?, ?, ?, ?, NOW())")) {
-            ps.setObject(1, tenantId);
-            ps.setObject(2, orgId);
-            ps.setObject(3, leId);
-            ps.setDate(4, java.sql.Date.valueOf(from));
-            if (to != null) ps.setDate(5, java.sql.Date.valueOf(to)); else ps.setNull(5, java.sql.Types.DATE);
-            ps.setString(6, status);
-            ps.executeUpdate();
+        // organization_legal_entities is tenant-scoped FORCE RLS — each insert
+        // runs in its own short signed-bound transaction; an expected constraint
+        // failure rolls back only its own transaction.
+        try {
+            conn.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(conn, tenantId);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, effective_from, effective_to, status, created_at) VALUES (gen_random_uuid(), ?, ?, ?, ?, ?, ?, NOW())")) {
+                ps.setObject(1, tenantId);
+                ps.setObject(2, orgId);
+                ps.setObject(3, leId);
+                ps.setDate(4, java.sql.Date.valueOf(from));
+                if (to != null) ps.setDate(5, java.sql.Date.valueOf(to)); else ps.setNull(5, java.sql.Types.DATE);
+                ps.setString(6, status);
+                ps.executeUpdate();
+            }
+            conn.commit();
+        } catch (Exception e) {
+            try { if (!conn.getAutoCommit()) conn.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
         }
     }
 
@@ -108,7 +129,6 @@ class LegalEntityOrganizationEligibilityIntegrationTest {
     void overlappingActiveIntervalIsRejectedByDatabase() throws Exception {
         UUID tid = UUID.randomUUID();
         seedTenant(tid);
-        setTenant(tid);
         UUID orgId = seedOrg(tid);
         UUID leId = seedLE(tid);
         insertElig(tid, orgId, leId, "2026-01-01", null, "ACTIVE");
@@ -120,7 +140,6 @@ class LegalEntityOrganizationEligibilityIntegrationTest {
     void overlappingClosedIntervalIsRejectedByDatabase() throws Exception {
         UUID tid = UUID.randomUUID();
         seedTenant(tid);
-        setTenant(tid);
         UUID orgId = seedOrg(tid);
         UUID leId = seedLE(tid);
         insertElig(tid, orgId, leId, "2026-01-01", "2026-06-30", "ACTIVE");
@@ -132,36 +151,49 @@ class LegalEntityOrganizationEligibilityIntegrationTest {
     void nonOverlappingIntervalIsAccepted() throws Exception {
         UUID tid = UUID.randomUUID();
         seedTenant(tid);
-        setTenant(tid);
         UUID orgId = seedOrg(tid);
         UUID leId = seedLE(tid);
         insertElig(tid, orgId, leId, "2026-01-01", "2026-05-31", "ACTIVE");
         insertElig(tid, orgId, leId, "2026-06-01", null, "ACTIVE");
-        try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM organization_legal_entities WHERE organization_id = ? AND legal_entity_id = ?")) {
-            ps.setObject(1, orgId);
-            ps.setObject(2, leId);
-            try (ResultSet rs = ps.executeQuery()) {
-                rs.next();
-                assertThat(rs.getInt(1)).isEqualTo(2);
-            }
-        }
+        assertThat(countElig(tid,
+                "SELECT COUNT(*) FROM organization_legal_entities WHERE organization_id = ? AND legal_entity_id = ?",
+                orgId, leId)).isEqualTo(2);
     }
 
     @Test
     void inactiveIntervalDoesNotBlockNewActiveInterval() throws Exception {
         UUID tid = UUID.randomUUID();
         seedTenant(tid);
-        setTenant(tid);
         UUID orgId = seedOrg(tid);
         UUID leId = seedLE(tid);
         insertElig(tid, orgId, leId, "2026-01-01", null, "INACTIVE");
         insertElig(tid, orgId, leId, "2026-06-01", null, "ACTIVE");
-        try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM organization_legal_entities WHERE organization_id = ? AND status = 'ACTIVE'")) {
-            ps.setObject(1, orgId);
-            try (ResultSet rs = ps.executeQuery()) {
-                rs.next();
-                assertThat(rs.getInt(1)).isEqualTo(1);
+        assertThat(countElig(tid,
+                "SELECT COUNT(*) FROM organization_legal_entities WHERE organization_id = ? AND status = 'ACTIVE'",
+                orgId)).isEqualTo(1);
+    }
+
+    /** Signed-bound tenant-scoped count (FORCE RLS: without the binding the row set is empty). */
+    private int countElig(UUID tenantId, String sql, Object... args) throws Exception {
+        try {
+            conn.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(conn, tenantId);
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                for (int i = 0; i < args.length; i++) {
+                    ps.setObject(i + 1, args[i]);
+                }
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    int value = rs.getInt(1);
+                    conn.commit();
+                    return value;
+                }
             }
+        } catch (Exception e) {
+            try { if (!conn.getAutoCommit()) conn.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
         }
     }
 }

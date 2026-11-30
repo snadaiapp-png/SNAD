@@ -21,6 +21,9 @@ import com.sanad.platform.crm.integration.domain.TimelineEventPort;
 import com.sanad.platform.crm.integration.infrastructure.JdbcAuditAdapter;
 import com.sanad.platform.crm.integration.infrastructure.JdbcCrmEventOutboxAdapter;
 import com.sanad.platform.crm.integration.infrastructure.JdbcTimelineEventAdapter;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -120,6 +123,13 @@ class CollaborationFoundationAtomicityPostgresTest {
         namedJdbc = new NamedParameterJdbcTemplate(ds);
         transactions = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixtures bind the HMAC-signed tenant context
+        // (the raw GUC write is untrusted and fails closed since V20261124_2).
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
         participants = new JdbcEntityParticipantRepository(namedJdbc);
         timeline = new JdbcTimelineEventAdapter(namedJdbc, mapper);
         outbox = new JdbcCrmEventOutboxAdapter(namedJdbc, mapper);
@@ -423,9 +433,14 @@ class CollaborationFoundationAtomicityPostgresTest {
 
     // ---------- helpers ----------
 
+    // V20261124_1/V20261124_2: the signed binding replaces the raw GUC write.
+    // applyForCurrentTransaction runs the HMAC protocol on the CURRENT Spring
+    // transaction's own connection (slot -> mint -> SECURITY DEFINER bind).
+    // Every setGuc call site stays inside an active TransactionTemplate block.
+    // (jdbc and namedJdbc share the same DataSource, so both hit the same
+    // transaction-bound Connection inside the tx blocks.)
     private void setGuc(UUID t) {
-        namedJdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                new MapSqlParameterSource("t", t.toString()), String.class);
+        new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(t);
     }
 
     private void seedTenantAndUsers(UUID tenantId, UUID actorId, UUID recipientId) {

@@ -176,11 +176,14 @@ class SubscriptionOperatingUnitPostgresTest {
     }
 
     private void seedSubscription(UUID subscription, UUID tenant) throws SQLException {
-        // tenant_subscriptions is FORCE RLS (V20261029_1): bind the tenant GUC
-        // BEFORE the insert — same transaction-local pattern as seedOrganization
-        // below. The connection runs with autoCommit=false, so the binding
-        // stays active for the test's open transaction; later setTenant(...)
-        // calls re-bind as needed. Fail-closed policy predicate unchanged.
+        // tenant_subscriptions is FORCE RLS (V20261029_1): bind the SIGNED
+        // tenant context BEFORE the insert — same transaction-local pattern as
+        // seedOrganization below. The connection runs with autoCommit=false, so
+        // the binding stays active for the test's open transaction; later
+        // setTenant(...) calls re-bind as needed. Fail-closed policy predicate
+        // unchanged (V20261124_1/_2: the raw GUC write is untrusted and fails
+        // closed, so the fixture executes the documented signed-binding
+        // protocol instead — no bypass, no predicate weakening).
         setTenant(tenant);
         try (PreparedStatement ps = connection.prepareStatement(
                 "INSERT INTO tenant_subscriptions "
@@ -196,10 +199,11 @@ class SubscriptionOperatingUnitPostgresTest {
     }
 
     private void seedOrganization(UUID organization, UUID tenant, String unitType) throws SQLException {
-        // organizations is FORCE RLS (V20261029_1): bind the tenant GUC BEFORE
-        // the insert. set_config is transaction-local and the connection runs
-        // with autoCommit=false, so the GUC stays active for the test's open
-        // transaction; later setTenant(...) calls re-bind as needed.
+        // organizations is FORCE RLS (V20261029_1): bind the SIGNED tenant
+        // context BEFORE the insert. The signed binding is transaction-local
+        // and the connection runs with autoCommit=false, so the context stays
+        // active for the test's open transaction; later setTenant(...) calls
+        // re-bind as needed.
         setTenant(tenant);
         try (PreparedStatement ps = connection.prepareStatement(
                 "INSERT INTO organizations (id,tenant_id,name,status,unit_type,created_at,updated_at) "
@@ -255,11 +259,16 @@ class SubscriptionOperatingUnitPostgresTest {
     }
 
     private void setTenant(UUID tenant) throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, true)")) {
-            ps.setString(1, tenant.toString());
-            try (ResultSet ignored = ps.executeQuery()) { }
-        }
+        // V20261124_1/_2 signed-context contract: the raw
+        // set_config('app.tenant_id', ...) write is untrusted (the enforced
+        // policies read the HMAC-validated app_tenant_ctx_text() and the
+        // validator returns NULL for a raw GUC — every tenant-row write failed
+        // closed with 42501). Bind the HMAC-SIGNED context on THIS
+        // caller-managed autoCommit=false connection instead — the exact
+        // protocol the production TenantRlsConnectionHandler runs (slot ->
+        // mint -> SECURITY DEFINER bind); transaction-local, dies with the
+        // rollback in @AfterEach. Call sites unchanged.
+        com.sanad.platform.test.TenantGucDataSource.bindSignedContext(connection, tenant);
     }
 
     private int count(String sql) throws SQLException {

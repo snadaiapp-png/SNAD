@@ -3,6 +3,7 @@ package com.sanad.platform.hr.integration;
 import com.sanad.platform.idempotency.IdempotencyBeginResult;
 import com.sanad.platform.idempotency.RequestIdempotencyService;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -317,13 +318,15 @@ class HrIdempotencyIntegrationTest {
 
     private RequestIdempotencyService newService() throws Exception {
         Class<?> svc = Class.forName(IDEMPOTENCY_SERVICE);
-        // Signed RLS contract: the production service binds the signed tenant
+        // Signed RLS contract (V20261124_1/_2): begin() binds the signed tenant
         // scope itself (TenantSignedConnectionBinder on each connection it
-        // opens). The former test-side DataSource proxy that pre-wrote the raw
-        // app.tenant_id GUC is deleted — the raw GUC is untrusted and the
-        // pool-hijack pattern is prohibited.
+        // opens). complete()/fail() run inside the CALLER's tenant context on
+        // the production path (the RLS-wrapped platform DataSource), so the
+        // fixture hands the service a TenantGucDataSource whose acquisitions
+        // establish the HMAC-signed binding for the fixture tenant — the same
+        // transaction-scoped context for the write and the verification read.
         return (RequestIdempotencyService) svc.getDeclaredConstructor(javax.sql.DataSource.class)
-                .newInstance(serviceDataSource);
+                .newInstance(new TenantGucDataSource(serviceDataSource, tenantId));
     }
 
     @Test

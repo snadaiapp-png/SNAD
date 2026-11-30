@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import javax.sql.DataSource;
@@ -11,7 +12,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -49,6 +49,9 @@ class HrG3PerformanceReviewsPostgresIntegrationTest {
             "SPRING_DATASOURCE_USERNAME", "sanad");
     private static final String DB_PASSWORD = System.getenv().getOrDefault(
             "SPRING_DATASOURCE_PASSWORD", "");
+
+    /** Acting tenant for the current test (raw session-GUC analogue, signed per statement). */
+    private static final ThreadLocal<UUID> CURRENT_TENANT = new ThreadLocal<>();
 
     @BeforeAll
     void requirePostgres() {
@@ -448,6 +451,41 @@ class HrG3PerformanceReviewsPostgresIntegrationTest {
         return ds.getConnection();
     }
 
+    @FunctionalInterface
+    private interface TenantBoundWork<T> {
+        T execute() throws Exception;
+    }
+
+    /**
+     * Runs ONE fixture statement inside its own HMAC-signed-bound explicit
+     * transaction (V20261124_1/_2 contract): the signed binding is
+     * transaction-local, so the raw session GUC cannot carry it across
+     * statements anymore. A {@code null} tenant intentionally opens the
+     * transaction WITHOUT any binding — the documented fail-closed negative
+     * surface (no binding is forged for the probe).
+     */
+    private <T> T inTenantTx(Connection conn, UUID tenantId, TenantBoundWork<T> work) throws Exception {
+        boolean previousAutoCommit = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try {
+            if (tenantId != null) {
+                TenantGucDataSource.bindSignedContext(conn, tenantId);
+            }
+            T result = work.execute();
+            conn.commit();
+            return result;
+        } catch (Exception failure) {
+            try {
+                conn.rollback();
+            } catch (SQLException suppressed) {
+                failure.addSuppressed(suppressed);
+            }
+            throw failure;
+        } finally {
+            conn.setAutoCommit(previousAutoCommit);
+        }
+    }
+
     private void seedTenant(Connection conn, UUID tenantId) throws Exception {
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) " +
@@ -460,33 +498,42 @@ class HrG3PerformanceReviewsPostgresIntegrationTest {
 
     private UUID seedPerson(Connection conn, UUID tenantId, String firstName, String lastName) throws Exception {
         UUID personId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_people " +
-                "(id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
-                "VALUES (?, ?, NULL, ?, ?, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, personId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, firstName);
-            ps.setString(4, lastName);
-            ps.setString(5, firstName + " " + lastName);
-            ps.executeUpdate();
-        }
+        // Signed-bound seed transaction (V20261124_1/_2 contract): hr_people
+        // is tenant-scoped under enforced FORCE RLS.
+        inTenantTx(conn, tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_people " +
+                    "(id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
+                    "VALUES (?, ?, NULL, ?, ?, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, personId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, firstName);
+                ps.setString(4, lastName);
+                ps.setString(5, firstName + " " + lastName);
+                ps.executeUpdate();
+            }
+            return null;
+        });
         return personId;
     }
 
     private UUID seedLegalEntity(Connection conn, UUID tenantId) throws Exception {
         UUID legalEntityId = UUID.randomUUID();
         String code = "G3R-" + legalEntityId.toString().substring(0, 8);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO legal_entities " +
-                "(id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, legalEntityId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, code);
-            ps.setString(4, "G3 Review Legal Entity " + code);
-            ps.executeUpdate();
-        }
+        // Signed-bound seed transaction (V20261124_1/_2 contract).
+        inTenantTx(conn, tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO legal_entities " +
+                    "(id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, legalEntityId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, code);
+                ps.setString(4, "G3 Review Legal Entity " + code);
+                ps.executeUpdate();
+            }
+            return null;
+        });
         return legalEntityId;
     }
 
@@ -496,18 +543,22 @@ class HrG3PerformanceReviewsPostgresIntegrationTest {
             UUID personId,
             UUID legalEntityId) throws Exception {
         UUID employmentId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employees " +
-                "(id, tenant_id, person_id, legal_entity_id, employee_number, first_name, last_name, display_name, " +
-                "employment_type, status, hire_date, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, 'G3', 'Reviewer', 'G3 Review Employee', 'FULL_TIME', 'ACTIVE', DATE '2026-01-01', 0, NOW(), NOW())")) {
-            ps.setObject(1, employmentId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, personId);
-            ps.setObject(4, legalEntityId);
-            ps.setString(5, "G3R-EMP-" + employmentId.toString().substring(0, 8));
-            ps.executeUpdate();
-        }
+        // Signed-bound seed transaction (V20261124_1/_2 contract).
+        inTenantTx(conn, tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employees " +
+                    "(id, tenant_id, person_id, legal_entity_id, employee_number, first_name, last_name, display_name, " +
+                    "employment_type, status, hire_date, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, 'G3', 'Reviewer', 'G3 Review Employee', 'FULL_TIME', 'ACTIVE', DATE '2026-01-01', 0, NOW(), NOW())")) {
+                ps.setObject(1, employmentId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, personId);
+                ps.setObject(4, legalEntityId);
+                ps.setString(5, "G3R-EMP-" + employmentId.toString().substring(0, 8));
+                ps.executeUpdate();
+            }
+            return null;
+        });
         return employmentId;
     }
 
@@ -526,53 +577,65 @@ class HrG3PerformanceReviewsPostgresIntegrationTest {
             String periodEnd,
             Integer rating,
             String comments) throws Exception {
-        try (PreparedStatement insert = conn.prepareStatement(
-                "INSERT INTO hr_performance_reviews " +
-                "(id, tenant_id, person_id, employment_id, reviewer_person_id, reviewer_employment_id, " +
-                "source, status, cycle, period_start, period_end, rating, comments) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
-            insert.setObject(1, reviewId);
-            insert.setObject(2, tenantId);
-            insert.setObject(3, subjectPersonId);
-            insert.setObject(4, subjectEmploymentId);
-            insert.setObject(5, reviewerPersonId);
-            insert.setObject(6, reviewerEmploymentId);
-            insert.setString(7, source);
-            insert.setString(8, status);
-            insert.setString(9, cycle);
-            insert.setObject(10, java.sql.Date.valueOf(periodStart));
-            insert.setObject(11, java.sql.Date.valueOf(periodEnd));
-            if (rating != null) {
-                insert.setInt(12, rating);
-            } else {
-                insert.setNull(12, java.sql.Types.INTEGER);
+        // Signed-bound seed transaction (V20261124_1/_2 contract): a rejected
+        // statement only fails its own transaction, so the expected
+        // constraint-violation SQLState surfaces unchanged.
+        inTenantTx(conn, tenantId, () -> {
+            try (PreparedStatement insert = conn.prepareStatement(
+                    "INSERT INTO hr_performance_reviews " +
+                    "(id, tenant_id, person_id, employment_id, reviewer_person_id, reviewer_employment_id, " +
+                    "source, status, cycle, period_start, period_end, rating, comments) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                insert.setObject(1, reviewId);
+                insert.setObject(2, tenantId);
+                insert.setObject(3, subjectPersonId);
+                insert.setObject(4, subjectEmploymentId);
+                insert.setObject(5, reviewerPersonId);
+                insert.setObject(6, reviewerEmploymentId);
+                insert.setString(7, source);
+                insert.setString(8, status);
+                insert.setString(9, cycle);
+                insert.setObject(10, java.sql.Date.valueOf(periodStart));
+                insert.setObject(11, java.sql.Date.valueOf(periodEnd));
+                if (rating != null) {
+                    insert.setInt(12, rating);
+                } else {
+                    insert.setNull(12, java.sql.Types.INTEGER);
+                }
+                insert.setString(13, comments);
+                insert.executeUpdate();
             }
-            insert.setString(13, comments);
-            insert.executeUpdate();
-        }
+            return null;
+        });
     }
 
     private int countReviews(Connection conn, UUID reviewId) throws Exception {
-        try (PreparedStatement query = conn.prepareStatement(
-                "SELECT COUNT(*) FROM hr_performance_reviews WHERE id = ?")) {
-            query.setObject(1, reviewId);
-            try (ResultSet rs = query.executeQuery()) {
-                rs.next();
-                return rs.getInt(1);
+        // The read runs as the ACTING tenant recorded by setTenant (the raw
+        // session-GUC analogue); with no acting tenant the read stays unbound
+        // and FORCE RLS must fail it closed to zero rows.
+        return inTenantTx(conn, CURRENT_TENANT.get(), () -> {
+            try (PreparedStatement query = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM hr_performance_reviews WHERE id = ?")) {
+                query.setObject(1, reviewId);
+                try (ResultSet rs = query.executeQuery()) {
+                    rs.next();
+                    return rs.getInt(1);
+                }
             }
-        }
+        });
     }
 
-    private void setTenant(Connection conn, UUID tenantId) throws Exception {
-        try (Statement stmt = conn.createStatement()) {
-            stmt.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
-        }
+    private void setTenant(Connection conn, UUID tenantId) {
+        // The signed binding is transaction-local and is now applied per
+        // statement (inTenantTx); this only records the acting tenant for
+        // reads that have no explicit tenant parameter.
+        CURRENT_TENANT.set(tenantId);
     }
 
-    private void resetTenant(Connection conn) throws Exception {
-        try (Statement stmt = conn.createStatement()) {
-            stmt.execute("SELECT set_config('app.tenant_id', '', false)");
-        }
+    private void resetTenant(Connection conn) {
+        // Documented fail-closed negative surface: subsequent unbound reads
+        // must see zero rows (no binding is forged).
+        CURRENT_TENANT.remove();
     }
 
     private boolean tableExists(Connection conn, String tableName) throws Exception {

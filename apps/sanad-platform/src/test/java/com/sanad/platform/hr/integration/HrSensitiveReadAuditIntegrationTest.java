@@ -3,6 +3,7 @@ package com.sanad.platform.hr.integration;
 import com.sanad.platform.hr.audit.HrRedactionGuard;
 import com.sanad.platform.hr.audit.JdbcHrAuditRepository;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.flywaydb.core.Flyway;
@@ -99,7 +100,6 @@ class HrSensitiveReadAuditIntegrationTest {
             ps.setString(3, "ws4t5-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(tenantId);
 
         service = newServiceInstance();
         contextClass = Class.forName(AUTHENTICATED_CONTEXT);
@@ -178,8 +178,11 @@ class HrSensitiveReadAuditIntegrationTest {
         }
 
         Object foreignActor = newContext(foreignTenant, actorUserId);
-        Method connectionOverload = findConnectionOverload();
-        assertThatThrownBy(() -> connectionOverload.invoke(service, connection, foreignActor,
+        // The fixture connection runs INSIDE a signed-bound transaction for the
+        // fixture tenant (G1 signed-RLS contract); the actor claims a DIFFERENT
+        // tenant, so the RLS WITH CHECK policy rejects the audit INSERT —
+        // simulating a real audit-append failure.
+        assertThatThrownBy(() -> recordOrThrowAs(foreignActor, tenantId,
                         "HR.SENSITIVE_READ.PERSON_PII", "HR_PERSON", UUID.randomUUID(), "PII", "SHOULD_NOT_RETURN"))
                 .as("recordOrThrow must throw when the audit append fails — restricted data must not be returned")
                 .hasRootCauseInstanceOf(SQLException.class);
@@ -257,26 +260,54 @@ class HrSensitiveReadAuditIntegrationTest {
                 String.class, String.class, UUID.class, String.class, String.class);
     }
 
-    /** Calls the Connection-participation overload; returns the generated audit id. */
     private UUID recordOrThrow(String action, String resourceType, UUID resourceId,
                                String classification, String reason) throws Exception {
         Object actor = newContext(tenantId, actorUserId);
-        Method m = findConnectionOverload();
-        Object result = m.invoke(service, connection, actor, action, resourceType, resourceId, classification, reason);
-        return (UUID) result;
+        return recordOrThrowAs(actor, tenantId, action, resourceType, resourceId, classification, reason);
     }
 
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString());
-            ps.execute();
+    /**
+     * Calls the Connection-participation overload INSIDE a signed-bound
+     * explicit transaction (G1 signed-RLS contract V20261124_1/_2): the audit
+     * ledger insert is tenant-scoped FORCE RLS, so the fixture connection
+     * carries the HMAC-signed binding for {@code boundTenant} while the
+     * production service runs (fail-closed semantics of the service itself
+     * are unchanged — a foreign-tenant actor still violates the WITH CHECK
+     * policy and the append fails).
+     */
+    private UUID recordOrThrowAs(Object actor, UUID boundTenant, String action, String resourceType,
+                                 UUID resourceId, String classification, String reason) throws Exception {
+        Method m = findConnectionOverload();
+        connection.setAutoCommit(false);
+        TenantGucDataSource.bindSignedContext(connection, boundTenant);
+        try {
+            Object result = m.invoke(service, connection, actor, action, resourceType, resourceId, classification, reason);
+            connection.commit();
+            return (UUID) result;
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 
+    /** Signed-bound verification read (hr_audit_ledger/hr_audit_delivery are FORCE RLS). */
     private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, tenantId);
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                String value = rs.getString(1);
+                connection.commit();
+                return value;
+            }
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 }

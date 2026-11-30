@@ -48,6 +48,25 @@ class HrOpeningApprovalWorkflowIntegrationTest {
     @Autowired
     private javax.sql.DataSource dataSource;
 
+    // Signed-context execution plumbing (G1 signed-RLS contract): service
+    // calls that run plain-JdbcTemplate production paths (e.g. the compliance
+    // decision persistence) outside any transactional boundary must run inside
+    // ONE Spring transaction carrying the HMAC-signed tenant binding — the
+    // same context the platform connection handler applies in production.
+    @Autowired
+    private com.sanad.platform.security.rls.TenantRlsTransactionContext signedTenantContext;
+
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
+
+    private void asSignedTenant(Runnable work) {
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    work.run();
+                });
+    }
+
 
     private UUID tenantId;
     private UUID managerId;
@@ -337,7 +356,7 @@ class HrOpeningApprovalWorkflowIntegrationTest {
                 ((Number) request.get("version")).longValue(), "approved by publisher");
 
         // apply-time: PUBLISH capability re-check + compliance + in-tx APPROVED verification
-        openingService.approve(ctx(publisherId), openingId);
+        asSignedTenant(() -> openingService.approve(ctx(publisherId), openingId));
         assertThat(openingState(openingId)).isEqualTo("OPEN");
         assertThat(qObj(
                 "SELECT pending_workflow_instance_id FROM hr_job_openings WHERE id = ?",
@@ -353,7 +372,7 @@ class HrOpeningApprovalWorkflowIntegrationTest {
         UUID openingId = createOpening();
         openingService.submit(ctx(managerId), openingId);
         // the OLD path: publisher simply "approves" — WITHOUT an APPROVED Y2 outcome
-        assertThatThrownBy(() -> openingService.approve(ctx(publisherId), openingId))
+        assertThatThrownBy(() -> asSignedTenant(() -> openingService.approve(ctx(publisherId), openingId)))
                 .as("directive §2: the capability-only approve bypass is eliminated")
                 .isInstanceOf(Exception.class);
         assertThat(openingState(openingId)).isEqualTo("PENDING_APPROVAL");
@@ -446,7 +465,7 @@ class HrOpeningApprovalWorkflowIntegrationTest {
         Map<String, Object> request = requestsFor(instanceId).get(0);
         approvalService.approve(tenantId, (UUID) request.get("id"), publisherId,
                 ((Number) request.get("version")).longValue(), "approved");
-        assertThatThrownBy(() -> openingService.approve(ctx(publisherId), qaOpening))
+        assertThatThrownBy(() -> asSignedTenant(() -> openingService.approve(ctx(publisherId), qaOpening)))
                 .as("gate §2/row 36: compliance is re-checked before OPEN")
                 .isInstanceOf(IllegalStateException.class);
         assertThat(openingState(qaOpening)).isEqualTo("PENDING_APPROVAL");

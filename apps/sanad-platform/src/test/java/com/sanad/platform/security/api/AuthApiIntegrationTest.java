@@ -16,6 +16,7 @@ import com.sanad.platform.security.dto.AuthResponse;
 import com.sanad.platform.security.dto.LoginRequest;
 import com.sanad.platform.security.dto.RefreshRequest;
 import com.sanad.platform.security.domain.RefreshTokenRepository;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -95,12 +96,16 @@ class AuthApiIntegrationTest {
         }
         // Use tenant-unique fixtures instead of deleting shared platform seed data.
         // The Spring context is intentionally shared across integration suites.
+        // Tenant creation is a pre-authentication control-plane bootstrap: the
+        // save is explicitly classified via TenantRlsPreAuthScope so the strict
+        // signed-binding contract (V20261124_1/_2) passes it through. The scope
+        // is kept tight — only the tenant row INSERT runs inside it.
         Tenant tenant = new Tenant(
                 "Auth Test Tenant",
                 "auth-test-" + UUID.randomUUID(),
                 TenantStatus.ACTIVE
         );
-        tenantId = tenantRepository.save(tenant).getId();
+        TenantRlsPreAuthScope.run(() -> tenantId = tenantRepository.save(tenant).getId());
 
         testEmail = "testuser-" + UUID.randomUUID() + "@example.com";
         testPassword = UUID.randomUUID().toString();
@@ -315,7 +320,10 @@ class AuthApiIntegrationTest {
                 "second-tenant-" + UUID.randomUUID(),
                 TenantStatus.ACTIVE
         );
-        UUID tenant2Id = tenantRepository.save(tenant2).getId();
+        UUID[] tenant2Box = new UUID[1];
+        TenantRlsPreAuthScope.run(() ->
+                tenant2Box[0] = tenantRepository.save(tenant2).getId());
+        UUID tenant2Id = tenant2Box[0];
         User user2 = new User(tenant2Id, testEmail, "Duplicate User", UserStatus.ACTIVE);
         user2.setPasswordHash(passwordEncoder.encode(testPassword));
         withTenantFixtureScope(tenant2Id, () -> userRepository.save(user2));
@@ -340,7 +348,10 @@ class AuthApiIntegrationTest {
                 "second-tenant-explicit-" + UUID.randomUUID(),
                 TenantStatus.ACTIVE
         );
-        UUID tenant2Id = tenantRepository.save(tenant2).getId();
+        UUID[] tenant2Box = new UUID[1];
+        TenantRlsPreAuthScope.run(() ->
+                tenant2Box[0] = tenantRepository.save(tenant2).getId());
+        UUID tenant2Id = tenant2Box[0];
         User user2 = new User(tenant2Id, testEmail, "Duplicate User", UserStatus.ACTIVE);
         user2.setPasswordHash(passwordEncoder.encode(testPassword));
         withTenantFixtureScope(tenant2Id, () -> userRepository.save(user2));

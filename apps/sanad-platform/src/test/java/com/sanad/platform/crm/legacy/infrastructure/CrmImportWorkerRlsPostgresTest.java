@@ -60,6 +60,16 @@ class CrmImportWorkerRlsPostgresTest {
         Assumptions.assumeTrue(postgresAvailable,
                 "PostgreSQL Direct is not available — skipping CrmImportWorkerRlsPostgresTest.");
         MigrationTestSchemaSupport.ensureDatabase(BASE_JDBC_URL, USERNAME, PASSWORD);
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer — BOTH the fixture seeding binds below and the worker's
+        // TenantRlsTransactionContext read the runtime policy at bind time. The
+        // raw tenant GUC write is untrusted and fails closed since V20261124_2.
+        com.sanad.platform.security.rls.TenantRlsRuntimePolicy.install(
+                new com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy(
+                        new com.sanad.platform.security.rls.TenantContextSigner(
+                                java.util.HexFormat.of().parseHex(
+                                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                        true));
     }
 
     @BeforeEach
@@ -106,43 +116,55 @@ class CrmImportWorkerRlsPostgresTest {
 
         UUID tenantId = UUID.randomUUID();
         UUID actorId = UUID.randomUUID();
-        // FORCE-RLS (V20261029_1): bind the import tenant on the fixture's
-        // single connection before seeding tenant-owned rows — the fail-closed
-        // policy predicate stays authoritative (not a bypass). The worker itself
-        // keeps binding via TenantRlsTransactionContext.
-        setTenant(tenantId);
+        // tenants is the RLS-off control-plane table — no tenant binding required.
         seedTenant(tenantId);
-        seedPipeline(tenantId, actorId);
-        seedAccount(tenantId, actorId);
+        // FORCE-RLS (V20261029_1/V20261124_2): bind the import tenant via the
+        // HMAC SIGNED protocol inside an explicit Spring transaction before
+        // seeding tenant-owned rows — the fail-closed policy predicate stays
+        // authoritative (not a bypass). The worker itself keeps binding via
+        // TenantRlsTransactionContext.
+        tx.executeWithoutResult(s -> {
+            bindSigned(tenantId);
+            seedPipeline(tenantId, actorId);
+            seedAccount(tenantId, actorId);
+        });
 
         String csv = "displayName,name\r\nAcme Import Corp,Acme Import Corp\r\n";
         byte[] content = csv.getBytes(StandardCharsets.UTF_8);
         String sha256 = sha256(content);
         String mappingJson = "{\"displayName\":\"displayName\",\"name\":\"displayName\"}";
         UUID jobId = UUID.randomUUID();
-        seedImportJob(jobId, tenantId, actorId, "ACCOUNT", content, sha256, mappingJson, 1);
+        tx.executeWithoutResult(s -> {
+            bindSigned(tenantId);
+            seedImportJob(jobId, tenantId, actorId, "ACCOUNT", content, sha256, mappingJson, 1);
+        });
 
         // Worker invocation — must complete without throwing and leave the
         // job in COMPLETED state.
         boolean claimed = service.processNextImportNow();
         assertThat(claimed).isTrue();
 
-        // The job reached COMPLETED.
-        String jobStatus = jdbc.queryForObject(
-                "SELECT status FROM crm_import_jobs WHERE id = ?",
-                String.class, jobId);
+        // The job reached COMPLETED. crm_import_jobs is tenant-scoped, so this
+        // read is also bound to the import tenant via the signed protocol.
+        String jobStatus = tx.execute(s -> {
+            bindSigned(tenantId);
+            return jdbc.queryForObject(
+                    "SELECT status FROM crm_import_jobs WHERE id = ?",
+                    String.class, jobId);
+        });
         assertThat(jobStatus).isEqualTo("COMPLETED");
 
         // A timeline event was written for the import. crm_timeline_events is
-        // FORCE-RLS fail-closed — verify it under the import tenant's scope by
-        // setting the GUC via set_config.
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, false)", String.class, tenantId.toString());
-        Long timelineCount = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM crm_timeline_events "
-                        + "WHERE tenant_id = ? AND source_type = 'CRM_IMPORT' "
-                        + "AND source_id = ?",
-                Long.class, tenantId, jobId);
+        // FORCE-RLS fail-closed — verify it under the import tenant's SIGNED
+        // scope (the raw set_config GUC write is untrusted since V20261124_2).
+        Long timelineCount = tx.execute(s -> {
+            bindSigned(tenantId);
+            return jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM crm_timeline_events "
+                            + "WHERE tenant_id = ? AND source_type = 'CRM_IMPORT' "
+                            + "AND source_id = ?",
+                    Long.class, tenantId, jobId);
+        });
         assertThat(timelineCount)
                 .as("import worker must write a timeline event for the import job "
                         + "(fail-closed RLS on crm_timeline_events requires the worker "
@@ -152,9 +174,15 @@ class CrmImportWorkerRlsPostgresTest {
 
     // ---------- helpers ----------
 
-    /** Binds the session-scoped app.tenant_id GUC on the fixture's single connection. */
-    private void setTenant(UUID tenantId) {
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, false)", String.class, tenantId.toString());
+    /**
+     * V20261124_1/_2: bind the HMAC SIGNED import-tenant context to the CURRENT
+     * Spring transaction (must be called inside a {@link TransactionTemplate}
+     * block — it replaces the raw, untrusted
+     * {@code set_config('app.tenant_id', ...)} write of the legacy fixture).
+     */
+    private void bindSigned(UUID tenantId) {
+        new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                .applyForCurrentTransaction(tenantId);
     }
 
     private void seedTenant(UUID tenantId) {

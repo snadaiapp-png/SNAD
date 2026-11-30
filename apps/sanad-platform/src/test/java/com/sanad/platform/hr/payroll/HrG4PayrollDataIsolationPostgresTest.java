@@ -1,6 +1,7 @@
 package com.sanad.platform.hr.payroll;
 
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -43,6 +44,8 @@ class HrG4PayrollDataIsolationPostgresTest {
 
     private DriverManagerDataSource dataSource;
     private Connection connection;
+    /** The tenant the next statement is signed-bound to (null = no-context fail-closed surface). */
+    private volatile UUID signedTenant;
     private UUID tenantA;
     private UUID tenantB;
     private UUID legalEntityA;
@@ -82,7 +85,7 @@ class HrG4PayrollDataIsolationPostgresTest {
         flyway.clean();
         flyway.migrate();
 
-        connection = dataSource.getConnection();
+        connection = wrapWithSignedTenantBinding(dataSource.getConnection());
         connection.setAutoCommit(true);
 
         tenantA = UUID.randomUUID();
@@ -205,6 +208,59 @@ class HrG4PayrollDataIsolationPostgresTest {
         insertRun(tenantA, legalEntityA, runA, "G4_TENANT_A_KNOWN_OWNERSHIP");
     }
 
+    /**
+     * G1 signed-RLS contract (V20261124_1/_2): the raw session GUC is
+     * untrusted and fails closed. The fixture connection is a proxy that opens
+     * a short explicit transaction carrying the HMAC-signed binding for
+     * {@link #signedTenant} around EVERY statement and commits it when the
+     * statement is closed — the legacy per-statement autocommit persistence
+     * semantics with a transaction-scoped tenant context. With no tenant
+     * selected ({@code setTenant(null)}) statements pass through untouched,
+     * which is exactly the raw no-context fail-closed surface.
+     */
+    private Connection wrapWithSignedTenantBinding(Connection raw) {
+        return (Connection) java.lang.reflect.Proxy.newProxyInstance(
+                Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
+                (proxy, method, args) -> {
+                    String name = method.getName();
+                    if ("prepareStatement".equals(name) || "createStatement".equals(name)
+                            || "prepareCall".equals(name)) {
+                        if (signedTenant == null) {
+                            return method.invoke(raw, args);
+                        }
+                        raw.setAutoCommit(false);
+                        TenantGucDataSource.bindSignedContext(raw, signedTenant);
+                        Object statement = method.invoke(raw, args);
+                        return wrapStatementCloseCommit((java.sql.Statement) statement, raw);
+                    }
+                    return method.invoke(raw, args);
+                });
+    }
+
+    /** Commits the statement's own signed transaction when the fixture closes the statement. */
+    private Object wrapStatementCloseCommit(java.sql.Statement statement, Connection raw) {
+        Class<?> type = statement instanceof java.sql.CallableStatement
+                ? java.sql.CallableStatement.class
+                : statement instanceof java.sql.PreparedStatement
+                        ? java.sql.PreparedStatement.class
+                        : java.sql.Statement.class;
+        return java.lang.reflect.Proxy.newProxyInstance(
+                type.getClassLoader(), new Class<?>[]{type},
+                (proxy, method, args) -> {
+                    if ("close".equals(method.getName())) {
+                        try {
+                            return method.invoke(statement, args);
+                        } finally {
+                            // A failed statement leaves an aborted transaction:
+                            // COMMIT then acts as the rollback (fail-closed).
+                            raw.commit();
+                            raw.setAutoCommit(true);
+                        }
+                    }
+                    return method.invoke(statement, args);
+                });
+    }
+
     private void seedTenant(UUID id, String prefix) throws Exception {
         try (PreparedStatement ps = connection.prepareStatement("""
                 INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at)
@@ -248,12 +304,15 @@ class HrG4PayrollDataIsolationPostgresTest {
         }
     }
 
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant == null ? "" : tenant.toString());
-            ps.execute();
-        }
+    /**
+     * Switches the signed tenant binding applied to subsequent statements.
+     * The raw {@code set_config('app.tenant_id')} write is GONE (V20261124_2:
+     * untrusted GUCs fail closed) — the proxy above performs the HMAC-signed
+     * binding per statement instead. {@code null} selects the no-context
+     * fail-closed surface.
+     */
+    private void setTenant(UUID tenant) {
+        signedTenant = tenant;
     }
 
     private String query(String sql) throws Exception {

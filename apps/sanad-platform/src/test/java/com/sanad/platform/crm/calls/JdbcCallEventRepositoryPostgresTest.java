@@ -7,6 +7,9 @@ import com.sanad.platform.crm.calls.domain.CallEventRepository;
 import com.sanad.platform.crm.calls.domain.CallStatus;
 import com.sanad.platform.crm.calls.infrastructure.JdbcCallEventRepository;
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -15,7 +18,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -79,30 +81,33 @@ class JdbcCallEventRepositoryPostgresTest {
         transactions = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
         repository = new JdbcCallEventRepository(namedJdbc);
+        // G1 signed-context contract (V20261124_1/_2): no Spring context runs
+        // here, so install the documented fixture signer (disposable fixture
+        // topology only) — the raw GUC write is untrusted and fails closed,
+        // so the fixtures bind the HMAC-signed tenant context instead.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
     }
 
     /**
-     * Execute work inside a Spring transaction with the transaction-local
-     * app.tenant_id GUC set so that FORCE-RLS table crm_call_events accepts
-     * INSERT/UPDATE/SELECT operations. The GUC is scoped to the transaction
-     * and automatically reset on commit/rollback.
+     * Execute work inside a Spring transaction with the HMAC-SIGNED tenant
+     * context bound (slot → mint → SECURITY DEFINER verify) so that
+     * FORCE-RLS table crm_call_events accepts INSERT/UPDATE/SELECT
+     * operations for the tenant. The context is transaction-local and
+     * automatically reset on commit/rollback.
      */
     private <T> T inTenant(UUID tenantId, Supplier<T> work) {
         return transactions.execute(status -> {
-            namedJdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource("t", tenantId.toString()),
-                    String.class);
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return work.get();
         });
     }
 
     private void inTenantVoid(UUID tenantId, Runnable work) {
         transactions.executeWithoutResult(status -> {
-            namedJdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource("t", tenantId.toString()),
-                    String.class);
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             work.run();
         });
     }

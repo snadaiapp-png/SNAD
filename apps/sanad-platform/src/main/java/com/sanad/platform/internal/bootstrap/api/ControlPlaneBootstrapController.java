@@ -2,6 +2,7 @@ package com.sanad.platform.internal.bootstrap.api;
 
 import com.sanad.platform.internal.bootstrap.service.ControlPlaneBootstrapResult;
 import com.sanad.platform.internal.bootstrap.service.ControlPlaneBootstrapService;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -95,7 +96,17 @@ public class ControlPlaneBootstrapController {
         }
 
         try {
-            ControlPlaneBootstrapResult result = bootstrapService.bootstrapControlPlaneAdmin();
+            // G1-i strict-gate contract: this endpoint is the PRE-AUTHENTICATION
+            // control-plane bootstrap (gated by the shared bootstrap token, not
+            // by a tenant JWT — Gates 1-3 above). Classify the invocation
+            // explicitly like every other production bootstrap call site
+            // (PerfTestBootstrapConfig, WorkflowE2eBootstrapConfig,
+            // CredentialBootstrapConfig) so the strict TenantRlsConnectionHandler
+            // passes the pre-bind tenants lookup through. ControlPlaneBootstrap-
+            // Service completes the HMAC-signed tenant binding before any
+            // tenant-data write; RLS remains fail-closed.
+            ControlPlaneBootstrapResult result = TenantRlsPreAuthScope.call(
+                    bootstrapService::bootstrapControlPlaneAdmin);
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("status", "ok");
             body.put("bootstrap", "complete");

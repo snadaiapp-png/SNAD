@@ -70,6 +70,26 @@ class HrT7OpeningTimeoutUnavailablePiiTest {
     @Autowired
     private javax.sql.DataSource dataSource;
 
+    // Signed-context execution plumbing (G1 signed-RLS contract): the apply-time
+    // approve path runs plain-JdbcTemplate production statements (scoped
+    // authorization joins, compliance reads and the compliance decision
+    // persistence) that must execute inside ONE Spring transaction carrying the
+    // HMAC-signed tenant binding — including on the T1 worker thread, whose
+    // SecurityContext is thread-local and therefore empty.
+    @Autowired
+    private com.sanad.platform.security.rls.TenantRlsTransactionContext signedTenantContext;
+
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
+
+    private void asSignedTenant(Runnable work) {
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    work.run();
+                });
+    }
+
     private UUID tenantId;
     private UUID managerId;
     private UUID publisherId;
@@ -356,7 +376,7 @@ class HrT7OpeningTimeoutUnavailablePiiTest {
         assertThat(openingState(openingId)).as("timeout never auto-publishes").isEqualTo("PENDING_APPROVAL");
 
         // the governed apply path still fails closed after pure escalation
-        assertThatThrownBy(() -> openingService.approve(ctx(publisherId), openingId))
+        assertThatThrownBy(() -> asSignedTenant(() -> openingService.approve(ctx(publisherId), openingId)))
                 .isInstanceOf(RuntimeException.class)
                 .hasMessageContaining("HRM_OPENING_APPROVAL_OUTCOME_PENDING");
         assertThat(openingState(openingId)).isEqualTo("PENDING_APPROVAL");
@@ -405,7 +425,7 @@ class HrT7OpeningTimeoutUnavailablePiiTest {
             t1Started.countDown();
             try {
                 try {
-                    openingService.approve(ctx(publisherId), openingId);
+                    asSignedTenant(() -> openingService.approve(ctx(publisherId), openingId));
                 } catch (RuntimeException expected) {
                     t1Error.set(expected.getMessage());
                 }
@@ -472,7 +492,7 @@ class HrT7OpeningTimeoutUnavailablePiiTest {
             Map<String, Object> request = firstRequest(instanceId);
             approvalService.approve(tenantId, (UUID) request.get("id"), publisherId,
                     ((Number) request.get("version")).longValue(), "closure approve");
-            openingService.approve(ctx(publisherId), openingId);
+            asSignedTenant(() -> openingService.approve(ctx(publisherId), openingId));
             assertThat(openingState(openingId)).isEqualTo("OPEN");
 
             // every surface is scanned as FULL ROW JSON — nothing can hide in a

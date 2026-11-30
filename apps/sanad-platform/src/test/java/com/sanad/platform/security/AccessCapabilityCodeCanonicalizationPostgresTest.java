@@ -1,6 +1,9 @@
 package com.sanad.platform.security;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
@@ -8,10 +11,13 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Assumptions;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -47,6 +53,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 @DisplayName("V20260901_1 — capability codes canonicalize to the UPPERCASE lookup convention")
 class AccessCapabilityCodeCanonicalizationPostgresTest {
+
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -106,13 +116,26 @@ class AccessCapabilityCodeCanonicalizationPostgresTest {
     @Test
     @DisplayName("every EXECUTIVE_VIEW (tenant, role) also holds AUDIT.READ and USAGE.READ")
     void executiveViewRolesKeepTheBackwardCompatibleReadGrants() {
-        JdbcTemplate template = jdbc();
+        // G1 REV3 — role_capabilities is FORCE RLS whose tenant policy was
+        // rewritten by V20261124_2 to the HMAC-validated signed context, so the
+        // pairwise assertions must be evaluated per tenant under that tenant's
+        // signed binding. The legacy per-statement raw GUC subquery
+        // (FROM (SELECT set_config('app.tenant_id', ?, true)) ctx) is untrusted
+        // and fails closed; each tenant's counts now run in one signed-bound
+        // transaction. The counting SQL itself is unchanged.
+        DriverManagerDataSource ds = new DriverManagerDataSource(
+                MigrationTestSchemaSupport.getIsolatedJdbcUrl(
+                        System.getenv().getOrDefault("SPRING_DATASOURCE_URL", "jdbc:postgresql://localhost:5432/sanad")),
+                System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "sanad"),
+                System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", ""));
+        ds.setDriverClassName("org.postgresql.Driver");
+        JdbcTemplate template = new JdbcTemplate(ds);
+        TransactionTemplate perTenant = new TransactionTemplate(new DataSourceTransactionManager(ds));
+        TenantRlsTransactionContext signedContext = new TenantRlsTransactionContext(template);
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                true));
 
-        // V20261029_1: role_capabilities is FORCE RLS with a fail-closed tenant
-        // policy, so the pairwise assertions must be evaluated per tenant under
-        // that tenant's GUC — the same pattern as V20261028_1 (D1). Each query
-        // is a fresh session (DriverManagerDataSource), so the GUC is set
-        // inline in the same statement via a volatile-function subquery.
         List<String> tenantIds = template.query(
                 "SELECT id::text FROM tenants ORDER BY id",
                 (rs, i) -> rs.getString(1));
@@ -121,22 +144,23 @@ class AccessCapabilityCodeCanonicalizationPostgresTest {
         int withAudit = 0;
         int withUsage = 0;
         for (String tenantId : tenantIds) {
-            Map<String, Object> counts = template.queryForMap(
-                    "SELECT "
-                    + "(SELECT COUNT(*) FROM role_capabilities rc "
-                    + "  JOIN access_capabilities c ON c.id = rc.capability_id AND c.code = 'EXECUTIVE_VIEW') AS total, "
-                    + "(SELECT COUNT(DISTINCT (rc.tenant_id::text || ':' || rc.role_id::text)) FROM role_capabilities rc "
-                    + "  JOIN access_capabilities c ON c.id = rc.capability_id AND c.code = 'EXECUTIVE_VIEW' "
-                    + "  WHERE EXISTS (SELECT 1 FROM role_capabilities g "
-                    + "    JOIN access_capabilities gc ON gc.id = g.capability_id AND gc.code = 'AUDIT.READ' "
-                    + "    WHERE g.tenant_id = rc.tenant_id AND g.role_id = rc.role_id)) AS with_audit, "
-                    + "(SELECT COUNT(DISTINCT (rc.tenant_id::text || ':' || rc.role_id::text)) FROM role_capabilities rc "
-                    + "  JOIN access_capabilities c ON c.id = rc.capability_id AND c.code = 'EXECUTIVE_VIEW' "
-                    + "  WHERE EXISTS (SELECT 1 FROM role_capabilities g "
-                    + "    JOIN access_capabilities gc ON gc.id = g.capability_id AND gc.code = 'USAGE.READ' "
-                    + "    WHERE g.tenant_id = rc.tenant_id AND g.role_id = rc.role_id)) AS with_usage "
-                    + "FROM (SELECT set_config('app.tenant_id', ?, true) AS g) ctx",
-                    tenantId);
+            Map<String, Object> counts = perTenant.execute(status -> {
+                signedContext.applyForCurrentTransaction(UUID.fromString(tenantId));
+                return template.queryForMap(
+                        "SELECT "
+                        + "(SELECT COUNT(*) FROM role_capabilities rc "
+                        + "  JOIN access_capabilities c ON c.id = rc.capability_id AND c.code = 'EXECUTIVE_VIEW') AS total, "
+                        + "(SELECT COUNT(DISTINCT (rc.tenant_id::text || ':' || rc.role_id::text)) FROM role_capabilities rc "
+                        + "  JOIN access_capabilities c ON c.id = rc.capability_id AND c.code = 'EXECUTIVE_VIEW' "
+                        + "  WHERE EXISTS (SELECT 1 FROM role_capabilities g "
+                        + "    JOIN access_capabilities gc ON gc.id = g.capability_id AND gc.code = 'AUDIT.READ' "
+                        + "    WHERE g.tenant_id = rc.tenant_id AND g.role_id = rc.role_id)) AS with_audit, "
+                        + "(SELECT COUNT(DISTINCT (rc.tenant_id::text || ':' || rc.role_id::text)) FROM role_capabilities rc "
+                        + "  JOIN access_capabilities c ON c.id = rc.capability_id AND c.code = 'EXECUTIVE_VIEW' "
+                        + "  WHERE EXISTS (SELECT 1 FROM role_capabilities g "
+                        + "    JOIN access_capabilities gc ON gc.id = g.capability_id AND gc.code = 'USAGE.READ' "
+                        + "    WHERE g.tenant_id = rc.tenant_id AND g.role_id = rc.role_id)) AS with_usage");
+            });
             total += ((Number) counts.get("total")).intValue();
             withAudit += ((Number) counts.get("with_audit")).intValue();
             withUsage += ((Number) counts.get("with_usage")).intValue();

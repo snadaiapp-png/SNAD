@@ -5,7 +5,9 @@ import com.sanad.platform.test.TestIsolation;
 import com.sanad.platform.ai.application.AiAgentService;
 import com.sanad.platform.ai.application.AiExecutionService;
 import com.sanad.platform.ai.domain.*;
+import com.sanad.platform.crm.test.RlsTestSupport;
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -59,39 +61,40 @@ class AiSecurityNegativeTest {
         userB = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
 
-        for (var tid : List.of(tenantA, tenantB)) {
-            jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
-                    + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
-                    tid, "Tenant " + tid.toString().substring(0, 8),
-                    "ais-" + tid.toString().substring(0, 8), now, now);
-        }
+        // Tenants rows are control-plane data created before any tenant scope
+        // exists. Inside this @Transactional test the INSERT would otherwise be
+        // rejected as a context-less in-transaction statement (V20261124_1/_2),
+        // so it is explicitly classified via TenantRlsPreAuthScope.
+        TenantRlsPreAuthScope.run(() -> {
+            for (var tid : List.of(tenantA, tenantB)) {
+                jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
+                                + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
+                        tid, "Tenant " + tid.toString().substring(0, 8),
+                        "ais-" + tid.toString().substring(0, 8), now, now);
+            }
+        });
         // public.users is FORCE RLS (V20261011_3). This test class is @Transactional,
-        // so all jdbc.update() calls share the tx-bound physical Connection. Calling
-        // set_config('app.tenant_id', ..., true) once before each INSERT INTO users
-        // makes the GUC active for the rest of this transaction.
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantA.toString());
+        // so all jdbc.update() calls share the tx-bound physical Connection. Applying
+        // the HMAC-SIGNED binding once before each INSERT INTO users scopes the
+        // transaction to that tenant (the raw GUC no longer authorizes anything).
+        RlsTestSupport.bindSignedTenant(jdbc, tenantA);
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                 + "VALUES (?, ?, ?, 'User A', 'ACTIVE', 'dummy', ?, ?)",
                 userA, tenantA, "ais-" + userA.toString().substring(0, 8) + "@test", now, now);
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantB.toString());
+        RlsTestSupport.bindSignedTenant(jdbc, tenantB);
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                 + "VALUES (?, ?, ?, 'User B', 'ACTIVE', 'dummy', ?, ?)",
                 userB, tenantB, "ais-" + userB.toString().substring(0, 8) + "@test", now, now);
 
         // roles + role_capabilities are FORCE RLS (V20261029_1). This class is
         // @Transactional so every jdbc call shares one tx-bound Connection; the
-        // tenant GUC must be re-bound per tenant INSIDE the same transaction
-        // before each tenant's identity-plane inserts.
+        // signed tenant binding must be re-applied per tenant INSIDE the same
+        // transaction ("last call wins") before each tenant's identity-plane
+        // inserts.
         for (var tid : List.of(tenantA, tenantB)) {
             var uid = tid == tenantA ? userA : userB;
             var roleId = UUID.randomUUID();
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tid.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, tid);
             jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) "
                     + "VALUES (?, ?, 'ADMIN', 'Admin', 'Test', 'ACTIVE', ?, ?)",
                     roleId, tid, now, now);
@@ -133,11 +136,11 @@ class AiSecurityNegativeTest {
     @Test
     void crossTenant_agentReadReturnsNotFound() throws Exception {
         // Create agent in tenantA
-        // V20261029_1 FORCE-RLS: the seed INSERT INTO ai_agents must run with
-        // the owning tenant's GUC — setUp left this shared test transaction
-        // bound to tenantB (fail-closed predicate unchanged, not a bypass).
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantA.toString());
+        // V20261029_1 FORCE-RLS: the seed INSERT INTO ai_agents must run under
+        // the owning tenant's signed binding — setUp left this shared test
+        // transaction bound to tenantB (fail-closed predicate unchanged, not a
+        // bypass; "last call wins" re-binds are legal mid-transaction).
+        RlsTestSupport.bindSignedTenant(jdbc, tenantA);
         var agent = AiAgent.create(
                 tenantA, "SEC-XT-1", "Test", "Test",
                 AiAgent.Provider.DETERMINISTIC, null, null, null, null, null, userA);
@@ -151,11 +154,10 @@ class AiSecurityNegativeTest {
 
     @Test
     void crossTenant_agentListDoesNotLeak() throws Exception {
-        // V20261029_1 FORCE-RLS: seed under the owning tenant's GUC (setUp
-        // left this shared test transaction bound to tenantB) — fail-closed
-        // predicate unchanged, not a bypass.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantA.toString());
+        // V20261029_1 FORCE-RLS: seed under the owning tenant's signed binding
+        // (setUp left this shared test transaction bound to tenantB) —
+        // fail-closed predicate unchanged, not a bypass.
+        RlsTestSupport.bindSignedTenant(jdbc, tenantA);
         agentService.create(AiAgent.create(
                 tenantA, "SEC-LEAK-1", "A", "Test",
                 AiAgent.Provider.DETERMINISTIC, null, null, null, null, null, userA));

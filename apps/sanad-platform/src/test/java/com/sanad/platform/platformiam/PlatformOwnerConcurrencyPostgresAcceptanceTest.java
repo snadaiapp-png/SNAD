@@ -8,6 +8,9 @@ import com.sanad.platform.platformiam.repository.JdbcPlatformMembershipRepositor
 import com.sanad.platform.platformiam.repository.JdbcPlatformRoleMetadataRepository;
 import com.sanad.platform.platformiam.repository.PlatformMembershipRepository;
 import com.sanad.platform.platformiam.service.PlatformOwnerSafetyService;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -15,7 +18,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -42,6 +44,11 @@ class PlatformOwnerConcurrencyPostgresAcceptanceTest {
             UUID.fromString("00000000-0000-0000-0000-000000000001");
     private static final UUID CANONICAL_OWNER_ID =
             UUID.fromString("00000000-0000-0000-0000-000000000010");
+    // G1 REV3: the signed binding protocol requires the fixture signer
+    // (disposable fixture topology only) — mirrors TenantRlsSecurityConfig and
+    // the key V20261124_2 auto-provisions DB-side on fixture topologies.
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     private JdbcTemplate jdbc;
     private NamedParameterJdbcTemplate namedJdbc;
@@ -88,6 +95,11 @@ class PlatformOwnerConcurrencyPostgresAcceptanceTest {
         ownerSafety = new PlatformOwnerSafetyService(
                 memberships,
                 new JdbcPlatformRoleMetadataRepository(namedJdbc));
+        // G1 REV3: the signed binding protocol requires the fixture signer
+        // (disposable fixture topology only) — mirrors TenantRlsSecurityConfig.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                true));
     }
 
     @Test
@@ -210,10 +222,12 @@ class PlatformOwnerConcurrencyPostgresAcceptanceTest {
     }
 
     private void setTenantContext() {
-        namedJdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', :tenantId, true)",
-                new MapSqlParameterSource("tenantId", CONTROL_TENANT_ID.toString()),
-                String.class);
+        // G1 signed-context contract (V20261124_1/_2): replace the raw
+        // set_config('app.tenant_id', ...) write (untrusted, fails closed)
+        // with the HMAC-signed binding protocol on the CURRENT Spring
+        // transaction's own connection. Callers all run inside
+        // TransactionTemplate.execute — the required active tx boundary.
+        new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(CONTROL_TENANT_ID);
     }
 
     private static void await(CountDownLatch latch) {

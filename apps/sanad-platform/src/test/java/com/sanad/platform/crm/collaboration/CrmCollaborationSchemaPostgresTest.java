@@ -2,6 +2,7 @@ package com.sanad.platform.crm.collaboration;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -73,32 +74,35 @@ class CrmCollaborationSchemaPostgresTest {
         flyway.migrate();
         flyway.validate();
 
-        // Use a SingleConnectionDataSource so the session-level GUC set below
-        // survives across every JdbcTemplate operation in the test (a fresh
-        // DriverManagerDataSource would return a new physical Connection for
-        // every query and lose the GUC).
+        // Use a SingleConnectionDataSource so every JdbcTemplate operation in
+        // the test shares one physical Connection (a fresh DriverManagerDataSource
+        // would return a new physical Connection for every query).
+        // G1 signed-context contract (V20261124_1/_2): the session-level raw GUC
+        // write of the legacy fixture is untrusted and fails closed, so the
+        // DataSource is wrapped in TenantGucDataSource, which executes the HMAC
+        // SIGNED binding per acquisition (one explicit transaction per acquisition,
+        // committed on release — the same persistence semantics the legacy
+        // autocommit fixture had). Tenant-scoped statements select their tenant
+        // via TenantGucDataSource.runAsTenant(...); acquisitions without an
+        // override bind the seed tenant generated below.
+        seedTenantId = java.util.UUID.randomUUID();
         SingleConnectionDataSource ds = new SingleConnectionDataSource(JDBC_URL, USERNAME, PASSWORD, true);
         ds.setDriverClassName("org.postgresql.Driver");
-        jdbc = new NamedParameterJdbcTemplate(ds);
-        // crm_entity_participants and crm_event_outbox are FORCE RLS with a
-        // fail-closed policy (V20260822_2). Seed the session-level GUC to a
-        // real tenant row so CHECK-constraint assertions can still issue
-        // INSERTs without per-statement SET LOCAL blocks. The Connection is
-        // intentionally NOT closed — SingleConnectionDataSource keeps the same
-        // physical Connection for the lifetime of the DataSource, so the GUC
-        // set on this Connection persists for every subsequent JdbcTemplate op.
-        seedTenantId = java.util.UUID.randomUUID();
+        TenantGucDataSource tenantBoundDs = new TenantGucDataSource(ds, seedTenantId);
+        jdbc = new NamedParameterJdbcTemplate(tenantBoundDs);
+        // Seed the RLS-off control-plane tenant row on the RAW connection —
+        // tenants needs no tenant binding. The legacy "SET app.tenant_id"
+        // statement is gone (replaced by the wrapper's signed binding).
         java.sql.Connection conn = ds.getConnection();
         try (java.sql.Statement stmt = conn.createStatement()) {
             stmt.execute("""
                     INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at)
                     VALUES ('""" + seedTenantId + "', 'rls-seed', 'rls-seed', 'ACTIVE', "
                     + "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)");
-            stmt.execute("SET app.tenant_id = '" + seedTenantId + "'");
         }
         // do NOT close conn — SingleConnectionDataSource + suppressClose
-        // means close() is a no-op on the proxy anyway, and we want every
-        // subsequent jdbc operation to share this Connection.
+        // means close() is a no-op on the proxy anyway, and we want the
+        // physical Connection to stay with the DataSource.
     }
 
     private java.util.UUID seedTenantId;
@@ -115,89 +119,95 @@ class CrmCollaborationSchemaPostgresTest {
 
         // CHECK constraint allows only COLLABORATOR / WATCHER — not OWNER / REVIEWER.
         java.util.UUID tenant = insertTenant();
-        java.util.UUID entity = java.util.UUID.randomUUID();
-        java.util.UUID user = java.util.UUID.randomUUID();
-        // Seed a real contact for the V3 integrity trigger (FOR KEY SHARE validation)
-        // Note: the seeded contact owner is `user`, so the same user cannot also be a
-        // CONTACT participant after V20260823_2 (CRM_CONTACT_OWNER_CANNOT_PARTICIPATE).
-        // Use a second user for the participant role assertions.
-        java.util.UUID participantUser = java.util.UUID.randomUUID();
-        // Ensure participantUser exists so crm_entity_participants.added_by FK is satisfied.
-        jdbc.update("""
-                INSERT INTO users (id, tenant_id, email, display_name, status, password_hash, created_at, updated_at)
-                VALUES (:id, :t, :email, :name, 'ACTIVE', 'dummy', NOW(), NOW())
-                ON CONFLICT (id) DO NOTHING
-                """, new MapSqlParameterSource()
-                .addValue("id", participantUser)
-                .addValue("t", tenant)
-                .addValue("email", "schema-" + participantUser + "@snad.test")
-                .addValue("name", "Schema Test User"));
-        seedContactForParticipantTest(tenant, entity, user);
-        // C3 (V20260823_2) makes one-active-role-per-user-per-CONTACT the rule:
-        // a second active role for the same user on the same CONTACT is rejected
-        // by the partial unique index `uk_crm_contact_participant_active_user`.
-        insertActiveParticipant(tenant, entity, "CONTACT", participantUser, "COLLABORATOR");
-        assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "CONTACT", participantUser, "WATCHER"))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "CONTACT", participantUser, "OWNER"))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "CONTACT", participantUser, "REVIEWER"))
-                .isInstanceOf(DataIntegrityViolationException.class);
+        // Every tenant-scoped statement below runs under the HMAC SIGNED binding
+        // for the freshly inserted tenant (TenantGucDataSource.runAsTenant). The
+        // expected-failure assertions must be rejected by the schema constraints —
+        // not by an RLS context mismatch — so the signed context is mandatory here.
+        TenantGucDataSource.runAsTenant(tenant, () -> {
+            java.util.UUID entity = java.util.UUID.randomUUID();
+            java.util.UUID user = java.util.UUID.randomUUID();
+            // Seed a real contact for the V3 integrity trigger (FOR KEY SHARE validation)
+            // Note: the seeded contact owner is `user`, so the same user cannot also be a
+            // CONTACT participant after V20260823_2 (CRM_CONTACT_OWNER_CANNOT_PARTICIPATE).
+            // Use a second user for the participant role assertions.
+            java.util.UUID participantUser = java.util.UUID.randomUUID();
+            // Ensure participantUser exists so crm_entity_participants.added_by FK is satisfied.
+            jdbc.update("""
+                    INSERT INTO users (id, tenant_id, email, display_name, status, password_hash, created_at, updated_at)
+                    VALUES (:id, :t, :email, :name, 'ACTIVE', 'dummy', NOW(), NOW())
+                    ON CONFLICT (id) DO NOTHING
+                    """, new MapSqlParameterSource()
+                    .addValue("id", participantUser)
+                    .addValue("t", tenant)
+                    .addValue("email", "schema-" + participantUser + "@snad.test")
+                    .addValue("name", "Schema Test User"));
+            seedContactForParticipantTest(tenant, entity, user);
+            // C3 (V20260823_2) makes one-active-role-per-user-per-CONTACT the rule:
+            // a second active role for the same user on the same CONTACT is rejected
+            // by the partial unique index `uk_crm_contact_participant_active_user`.
+            insertActiveParticipant(tenant, entity, "CONTACT", participantUser, "COLLABORATOR");
+            assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "CONTACT", participantUser, "WATCHER"))
+                    .isInstanceOf(DataIntegrityViolationException.class);
+            assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "CONTACT", participantUser, "OWNER"))
+                    .isInstanceOf(DataIntegrityViolationException.class);
+            assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "CONTACT", participantUser, "REVIEWER"))
+                    .isInstanceOf(DataIntegrityViolationException.class);
 
-        // entity_type CHECK — CONTACT / TASK / CASE only.
-        assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "LEAD", user, "COLLABORATOR"))
-                .isInstanceOf(DataIntegrityViolationException.class);
-        assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "ACCOUNT", user, "COLLABORATOR"))
-                .isInstanceOf(DataIntegrityViolationException.class);
+            // entity_type CHECK — CONTACT / TASK / CASE only.
+            assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "LEAD", user, "COLLABORATOR"))
+                    .isInstanceOf(DataIntegrityViolationException.class);
+            assertThatThrownBy(() -> insertActiveParticipant(tenant, entity, "ACCOUNT", user, "COLLABORATOR"))
+                    .isInstanceOf(DataIntegrityViolationException.class);
 
-        // crm_event_outbox.correlation_id present.
-        List<String> outboxColumns = columnsOf("crm_event_outbox");
-        assertThat(outboxColumns).contains(
-                "id", "tenant_id", "version", "event_type", "summary_key",
-                "payload_json", "metadata_json", "correlation_id", "causation_id",
-                "schema_version", "status", "attempt_count", "last_error",
-                "available_at", "claimed_at", "published_at",
-                "created_at", "updated_at");
+            // crm_event_outbox.correlation_id present.
+            List<String> outboxColumns = columnsOf("crm_event_outbox");
+            assertThat(outboxColumns).contains(
+                    "id", "tenant_id", "version", "event_type", "summary_key",
+                    "payload_json", "metadata_json", "correlation_id", "causation_id",
+                    "schema_version", "status", "attempt_count", "last_error",
+                    "available_at", "claimed_at", "published_at",
+                    "created_at", "updated_at");
 
-        // status CHECK — PENDING / PROCESSING / PUBLISHED / FAILED only.
-        assertThatThrownBy(() -> insertOutboxRow(tenant, "ZOMBIE"))
-                .isInstanceOf(DataIntegrityViolationException.class);
+            // status CHECK — PENDING / PROCESSING / PUBLISHED / FAILED only.
+            assertThatThrownBy(() -> insertOutboxRow(tenant, "ZOMBIE"))
+                    .isInstanceOf(DataIntegrityViolationException.class);
 
-        // schema_version CHECK — must be > 0.
-        assertThatThrownBy(() -> insertOutboxRowWithSchemaVersion(tenant, 0))
-                .isInstanceOf(DataIntegrityViolationException.class);
+            // schema_version CHECK — must be > 0.
+            assertThatThrownBy(() -> insertOutboxRowWithSchemaVersion(tenant, 0))
+                    .isInstanceOf(DataIntegrityViolationException.class);
 
-        // attempt_count CHECK — must be >= 0.
-        assertThatThrownBy(() -> insertOutboxRowWithAttemptCount(tenant, -1))
-                .isInstanceOf(DataIntegrityViolationException.class);
+            // attempt_count CHECK — must be >= 0.
+            assertThatThrownBy(() -> insertOutboxRowWithAttemptCount(tenant, -1))
+                    .isInstanceOf(DataIntegrityViolationException.class);
 
-        // New crm_timeline_events structured columns.
-        List<String> timelineColumns = columnsOf("crm_timeline_events");
-        assertThat(timelineColumns).contains(
-                "summary_key", "metadata_json", "correlation_id", "causation_id", "schema_version");
+            // New crm_timeline_events structured columns.
+            List<String> timelineColumns = columnsOf("crm_timeline_events");
+            assertThat(timelineColumns).contains(
+                    "summary_key", "metadata_json", "correlation_id", "causation_id", "schema_version");
 
-        // Legacy columns preserved (the existing JdbcTimelineEventAdapter INSERT must not break).
-        assertThat(timelineColumns).contains(
-                "id", "tenant_id", "subject_type", "subject_id", "event_type",
-                "summary", "source_type", "source_id", "occurred_at", "created_by");
+            // Legacy columns preserved (the existing JdbcTimelineEventAdapter INSERT must not break).
+            assertThat(timelineColumns).contains(
+                    "id", "tenant_id", "subject_type", "subject_id", "event_type",
+                    "summary", "source_type", "source_id", "occurred_at", "created_by");
 
-        // schema_version has a NOT NULL DEFAULT 1 — legacy INSERTs that omit it
-        // must still succeed.
-        java.util.UUID timelineId = java.util.UUID.randomUUID();
-        jdbc.update("""
-                INSERT INTO crm_timeline_events (id, tenant_id, subject_type, subject_id, event_type,
-                    summary, source_type, source_id, occurred_at, created_by)
-                VALUES (:id, :tenantId, 'CONTACT', :subjectId, 'crm.contact.created',
-                    'Contact created', 'CRM_CONTACT', :subjectId, CURRENT_TIMESTAMP, :actorId)
-                """, new MapSqlParameterSource()
-                .addValue("id", timelineId)
-                .addValue("tenantId", tenant)
-                .addValue("subjectId", entity)
-                .addValue("actorId", user));
-        Integer legacySchemaVersion = jdbc.queryForObject(
-                "SELECT schema_version FROM crm_timeline_events WHERE id = :id",
-                new MapSqlParameterSource("id", timelineId), Integer.class);
-        assertThat(legacySchemaVersion).isEqualTo(1);
+            // schema_version has a NOT NULL DEFAULT 1 — legacy INSERTs that omit it
+            // must still succeed.
+            java.util.UUID timelineId = java.util.UUID.randomUUID();
+            jdbc.update("""
+                    INSERT INTO crm_timeline_events (id, tenant_id, subject_type, subject_id, event_type,
+                        summary, source_type, source_id, occurred_at, created_by)
+                    VALUES (:id, :tenantId, 'CONTACT', :subjectId, 'crm.contact.created',
+                        'Contact created', 'CRM_CONTACT', :subjectId, CURRENT_TIMESTAMP, :actorId)
+                    """, new MapSqlParameterSource()
+                    .addValue("id", timelineId)
+                    .addValue("tenantId", tenant)
+                    .addValue("subjectId", entity)
+                    .addValue("actorId", user));
+            Integer legacySchemaVersion = jdbc.queryForObject(
+                    "SELECT schema_version FROM crm_timeline_events WHERE id = :id",
+                    new MapSqlParameterSource("id", timelineId), Integer.class);
+            assertThat(legacySchemaVersion).isEqualTo(1);
+        });
     }
 
     @Test
@@ -330,12 +340,12 @@ class CrmCollaborationSchemaPostgresTest {
                 .addValue("id", tenantId)
                 .addValue("name", "collab-" + tenantId.toString().substring(0, 8))
                 .addValue("subdomain", "col-" + tenantId.toString().substring(0, 8)));
-        // Make this tenant the active RLS scope so subsequent INSERTs on
-        // FORCE-RLS tables (crm_entity_participants / crm_event_outbox)
-        // pass the WITH CHECK clause. SingleConnectionDataSource keeps the
-        // same physical Connection so the SET persists across statements.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :tenantId, false)",
-                new MapSqlParameterSource("tenantId", tenantId.toString()), String.class);
+        // The tenant row itself is RLS-off control-plane data; the SIGNED RLS
+        // scope for the FORCE-RLS tables (crm_entity_participants /
+        // crm_event_outbox) is selected by the caller via
+        // TenantGucDataSource.runAsTenant(tenant, ...) — the raw
+        // set_config GUC write of the legacy fixture is gone (untrusted since
+        // V20261124_2).
         return tenantId;
     }
 

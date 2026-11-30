@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
+import com.sanad.platform.crm.test.RlsTestSupport;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.user.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -104,9 +106,7 @@ class UserApiPersistenceIntegrationTest {
         // otherTenantId and the fail-closed users policy must hide her here.
         bindTenantContext(tenantId);
         try {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class,
-                    tenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             mockMvc.perform(get("/api/v1/users").param("tenantId", tenantId.toString()))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.length()").value(2));
@@ -132,18 +132,17 @@ class UserApiPersistenceIntegrationTest {
     }
 
     /**
-     * Insert a user of a DIFFERENT tenant with an explicit transaction-local
-     * GUC (the same contract as AccessPersistenceIntegrationTest#seedUserRaw).
-     * SecurityContextHolder is deliberately NOT bound, so
-     * TenantRlsConnectionHandler stays passive and the fail-closed
-     * users_tenant_isolation policy (V20261011_3) still scopes the INSERT to
-     * the explicitly supplied tenant. This keeps the test tx roll-backable
-     * without tripping the in-transaction identity guard.
+     * Insert a user of a DIFFERENT tenant under that foreign tenant's own
+     * HMAC-signed binding (the same contract as
+     * AccessPersistenceIntegrationTest#seedUserRaw). Binding the seed to the
+     * foreign tenant is the fixture's intent: the row must exist for
+     * otherTenantId, and the fail-closed users_tenant_isolation policy
+     * (V20261011_3) scopes the INSERT to the explicitly signed tenant. This
+     * keeps the test tx roll-backable — a signed re-bind ("last call wins")
+     * is legal mid-transaction.
      */
     private void seedForeignTenantUserRaw(UUID scopedTenantId, String email, String name) {
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, true)", String.class,
-                scopedTenantId.toString());
+        RlsTestSupport.bindSignedTenant(jdbc, scopedTenantId);
         jdbc.update(
                 "INSERT INTO users (id, tenant_id, email, display_name, status, "
                         + "password_hash, must_change_password, platform_admin, session_version, "
@@ -177,8 +176,14 @@ class UserApiPersistenceIntegrationTest {
     }
 
     private UUID saveTenant(String name) {
-        return tenantRepository.save(new Tenant(
-                name, name.toLowerCase() + "-" + UUID.randomUUID(), TenantStatus.ACTIVE)).getId();
+        // Tenant creation is a pre-authentication control-plane bootstrap: the
+        // save is explicitly classified via TenantRlsPreAuthScope so the strict
+        // signed-binding contract (V20261124_1/_2) passes it through.
+        UUID[] box = new UUID[1];
+        TenantRlsPreAuthScope.run(() ->
+                box[0] = tenantRepository.save(new Tenant(
+                        name, name.toLowerCase() + "-" + UUID.randomUUID(), TenantStatus.ACTIVE)).getId());
+        return box[0];
     }
 
     private JsonNode createUser(UUID scope, String email, String name) throws Exception {

@@ -1,6 +1,7 @@
 package com.sanad.platform.hr.foundation;
 
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -88,14 +89,17 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
         UUID userId = UUID.randomUUID();
         seedUser(tenantId, userId);
         UUID employeeId = seedLegacyEmployee(tenantId, userId, "EMP-ASOF", "AsOf", "Employee", "2026-06-15");
-        setTenant(tenantId);
 
         boolean explicitContractSupported = true;
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT hr_backfill_tenant(?, ?::date)")) {
-            ps.setObject(1, tenantId);
-            ps.setString(2, "2026-06-30");
-            ps.execute();
+        try {
+            signedTenantTx(tenantId, () -> {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT hr_backfill_tenant(?, ?::date)")) {
+                    ps.setObject(1, tenantId);
+                    ps.setString(2, "2026-06-30");
+                    ps.execute();
+                }
+            });
         } catch (SQLException e) {
             if ("42883".equals(e.getSQLState())) {
                 explicitContractSupported = false;
@@ -126,11 +130,16 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
         seedUser(tenantB, userB);
         seedLegacyEmployee(tenantB, userB, "EMP-B", "Tenant", "B", "2026-01-01");
 
-        setTenant(tenantA);
+        // Caller signed-bound to tenant A requesting tenant B: the backfill's
+        // hr_assert_migration_tenant_scope denies the cross-tenant call (42501).
         boolean denied = false;
-        try (PreparedStatement ps = conn.prepareStatement("SELECT hr_backfill_tenant(?)")) {
-            ps.setObject(1, tenantB);
-            ps.execute();
+        try {
+            signedTenantTx(tenantA, () -> {
+                try (PreparedStatement ps = conn.prepareStatement("SELECT hr_backfill_tenant(?)")) {
+                    ps.setObject(1, tenantB);
+                    ps.execute();
+                }
+            });
         } catch (SQLException e) {
             denied = "42501".equals(e.getSQLState());
         }
@@ -138,7 +147,6 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
         assertThat(denied)
                 .as("Application role tenant A MUST NOT execute Task 6 backfill for tenant B")
                 .isTrue();
-        setTenant(tenantB);
         assertThat(countPersons(tenantB))
                 .as("Denied cross-tenant call MUST mutate zero canonical Person rows")
                 .isZero();
@@ -155,7 +163,9 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
         seedUser(tenantId, userId);
         seedLegacyEmployee(tenantId, userId, "EMP-NC", "No", "Context", "2026-01-01");
 
-        clearTenant();
+        // NO signed tenant context (each signed seed block commits and returns
+        // the connection to autocommit, so nothing persists): the strict
+        // hr_assert_migration_tenant_scope gate denies the call (42501).
         boolean denied = false;
         try (PreparedStatement ps = conn.prepareStatement("SELECT hr_backfill_tenant(?)")) {
             ps.setObject(1, tenantId);
@@ -179,19 +189,21 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
         UUID userId = UUID.randomUUID();
         seedUser(tenantId, userId);
         seedLegacyEmployee(tenantId, userId, "EMP-REPORT", "Report", "Employee", "2026-01-01");
-        setTenant(tenantId);
         invokeBackfill(tenantId);
 
-        Set<String> gates = new HashSet<>();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT gate_name FROM hr_reconcile_tenant_report(?)")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    gates.add(rs.getString(1));
+        Set<String> gates = signedTenantTxResult(tenantId, () -> {
+            Set<String> found = new HashSet<>();
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT gate_name FROM hr_reconcile_tenant_report(?)")) {
+                ps.setObject(1, tenantId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        found.add(rs.getString(1));
+                    }
                 }
             }
-        }
+            return found;
+        });
 
         Set<String> required = Set.of(
                 "LEGACY_EMPLOYEE_COUNT",
@@ -216,11 +228,14 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
     }
 
     private void invokeBackfill(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement("SELECT hr_backfill_tenant(?)")) {
-            ps.setObject(1, tenantId);
-            ps.execute();
-        }
+        // The backfill function authorizes through the HMAC-validated signed
+        // context (hr_assert_migration_tenant_scope reads app_tenant_ctx_text()).
+        signedTenantTx(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement("SELECT hr_backfill_tenant(?)")) {
+                ps.setObject(1, tenantId);
+                ps.execute();
+            }
+        });
     }
 
     private void seedTenant(UUID tenantId) throws Exception {
@@ -235,9 +250,14 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
 
     private UUID seedOrganization(UUID tenantId, String name) throws Exception {
         UUID id = UUID.randomUUID();
-        // organizations is FORCE RLS (V20261029_1): bind the tenant GUC BEFORE
-        // the insert (same session-scoped pattern as seedLegalEntity).
-        setTenant(tenantId);
+        // organizations is FORCE RLS (V20261029_1): bind the HMAC-signed tenant
+        // context inside the seed transaction (the raw session GUC is untrusted
+        // and fails closed since V20261124_2).
+        signedTenantTx(tenantId, () -> seedOrganizationInsert(id, tenantId, name));
+        return id;
+    }
+
+    private void seedOrganizationInsert(UUID id, UUID tenantId, String name) throws Exception {
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) " +
                         "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
@@ -246,12 +266,15 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
             ps.setString(3, name + " " + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        return id;
     }
 
     private UUID seedLegalEntity(UUID tenantId, String code) throws Exception {
         UUID id = UUID.randomUUID();
-        setTenant(tenantId);
+        signedTenantTx(tenantId, () -> seedLegalEntityInsert(id, tenantId, code));
+        return id;
+    }
+
+    private void seedLegalEntityInsert(UUID id, UUID tenantId, String code) throws Exception {
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO legal_entities " +
                         "(id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
@@ -262,12 +285,15 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
             ps.setString(4, "Task6 LE " + code);
             ps.executeUpdate();
         }
-        return id;
     }
 
     private void seedOrgLegalEntity(
             UUID tenantId, UUID orgId, UUID legalEntityId, String effectiveFrom, String effectiveTo) throws Exception {
-        setTenant(tenantId);
+        signedTenantTx(tenantId, () -> seedOrgLegalEntityInsert(tenantId, orgId, legalEntityId, effectiveFrom, effectiveTo));
+    }
+
+    private void seedOrgLegalEntityInsert(
+            UUID tenantId, UUID orgId, UUID legalEntityId, String effectiveFrom, String effectiveTo) throws Exception {
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO organization_legal_entities " +
                         "(id, tenant_id, organization_id, legal_entity_id, effective_from, effective_to, status, created_at) " +
@@ -283,9 +309,12 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
     }
 
     private void seedUser(UUID tenantId, UUID userId) throws Exception {
-        // users is FORCE RLS (V20261011_3): bind the tenant GUC before the insert
-        // instead of relying on leftover session context from a previous seed call.
-        setTenant(tenantId);
+        // users is FORCE RLS (V20261011_3): bind the HMAC-signed tenant context
+        // inside the seed transaction instead of a session-scoped raw GUC.
+        signedTenantTx(tenantId, () -> seedUserInsert(tenantId, userId));
+    }
+
+    private void seedUserInsert(UUID tenantId, UUID userId) throws Exception {
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO users " +
                         "(id, tenant_id, email, display_name, status, created_at, updated_at, must_change_password, session_version, platform_admin) " +
@@ -302,7 +331,13 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
             UUID tenantId, UUID userId, String employeeNumber, String firstName, String lastName, String hireDate)
             throws Exception {
         UUID id = UUID.randomUUID();
-        setTenant(tenantId);
+        signedTenantTx(tenantId, () -> seedLegacyEmployeeInsert(id, tenantId, userId, employeeNumber, firstName, lastName, hireDate));
+        return id;
+    }
+
+    private void seedLegacyEmployeeInsert(
+            UUID id, UUID tenantId, UUID userId, String employeeNumber, String firstName, String lastName,
+            String hireDate) throws Exception {
         try (PreparedStatement ps = conn.prepareStatement(
                 "INSERT INTO hr_employees " +
                         "(id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
@@ -318,46 +353,74 @@ class HrCanonicalBackfillFinalClosureIntegrationTest {
             ps.setString(8, hireDate);
             ps.executeUpdate();
         }
-        return id;
     }
 
     private UUID getEmployeeLegalEntity(UUID employeeId, UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT legal_entity_id FROM hr_employees WHERE id = ? AND tenant_id = ?")) {
-            ps.setObject(1, employeeId);
-            ps.setObject(2, tenantId);
-            try (ResultSet rs = ps.executeQuery()) {
-                assertThat(rs.next()).isTrue();
-                return (UUID) rs.getObject(1);
+        return signedTenantTxResult(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT legal_entity_id FROM hr_employees WHERE id = ? AND tenant_id = ?")) {
+                ps.setObject(1, employeeId);
+                ps.setObject(2, tenantId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                    return (UUID) rs.getObject(1);
+                }
             }
-        }
+        });
     }
 
     private int countPersons(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT COUNT(*) FROM hr_people WHERE tenant_id = ?")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) {
-                rs.next();
-                return rs.getInt(1);
+        return signedTenantTxResult(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM hr_people WHERE tenant_id = ?")) {
+                ps.setObject(1, tenantId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    return rs.getInt(1);
+                }
             }
+        });
+    }
+
+    // ==================== signed binding plumbing ====================
+
+    /**
+     * Signed RLS contract (V20261124_1/_2): the raw session GUC is untrusted.
+     * Every tenant-data statement runs inside a short explicit transaction
+     * carrying the HMAC-signed binding; the legacy autocommit persistence
+     * semantics are preserved (each block commits before returning, and an
+     * expected SQL failure rolls back only its own transaction).
+     */
+    private void signedTenantTx(UUID tenantId, TxWork work) throws Exception {
+        try {
+            conn.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(conn, tenantId);
+            work.run();
+            conn.commit();
+        } catch (Exception e) {
+            try { if (!conn.getAutoCommit()) conn.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
         }
     }
 
-    private void setTenant(UUID tenantId) throws Exception {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString());
-            ps.execute();
+    private <T> T signedTenantTxResult(UUID tenantId, TxResult<T> work) throws Exception {
+        try {
+            conn.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(conn, tenantId);
+            T result = work.run();
+            conn.commit();
+            return result;
+        } catch (Exception e) {
+            try { if (!conn.getAutoCommit()) conn.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            conn.setAutoCommit(true);
         }
     }
 
-    private void clearTenant() throws Exception {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT set_config('app.tenant_id', '', false)")) {
-            ps.execute();
-        }
-    }
+    private interface TxWork { void run() throws Exception; }
+
+    private interface TxResult<T> { T run() throws Exception; }
 }

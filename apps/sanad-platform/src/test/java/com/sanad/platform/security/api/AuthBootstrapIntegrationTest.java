@@ -6,6 +6,7 @@ import com.sanad.platform.access.grant.UserRoleGrantRepository;
 import com.sanad.platform.access.role.Role;
 import com.sanad.platform.access.role.RoleRepository;
 import com.sanad.platform.security.dto.LoginRequest;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -56,10 +57,15 @@ class AuthBootstrapIntegrationTest {
         if (tx == null) {
             tx = new TransactionTemplate(transactionManager);
         }
-        Tenant tenant = tenantRepository.save(new Tenant(
+        // Tenant creation is a pre-authentication control-plane bootstrap: the
+        // save is explicitly classified via TenantRlsPreAuthScope so the strict
+        // signed-binding contract (V20261124_1/_2) passes it through.
+        Tenant[] tenantBox = new Tenant[1];
+        TenantRlsPreAuthScope.run(() -> tenantBox[0] = tenantRepository.save(new Tenant(
                 "Auth Bootstrap Tenant",
                 "auth-bootstrap-" + UUID.randomUUID(),
-                TenantStatus.ACTIVE));
+                TenantStatus.ACTIVE)));
+        Tenant tenant = tenantBox[0];
         seedLoginEligibleSubscription(tenant.getId());
         String email = "bootstrap-" + UUID.randomUUID() + "@example.com";
         String password = "Valid-Password-" + UUID.randomUUID();

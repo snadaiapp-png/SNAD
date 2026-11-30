@@ -19,6 +19,7 @@ import com.sanad.platform.security.dto.AuthResponse;
 import com.sanad.platform.security.dto.ChangeCredentialRequest;
 import com.sanad.platform.security.dto.LoginRequest;
 import com.sanad.platform.security.domain.RefreshTokenRepository;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -105,11 +106,16 @@ class ApiRegressionSuiteTest {
 
     @BeforeEach
     void setUp() {
-        // Tenant itself is platform-scoped; create it before entering tenant RLS context.
-        Tenant tenant = tenantRepository.save(new Tenant(
+        // Tenant itself is platform-scoped control-plane data: creation is a
+        // pre-authentication bootstrap, so the save is explicitly classified
+        // via TenantRlsPreAuthScope (V20261124_1/_2 signed-binding contract).
+        // The scope is kept tight — only the tenant row INSERT runs inside it.
+        Tenant[] tenantBox = new Tenant[1];
+        TenantRlsPreAuthScope.run(() -> tenantBox[0] = tenantRepository.save(new Tenant(
                 "Regression Test Tenant",
                 "regression-" + UUID.randomUUID(),
-                TenantStatus.ACTIVE));
+                TenantStatus.ACTIVE)));
+        Tenant tenant = tenantBox[0];
         tenantId = tenant.getId();
 
         testEmail = "regression-" + UUID.randomUUID() + "@example.com";

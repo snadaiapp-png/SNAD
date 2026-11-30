@@ -58,6 +58,25 @@ class HrT7EvidenceAtomicityTest {
     @Autowired
     private javax.sql.DataSource dataSource;
 
+    // Signed-context execution plumbing (G1 signed-RLS contract): the apply-time
+    // approve path runs plain-JdbcTemplate production statements (scoped
+    // authorization joins, compliance reads and the compliance decision
+    // persistence) that must execute inside ONE Spring transaction carrying
+    // the HMAC-signed tenant binding.
+    @Autowired
+    private com.sanad.platform.security.rls.TenantRlsTransactionContext signedTenantContext;
+
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
+
+    private void asSignedTenant(Runnable work) {
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    work.run();
+                });
+    }
+
     private UUID tenantId;
     private UUID submitterId;
     private UUID approverUserId;
@@ -458,7 +477,7 @@ class HrT7EvidenceAtomicityTest {
                 + "EXECUTE FUNCTION " + AUDIT_PROBE_FN + "()");
 
         try {
-            assertThatThrownBy(() -> openingService.approve(ctx(publisherId), openingId))
+            assertThatThrownBy(() -> asSignedTenant(() -> openingService.approve(ctx(publisherId), openingId)))
                     .as("the injected audit-write failure surfaces")
                     .isInstanceOf(RuntimeException.class);
 
@@ -473,7 +492,7 @@ class HrT7EvidenceAtomicityTest {
                     Integer.class, openingId)).isZero();
 
             executeDdl("DROP TRIGGER IF EXISTS " + AUDIT_PROBE_TRG + " ON hr_audit_ledger");
-            assertThatCode(() -> openingService.approve(ctx(publisherId), openingId))
+            assertThatCode(() -> asSignedTenant(() -> openingService.approve(ctx(publisherId), openingId)))
                     .doesNotThrowAnyException();
             assertThat(openingState(openingId)).isEqualTo("OPEN");
             assertThat(qObj("SELECT COUNT(*) FROM hr_domain_event_outbox WHERE aggregate_id = ? "

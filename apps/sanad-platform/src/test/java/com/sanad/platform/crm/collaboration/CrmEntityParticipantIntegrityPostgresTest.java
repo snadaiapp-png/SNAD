@@ -1,6 +1,9 @@
 package com.sanad.platform.crm.collaboration;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -40,6 +43,13 @@ class CrmEntityParticipantIntegrityPostgresTest {
                 System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD",""));
         jdbc = new NamedParameterJdbcTemplate(ds);
         transactions = new TransactionTemplate(new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixtures bind the HMAC-signed tenant context
+        // (the raw GUC write is untrusted and fails closed since V20261124_2).
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
     }
 
     @BeforeEach void seed() {
@@ -149,7 +159,10 @@ class CrmEntityParticipantIntegrityPostgresTest {
     @Test void runtimeRoleIsNotSuperuserOrBypassrls() { assertThat(jdbc.queryForObject("SELECT rolsuper FROM pg_roles WHERE rolname = current_user", new MapSqlParameterSource(), Boolean.class)).isFalse(); assertThat(jdbc.queryForObject("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user", new MapSqlParameterSource(), Boolean.class)).isFalse(); }
 
     // HELPERS
-    private void setGuc(UUID t) { jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)", p("t", t.toString()), String.class); }
+    // V20261124_1/V20261124_2: the signed binding replaces the raw GUC write.
+    // applyForCurrentTransaction runs the HMAC protocol on the CURRENT Spring
+    // transaction's own connection (slot -> mint -> SECURITY DEFINER bind).
+    private void setGuc(UUID t) { new TenantRlsTransactionContext(jdbc.getJdbcTemplate()).applyForCurrentTransaction(t); }
     private void tx(UUID t, Runnable r) { transactions.executeWithoutResult(s -> { setGuc(t); r.run(); }); }
     private void insert(UUID tenant, String type, UUID entity) { insert(UUID.randomUUID(), tenant, type, entity); }
     private void insert(UUID id, UUID tenant, String type, UUID entity) { jdbc.update("INSERT INTO crm_entity_participants (id,tenant_id,version,entity_type,entity_id,user_id,role,added_at,added_by) VALUES (:id,:t,0,:type,:e,:u,'COLLABORATOR',NOW(),:u)", p("id",id).addValue("t",tenant).addValue("type",type).addValue("e",entity).addValue("u",USER_A)); }

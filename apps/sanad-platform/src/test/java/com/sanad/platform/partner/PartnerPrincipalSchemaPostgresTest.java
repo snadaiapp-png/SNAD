@@ -37,6 +37,21 @@ class PartnerPrincipalSchemaPostgresTest {
             "SPRING_DATASOURCE_USERNAME", "sanad");
     private static final String PASSWORD = System.getenv().getOrDefault(
             "SPRING_DATASOURCE_PASSWORD", "");
+    private static final String PLATFORM_TENANT_ID =
+            "00000000-0000-0000-0000-000000000001";
+
+    /**
+     * G1 signed-context contract (V20261124_1/_2): bind the HMAC-SIGNED
+     * platform sentinel tenant through the SAME protocol the production
+     * application executes — inside the caller's OPEN explicit transaction
+     * (autocommit disabled at every call site). The raw app.tenant_id GUC is
+     * no longer authorized by the enforced policies, which read the
+     * HMAC-validated {@code public.app_tenant_ctx_text()}. No RLS bypass.
+     */
+    private static void bindSignedPlatformContext(Connection connection) throws SQLException {
+        com.sanad.platform.test.TenantGucDataSource.bindSignedContext(
+                connection, UUID.fromString(PLATFORM_TENANT_ID));
+    }
 
     @BeforeAll
     static void requirePostgreSqlDirect() {
@@ -291,15 +306,13 @@ class PartnerPrincipalSchemaPostgresTest {
         try (Connection connection = DriverManager.getConnection(isolatedUrl(), USER, PASSWORD)) {
             connection.setAutoCommit(false);
             // Platform-level audit context: the W1 RLS policy on
-            // authorization_change_events (V20261001_1) admits tenant_id IS NULL
-            // rows only when app.tenant_id is the platform sentinel and
+            // authorization_change_events (V20261001_1, enforced via
+            // V20261124_2) admits tenant_id IS NULL rows only when the
+            // HMAC-SIGNED tenant context is the platform sentinel and
             // app.partner_id is unset. The partner audit trigger inserts
-            // NULL-tenant platform events, so the session must carry the
-            // platform context before triggering the audit write.
-            try (Statement guc = connection.createStatement()) {
-                guc.execute("SELECT set_config('app.tenant_id', " +
-                            "'00000000-0000-0000-0000-000000000001', false)");
-            }
+            // NULL-tenant platform events, so the transaction must carry the
+            // signed platform context before triggering the audit write.
+            bindSignedPlatformContext(connection);
             UUID partnerId = UUID.randomUUID();
             UUID actorId = UUID.randomUUID();
             // Create partner (ACTIVE)

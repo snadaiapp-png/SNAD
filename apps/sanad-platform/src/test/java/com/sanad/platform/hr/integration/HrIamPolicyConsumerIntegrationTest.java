@@ -318,16 +318,29 @@ class HrIamPolicyConsumerIntegrationTest {
 
     private Object newConsumer() throws Exception {
         Class<?> consumerClass = Class.forName(IAM_CONSUMER);
+        // The production constructor carries the signed-binding component
+        // (TenantRlsTransactionContext) as its fifth parameter — the consumer
+        // binds the HMAC-signed tenant context on its own claim/finalize
+        // connections (G1 F-INT-03). Supply a real instance over the fixture
+        // DataSource; the disposable signing policy is installed per-test.
         Constructor<?> ctor = consumerClass.getConstructor(
                 DataSource.class, com.fasterxml.jackson.databind.ObjectMapper.class,
-                portClass, policyClass);
+                portClass, policyClass,
+                com.sanad.platform.security.rls.TenantRlsTransactionContext.class);
         return ctor.newInstance(dataSource, new com.fasterxml.jackson.databind.ObjectMapper(),
-                recordingPort.proxy, newPolicy());
+                recordingPort.proxy, newPolicy(),
+                new com.sanad.platform.security.rls.TenantRlsTransactionContext(
+                        new JdbcTemplate(dataSource)));
     }
 
     private Object newPolicy() throws Exception {
-        Constructor<?> ctor = policyClass.getConstructor(DataSource.class);
-        return ctor.newInstance(dataSource);
+        // The policy constructor carries the signed-binding component too —
+        // it authorizes tenant-scoped reads through the HMAC-signed protocol.
+        Constructor<?> ctor = policyClass.getConstructor(DataSource.class,
+                com.sanad.platform.security.rls.TenantRlsTransactionContext.class);
+        return ctor.newInstance(dataSource,
+                new com.sanad.platform.security.rls.TenantRlsTransactionContext(
+                        new JdbcTemplate(dataSource)));
     }
 
     /** Calls the consumer's onEvent with reflection (consumer implements HrOutboxEventConsumer). */

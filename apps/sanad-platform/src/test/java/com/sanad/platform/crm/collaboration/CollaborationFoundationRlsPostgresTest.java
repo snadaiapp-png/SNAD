@@ -1,6 +1,9 @@
 package com.sanad.platform.crm.collaboration;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -92,6 +95,13 @@ class CollaborationFoundationRlsPostgresTest {
         jdbc = new NamedParameterJdbcTemplate(ds);
         transactions = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixtures bind the HMAC-signed tenant context
+        // (the raw GUC write is untrusted and fails closed since V20261124_2).
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
     }
 
     @BeforeEach
@@ -343,9 +353,12 @@ class CollaborationFoundationRlsPostgresTest {
 
     // ---------- helpers ----------
 
+    // V20261124_1/V20261124_2: the signed binding replaces the raw GUC write.
+    // applyForCurrentTransaction runs the HMAC protocol on the CURRENT Spring
+    // transaction's own connection (slot -> mint -> SECURITY DEFINER bind).
+    // Every setGuc call site stays inside an active TransactionTemplate block.
     private void setGuc(UUID t) {
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                p("t", t.toString()), String.class);
+        new TenantRlsTransactionContext(jdbc.getJdbcTemplate()).applyForCurrentTransaction(t);
     }
 
     private MapSqlParameterSource p(String k, Object v) {
@@ -467,15 +480,22 @@ class CollaborationFoundationRlsPostgresTest {
                 .isNotEmpty();
         // Every policy qual must contain the fail-closed pattern.
         // (For these tables there's exactly one policy: tenant_isolation.)
+        // V20261124_2 contract: the enforced policies read the HMAC-VALIDATED
+        // signed context (public.app_tenant_ctx_text()) instead of the raw
+        // untrusted GUC — both shapes are fail-closed when no signed context
+        // is bound (NULL -> predicate false -> zero rows / rejected writes).
         boolean allFailClosed = true;
         for (String qual : policyQuals) {
             if (qual == null) {
                 allFailClosed = false;
                 break;
             }
-            // Must contain the canonical pattern.
-            if (!qual.contains("tenant_id") || !qual.contains("current_setting")
-                    || !qual.contains("app.tenant_id")) {
+            boolean legacyRawGucPattern = qual.contains("tenant_id")
+                    && qual.contains("current_setting")
+                    && qual.contains("app.tenant_id");
+            boolean signedCtxPattern = qual.contains("tenant_id")
+                    && qual.contains("app_tenant_ctx_text");
+            if (!legacyRawGucPattern && !signedCtxPattern) {
                 allFailClosed = false;
                 break;
             }
@@ -487,9 +507,10 @@ class CollaborationFoundationRlsPostgresTest {
             }
         }
         assertThat(allFailClosed)
-                .as(tableName + " RLS policy must be fail-closed " +
-                        "(tenant_id = current_setting('app.tenant_id', true)::UUID, " +
-                        "no permissive-when-unset pattern). policies=" + policyQuals)
+                .as(tableName + " RLS policy must be fail-closed "
+                        + "(tenant_id = (SELECT public.app_tenant_ctx_text()) per V20261124_2, "
+                        + "or the legacy raw-GUC shape, and no permissive-when-unset pattern). "
+                        + "policies=" + policyQuals)
                 .isTrue();
     }
 }

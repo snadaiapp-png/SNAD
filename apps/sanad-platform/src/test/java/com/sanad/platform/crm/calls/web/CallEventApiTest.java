@@ -2,6 +2,7 @@ package com.sanad.platform.crm.calls.web;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -53,6 +54,7 @@ class CallEventApiTest {
     @Autowired MockMvc mockMvc;
     @Autowired NamedParameterJdbcTemplate jdbc;
     @Autowired ObjectMapper mapper;
+    @Autowired TenantRlsTransactionContext signedTenantContext;
     @Autowired private PlatformTransactionManager transactionManager;
     private TransactionTemplate tx;
 
@@ -224,18 +226,21 @@ class CallEventApiTest {
         UUID userId = UUID.randomUUID();
         UUID roleId = UUID.randomUUID();
         Instant now = Instant.now();
+        // G1 signed-context contract (V20261124_1/_2): bind the HMAC-signed
+        // tenant context BEFORE the first statement of this transaction. The
+        // raw set_config('app.tenant_id', ...) write is untrusted and fails
+        // closed, and the strict connection handler rejects context-less
+        // in-transaction statements. The class is @Transactional, and the
+        // NOT_SUPPORTED test wraps every fixture() call in tx.execute(...),
+        // so the bind always lands on an active Spring tx; the signed binding
+        // then scopes the tenant rows (users, roles, role_capabilities,
+        // user_role_assignments are FORCE RLS).
+        signedTenantContext.applyForCurrentTransaction(tenantId);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) " +
                         "VALUES (:id,:name,:subdomain,'ACTIVE',:now,:now)",
                 p().addValue("id", tenantId).addValue("name", key)
                         .addValue("subdomain", key + "-" + tenantId.toString().substring(0, 8))
                         .addValue("now", java.sql.Timestamp.from(now)));
-        // FORCE ROW LEVEL SECURITY on public.users (V20261011_3) rejects
-        // INSERT INTO users unless set_config('app.tenant_id', tenant, true)
-        // is set on the same transaction-bound Connection. The class is
-        // @Transactional, so the Spring-managed tx provides a single physical
-        // connection for all jdbc calls in this fixture.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                p().addValue("t", tenantId.toString()), String.class);
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) " +
                         "VALUES (:id,:tenantId,:email,'G8 Call User','ACTIVE','dummy',:now,:now)",
                 p().addValue("id", userId).addValue("tenantId", tenantId)
@@ -267,7 +272,8 @@ class CallEventApiTest {
     private UUID contact(Fixture fixture, String displayName, String phone) {
         UUID id = UUID.randomUUID();
         Instant now = Instant.now();
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)", p().addValue("t", fixture.tenantId().toString()), String.class);
+        // Signed bind replaces the raw GUC write (V20261124_2 fail-closed RLS).
+        signedTenantContext.applyForCurrentTransaction(fixture.tenantId());
         jdbc.update("INSERT INTO crm_contacts (id,tenant_id,version,account_id,given_name,family_name,display_name," +
                         "normalized_name,preferred_locale,time_zone,lifecycle_status,owner_user_id,consent_summary," +
                         "created_by,updated_by,created_at,updated_at) " +

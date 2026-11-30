@@ -17,6 +17,7 @@ import com.sanad.platform.security.dto.LoginRequest;
 import com.sanad.platform.security.dto.RefreshRequest;
 import com.sanad.platform.security.domain.PasswordResetTokenRepository;
 import com.sanad.platform.security.domain.RefreshTokenRepository;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -83,12 +84,16 @@ class TokenRevocationIntegrationTest {
     @BeforeEach
     void setUp() {
         // Use unique tenant-scoped fixtures; never delete shared platform seed data.
+        // Tenant creation is a pre-authentication control-plane bootstrap: the
+        // save is explicitly classified via TenantRlsPreAuthScope so the strict
+        // signed-binding contract (V20261124_1/_2) passes it through. The scope
+        // is kept tight — only the tenant row INSERT runs inside it.
         Tenant tenant = new Tenant(
                 "Token Revocation Test Tenant",
                 "token-revocation-" + UUID.randomUUID(),
                 TenantStatus.ACTIVE
         );
-        tenantId = tenantRepository.save(tenant).getId();
+        TenantRlsPreAuthScope.run(() -> tenantId = tenantRepository.save(tenant).getId());
 
         testEmail = "revocation-test-" + UUID.randomUUID() + "@example.com";
         testPassword = UUID.randomUUID().toString();

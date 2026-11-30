@@ -18,7 +18,10 @@ import com.sanad.platform.crm.party.domain.ContactRepository.ContactRecord;
 import com.sanad.platform.crm.party.domain.ContactRepository.CreateContactCommand;
 import com.sanad.platform.crm.party.domain.ContactRepository.UpdateContactCommand;
 import com.sanad.platform.crm.party.infrastructure.JdbcContactRepository;
+import com.sanad.platform.security.rls.TenantContextSigner;
 import com.sanad.platform.security.rls.TenantRlsDataSource;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -129,6 +132,16 @@ class ContactOwnerPatchCanonicalizationPostgresTest {
         rawJdbc = new NamedParameterJdbcTemplate(rawDataSource);
         rawTransactions = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(rawDataSource));
+
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so BOTH the fixture seeding (rawTransactions) and the
+        // production RLS path (TenantRlsConnectionHandler via SecurityContext)
+        // bind the HMAC-signed tenant context. The raw GUC write is untrusted
+        // and fails closed since V20261124_2.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
 
         tenantRlsDataSource = new TenantRlsDataSource(rawDataSource);
         tenantJdbc = new NamedParameterJdbcTemplate(tenantRlsDataSource);
@@ -366,9 +379,11 @@ class ContactOwnerPatchCanonicalizationPostgresTest {
         return work.get();
     }
 
+    /** Signed tenant bind — for fixture/verification queries ONLY (NOT the production path).
+     *  V20261124_1/_2: the HMAC-signed binding replaces the raw GUC write; every
+     *  call site runs inside an active rawTransactions TransactionTemplate block. */
     private static void setRawGuc(UUID t) {
-        rawJdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                new MapSqlParameterSource().addValue("t", t.toString()), String.class);
+        new TenantRlsTransactionContext(rawJdbc.getJdbcTemplate()).applyForCurrentTransaction(t);
     }
 
     private UUID seedContact(UUID ownerId) {

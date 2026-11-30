@@ -2,6 +2,7 @@ package com.sanad.platform.crm.mobile;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sanad.platform.crm.mobile.conflict.service.ConflictService;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Assumptions;
@@ -53,10 +54,15 @@ class G7ConflictRetentionRuntimeTest {
         ds.setPassword(PW);
         ds.setDriverClassName("org.postgresql.Driver");
         ds.setSuppressClose(true);
-        jdbc = new JdbcTemplate(ds);
-        // FORCE RLS scoping (DEF-008): set the tenant GUC on this connection so inserts/updates
-        // are visible to the retention operation.
-        jdbc.execute("SET app.tenant_id = '" + tenantId + "'");
+        // G1 signed-context contract (V20261124_1/_2): the session-level raw GUC
+        // write of the legacy fixture ("SET app.tenant_id = ...") is untrusted and
+        // fails closed, so every acquired connection is wrapped by
+        // TenantGucDataSource, which executes the HMAC SIGNED binding per
+        // acquisition (one explicit transaction per acquisition, committed on
+        // release — the same persistence semantics the legacy autocommit fixture
+        // had). FORCE RLS scoping (DEF-008) stays authoritative: the signed
+        // context binds this test's tenant, never bypassing the policy.
+        jdbc = new JdbcTemplate(new TenantGucDataSource(ds, tenantId));
     }
 
     @AfterEach

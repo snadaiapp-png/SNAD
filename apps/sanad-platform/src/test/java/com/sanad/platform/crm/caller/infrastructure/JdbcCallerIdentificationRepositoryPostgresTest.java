@@ -3,6 +3,9 @@ package com.sanad.platform.crm.caller.infrastructure;
 import com.sanad.platform.crm.caller.domain.CallerCandidate;
 import com.sanad.platform.crm.caller.domain.CallerIdentificationRepository;
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
@@ -49,6 +52,16 @@ class JdbcCallerIdentificationRepositoryPostgresTest {
         }
         Assumptions.assumeTrue(postgresAvailable,
                 "PostgreSQL Direct is not available — skipping JdbcCallerIdentificationRepositoryPostgresTest.");
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer (disposable fixture topology only) so the tenant-scoped
+        // fixture blocks bind the HMAC-signed tenant context for the EXPLICIT
+        // tenant parameter — the wrapper's default-tenant binding alone cannot
+        // serve cross-tenant seed/verify scopes, and the raw GUC write is
+        // untrusted and fails closed.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
         // Ensure the disposable test_migration database exists so that flyway.clean()
         // below only affects this isolated database (not the shared sanad database
         // that other @SpringBootTest contexts depend on).
@@ -164,9 +177,10 @@ class JdbcCallerIdentificationRepositoryPostgresTest {
     void inactiveOwnerIsIgnored() {
         UUID tenant = tenant("caller-owner");
         UUID inactiveContact = contact(tenant, "شخص شبيه محذوف", UUID.randomUUID());
-        // UPDATE crm_contacts requires tenant GUC under FORCE RLS (V20260823_1).
+        // UPDATE crm_contacts requires the signed tenant context under FORCE
+        // RLS (V20260823_1) — raw GUC writes fail closed since V20261124_2.
         transactions.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenant.toString());
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             jdbc.update("UPDATE crm_contacts SET lifecycle_status='INACTIVE' WHERE id=? AND tenant_id=?", inactiveContact, tenant);
         });
         communicationMethod(tenant, inactiveContact, PHONE, false, "UNVERIFIED", false, "INTERNAL");
@@ -267,7 +281,11 @@ class JdbcCallerIdentificationRepositoryPostgresTest {
         UUID id = UUID.randomUUID();
         Instant now = Instant.now();
         transactions.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            // Signed bind for the EXPLICIT tenant parameter (V20261124_2:
+            // the raw set_config write is untrusted and fails closed, and the
+            // wrapper's default-tenant binding may not match this call's
+            // tenant in cross-tenant seed scopes).
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             jdbc.update("INSERT INTO crm_contacts (id,tenant_id,version,account_id,given_name,family_name,display_name," +
                             "normalized_name,preferred_locale,time_zone,lifecycle_status,owner_user_id,consent_summary," +
                             "created_by,updated_by,created_at,updated_at) " +
@@ -326,16 +344,18 @@ class JdbcCallerIdentificationRepositoryPostgresTest {
     }
 
     /**
-     * Test-only helper: run an action inside a tenant-scoped transaction so the
-     * {@code app.tenant_id} GUC is set on the same physical Connection used by
-     * the action's RLS-sensitive queries (e.g. JOIN against {@code crm_contacts}).
-     * Without this wrapper, the manually-constructed repository (no Spring proxy)
-     * skips {@link com.sanad.platform.security.rls.TenantRlsConnectionHandler}
+     * Test-only helper: run an action inside a transaction with the
+     * HMAC-SIGNED tenant context bound for the EXPLICIT tenant parameter (the
+     * raw GUC write is untrusted and fails closed since V20261124_2, and the
+     * {@link TenantGucDataSource} default-tenant binding cannot serve
+     * cross-tenant scopes). Without this wrapper the manually-constructed
+     * repository (no Spring proxy) skips
+     * {@link com.sanad.platform.security.rls.TenantRlsConnectionHandler}
      * and RLS hides every tenant-scoped row.
      */
     private <T> T inTenantTransaction(UUID tenantId, java.util.function.Supplier<T> action) {
         return transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return action.get();
         });
     }
