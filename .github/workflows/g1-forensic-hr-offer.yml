@@ -1,4 +1,4 @@
-name: G1 Forensic HR Offer Timeout (isolated evidence only)
+name: G1 Forensic HR Offer Timeout (A-B no outer transaction)
 
 on:
   push:
@@ -305,6 +305,7 @@ jobs:
           kill "$watcher" "$stopper" 2>/dev/null || true
           cat "$RUNNER_TEMP/hr-offer-forensic-snapshots.log" || true
           echo "FORENSIC_MAVEN_EXIT_CODE=$maven_status"
+          exit "$maven_status"
           maven_status=$?
           echo "MAVEN_TEST_EXIT_CODE=$maven_status"
           echo "MAVEN_TEST_LOG_BYTES=$(wc -c < "$log_file")"
