@@ -233,7 +233,15 @@ class HrG4PayrollDataIsolationPostgresTest {
                         Object statement = method.invoke(raw, args);
                         return wrapStatementCloseCommit((java.sql.Statement) statement, raw);
                     }
-                    return method.invoke(raw, args);
+                    try {
+                        return method.invoke(raw, args);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        // Preserve the checked SQLException semantics across the
+                        // proxy boundary (mirrors TenantRlsConnectionHandler) —
+                        // RLS rejections must surface as SQLException, never as
+                        // UndeclaredThrowableException.
+                        throw ite.getCause();
+                    }
                 });
     }
 
@@ -257,7 +265,13 @@ class HrG4PayrollDataIsolationPostgresTest {
                             raw.setAutoCommit(true);
                         }
                     }
-                    return method.invoke(statement, args);
+                    try {
+                        return method.invoke(statement, args);
+                    } catch (java.lang.reflect.InvocationTargetException ite) {
+                        // Surface the underlying SQLException (e.g. RLS 42501)
+                        // across the proxy boundary — never UndeclaredThrowable.
+                        throw ite.getCause();
+                    }
                 });
     }
 
