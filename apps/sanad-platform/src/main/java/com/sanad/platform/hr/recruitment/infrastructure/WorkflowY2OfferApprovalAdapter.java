@@ -138,6 +138,7 @@ public class WorkflowY2OfferApprovalAdapter implements OfferApprovalWorkflowPort
      * approval request — mirrored from the CRM engine adapter contract.
      */
     @Override
+    @Transactional
     public void cancelOfferApproval(UUID tenantId, UUID workflowInstanceId, UUID actorUserId, String reason) {
         Optional<WorkflowInstance> instance = instanceRepository.findById(tenantId, workflowInstanceId);
         if (instance.isEmpty()) {

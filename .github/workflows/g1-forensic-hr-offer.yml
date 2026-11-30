@@ -1,4 +1,4 @@
-name: G1 Forensic HR Offer Timeout (A-B no outer transaction)
+name: G1 Forensic HR Offer Timeout (A-B transactional cancellation)
 
 on:
   push:
