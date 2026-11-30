@@ -5,6 +5,7 @@ import com.sanad.platform.crm.integration.domain.AuditPort;
 import com.sanad.platform.crm.integration.domain.TimelineEventPort;
 import com.sanad.platform.crm.ownership.domain.*;
 import com.sanad.platform.crm.ownership.infrastructure.*;
+import com.sanad.platform.crm.test.RlsTestSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -41,6 +42,13 @@ class TerritoryUseCasesPostgresTest {
 
     @BeforeAll
     static void setup() {
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixtures bind the HMAC-signed tenant context
+        // (the raw GUC write is untrusted and fails closed since V20261124_2).
+        com.sanad.platform.security.rls.TenantRlsRuntimePolicy.install(new com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy(
+                new com.sanad.platform.security.rls.TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
         boolean postgresAvailable;
         postgresAvailable = Crm009TestEnvironment.requirePostgreSqlDirectOrSkip("testClassName");
         Assumptions.assumeTrue(postgresAvailable, "PostgreSQL Direct required for acceptance");
@@ -226,8 +234,7 @@ class TerritoryUseCasesPostgresTest {
         // INSERT in transactions.executeWithoutResult(...) — same
         // Connection, same GUC scope (transaction-local).
         transactions.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", tenant.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, tenant);
             jdbc.update("""
                     INSERT INTO users
                       (id, tenant_id, email, display_name, status, password_hash, created_at, updated_at)
@@ -251,8 +258,7 @@ class TerritoryUseCasesPostgresTest {
             // app.tenant_id is set on the tx-bound connection. Set the GUC
             // at the start of every tx block so all queries within this
             // transaction see the tenant context.
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", scopedTenantId.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, scopedTenantId);
             try { return callable.call(); }
             catch (RuntimeException runtime) { throw runtime; }
             catch (Exception checked) { throw new IllegalStateException(checked); }
