@@ -434,7 +434,7 @@ class HrOfferApprovalWorkflowIntegrationTest {
         assertThat(requestsFor(instanceId).stream()
                 .anyMatch(r -> "PENDING".equals(r.get("status")))).isTrue();
 
-        asSignedTenant(() -> offerService.cancelApprovalCycle(ctx(submitterId), offerId, instanceId, "OFFER_REJECTION"));
+        offerService.cancelApprovalCycle(ctx(submitterId), offerId, instanceId, "OFFER_REJECTION");
 
         assertThat(offerState(offerId)).isEqualTo("DRAFT");
         assertThat(qObj(
