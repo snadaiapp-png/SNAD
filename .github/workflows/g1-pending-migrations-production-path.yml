@@ -436,6 +436,12 @@ jobs:
           SANAD_CONTROL_PLANE_DB_PASSWORD: ${{ env.SEP_CP_PW }}
           SANAD_TENANT_CTX_HMAC_KEY: ${{ env.SEP_CTX_KEY }}
           JPA_DDL_AUTO: validate
+          # OS-env name required: application-local.yml hardcodes
+          # flyway.enabled=true (it exercises the chain in CI), and only an
+          # OS env var outranks the profile file. The runtime identity sanad
+          # correctly CANNOT touch flyway_schema_history (migrator-owned) —
+          # the backend under test must not migrate, only validate + boot.
+          SPRING_FLYWAY_ENABLED: 'false'
           FLYWAY_ENABLED: 'false'
         run: |
           set -euo pipefail
