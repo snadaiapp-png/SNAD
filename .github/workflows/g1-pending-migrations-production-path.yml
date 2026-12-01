@@ -417,7 +417,7 @@ jobs:
           [ "$bound_line" = "own=1|cross=0" ] || { echo "::error::bound result='$bound_line'"; exit 1; }
           record "A3_BOUND_TENANT_ISOLATION" "own=1|cross=0" "$bound_line"
           # policies now read the signed context (V20261124_2 rewrite evidence)
-          raw_guc_policies=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM pg_policies WHERE schemaname='public' AND qual::text LIKE '%current_setting(''app.tenant_id'''%' AND qual::text NOT LIKE '%app_tenant_ctx_text%'")
+          raw_guc_policies=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM pg_policies WHERE schemaname='public' AND qual::text LIKE '%current_setting(''app.tenant_id''%' AND qual::text NOT LIKE '%app_tenant_ctx_text%'")
           echo "policies still reading raw GUC (informational): $raw_guc_policies"
           record "A3_RAW_GUC_POLICIES_REMAINING" "0" "$raw_guc_policies"
           test "$raw_guc_policies" = "0" || { echo "::error::$raw_guc_policies policies still read raw GUC"; exit 1; }
