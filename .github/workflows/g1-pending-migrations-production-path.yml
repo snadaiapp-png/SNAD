@@ -440,6 +440,36 @@ jobs:
         run: |
           set -euo pipefail
           : > /tmp/backend.log
+          # Maven Central has been intermittently returning 429 to hosted
+          # runners (observed in OCI preflight run 46661604267 and here in
+          # run 46682671528). Warm the full dependency graph first with
+          # bounded retries, alternating between repo1 and the project's
+          # established google mirror fallback (same pattern as the
+          # Flyway fetch in migrator-runtime-separation.yml). No gate is
+          # weakened: resolution must still succeed for the real boot.
+          mkdir -p "$HOME/.m2"
+          GOOGLE_SETTINGS="$HOME/.m2/settings-google-mirror.xml"
+          cat > "$GOOGLE_SETTINGS" <<'XML'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-central-mirror</id>
+                <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          XML
+          sed -i 's/^          //' "$GOOGLE_SETTINGS"
+          RESOLVED=no
+          for attempt in 1 2 3; do
+            EXTRA=""
+            [ "$attempt" -ge 2 ] && EXTRA="-s $GOOGLE_SETTINGS"
+            echo "[backend] dependency warm-up attempt $attempt (mirror=$([ -n "$EXTRA" ] && echo google || echo default))"
+            if mvn --batch-mode --no-transfer-progress -U $EXTRA dependency:go-offline -DskipTests >> /tmp/backend.log 2>&1; then RESOLVED=yes; break; fi
+            sleep 45
+          done
+          [ "$RESOLVED" = "yes" ] || { echo "::error::dependency resolution failed after retries (Maven Central 429)"; tail -80 /tmp/backend.log; exit 1; }
           cleanup_backend() { kill "$BACKEND_PID" 2>/dev/null || true; wait "$BACKEND_PID" 2>/dev/null || true; }
           trap cleanup_backend EXIT
           CRM_CUSTOM_FIELD_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
