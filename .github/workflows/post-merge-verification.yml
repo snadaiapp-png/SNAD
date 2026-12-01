@@ -420,6 +420,10 @@ jobs:
           echo "::add-mask::${cp_password}"
           export SPRING_DATASOURCE_PASSWORD="${sanad_password}"
           echo "SPRING_DATASOURCE_PASSWORD=${sanad_password}" >> "$GITHUB_ENV"
+          # D6 token RLS tests authenticate using the restricted runtime identity.
+          # Bind its existing ephemeral credential; do not weaken RLS or use a privileged user.
+          echo "SPRING_PROBE_USERNAME=sanad" >> "$GITHUB_ENV"
+          echo "SPRING_PROBE_PASSWORD=${sanad_password}" >> "$GITHUB_ENV"
           export CRM_RLS_TEST_PASSWORD="${rls_password}"
           echo "CRM_RLS_TEST_PASSWORD=${rls_password}" >> "$GITHUB_ENV"
           export SANAD_CONTROL_PLANE_DB_PASSWORD="${cp_password}"
