@@ -36,11 +36,17 @@ class WorkflowCallbackSecurityPostgresTest {
 
     private static final String SECRET = "crm-009-callback-security-test-secret-0123456789";
     private static JdbcTemplate jdbc;
+    private static com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private static TransactionTemplate txTemplate;
     private static ServiceJwtProvider jwt;
     private static WorkflowCallbackSecurity security;
 
     private UUID tenantId;
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreRlsPolicy() {
+        com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+    }
 
     @BeforeAll
     static void setup() {
@@ -59,6 +65,7 @@ class WorkflowCallbackSecurityPostgresTest {
         DriverManagerDataSource ds = new DriverManagerDataSource(
                 System.getenv().getOrDefault("SPRING_DATASOURCE_URL", "jdbc:postgresql://localhost:5432/sanad"), System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "sanad"), System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", ""));
         jdbc = new JdbcTemplate(ds);
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(jdbc);
         DataSourceTransactionManager txManager = new DataSourceTransactionManager(ds);
         txTemplate = new TransactionTemplate(txManager);
         // The store binds the trusted tenant GUC inside its own transaction.
@@ -87,7 +94,7 @@ class WorkflowCallbackSecurityPostgresTest {
     private int countReplayRowsFor(UUID tenant) {
         AtomicInteger count = new AtomicInteger();
         txTemplate.executeWithoutResult(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenant.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             count.set(jdbc.queryForObject(
                     "SELECT COUNT(*) FROM service_callback_replay WHERE tenant_id=?",
                     Integer.class,

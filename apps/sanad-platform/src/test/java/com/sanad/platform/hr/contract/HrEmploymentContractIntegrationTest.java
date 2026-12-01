@@ -1,6 +1,7 @@
 package com.sanad.platform.hr.contract;
 
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -81,7 +82,6 @@ class HrEmploymentContractIntegrationTest {
         personId = UUID.randomUUID();
         employmentId = UUID.randomUUID();
         insertTenant();
-        setTenant(tenantId);
         insertLegalEntity();
         insertPerson();
         insertEmployment();
@@ -255,24 +255,45 @@ class HrEmploymentContractIntegrationTest {
                 });
     }
 
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString());
-            ps.execute();
-        }
-    }
-
+    /**
+     * Signed RLS contract (V20261124_1/_2): the raw session GUC is untrusted.
+     * Every tenant-data statement runs in its own short explicit transaction
+     * carrying the HMAC-signed binding (legacy autocommit persistence
+     * semantics preserved — each helper commits before returning, and an
+     * expected SQL failure rolls back only its own statement transaction).
+     */
     private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, tenantId);
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                String value = rs.getString(1);
+                connection.commit();
+                return value;
+            }
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 
     private void executeUpdate(String sql, SqlBinder binder) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            if (binder != null) binder.bind(ps);
-            ps.executeUpdate();
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, tenantId);
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                if (binder != null) binder.bind(ps);
+                ps.executeUpdate();
+            }
+            connection.commit();
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 

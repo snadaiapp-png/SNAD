@@ -2,6 +2,7 @@ package com.sanad.platform.workflow;
 
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -35,6 +36,8 @@ class WorkflowEmployeeIdentityIntegrationTest {
         userId = UUID.randomUUID();
         var now = Timestamp.from(Instant.now());
 
+        com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenantId, userId);
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                         + "VALUES (?, 'Workflow Identity Test', ?, 'ACTIVE', ?, ?)",
                 tenantId, "wf-id-" + tenantId.toString().substring(0, 8), now, now);
@@ -43,11 +46,16 @@ class WorkflowEmployeeIdentityIntegrationTest {
         // TenantRlsConnectionHandler (SET LOCAL per transaction); the fixture mirrors that contract.
         // set_config MUST be set BEFORE the INSERT INTO users so that RLS sees the
         // tenant context on the same connection within this @Transactional setUp().
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
+        // Signed tenant binding is established before the identity-plane writes.
 
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                         + "VALUES (?, ?, ?, 'Workflow Identity User', 'ACTIVE', 'dummy', ?, ?)",
                 userId, tenantId, "wf-id-" + userId.toString().substring(0, 8) + "@test", now, now);
+    }
+
+    @AfterEach
+    void clearTenantIdentity() {
+        com.sanad.platform.crm.test.RlsTestSupport.clearSecurityContext();
     }
 
     @Test

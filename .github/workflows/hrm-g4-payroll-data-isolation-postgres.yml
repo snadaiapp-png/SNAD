@@ -107,7 +107,13 @@ jobs:
           # restricted policy principal in the isolated runner cluster, not a
           # migration owner. Same provisioning contract as the other G1/G4
           # Postgres workflows (see c07bde50).
-          sudo -u postgres psql -v ON_ERROR_STOP=1 <<'SQL'
+          cp_password="$(openssl rand -hex 24)"
+          test -n "$cp_password"
+          echo "::add-mask::$cp_password"
+          echo "SANAD_CONTROL_PLANE_DB_URL=jdbc:postgresql://127.0.0.1:5432/sanad_g4_payroll?prepareThreshold=0" >> "$GITHUB_ENV"
+          echo "SANAD_CONTROL_PLANE_DB_USERNAME=sanad_control_plane" >> "$GITHUB_ENV"
+          echo "SANAD_CONTROL_PLANE_DB_PASSWORD=$cp_password" >> "$GITHUB_ENV"
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -v cp_password="$cp_password" <<'SQL'
           DO $role$
           BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sanad') THEN
@@ -115,6 +121,18 @@ jobs:
             END IF;
           END $role$;
           ALTER ROLE sanad NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
+
+          -- ORDER 11 / V20261118_1 (G1-C4 PR-2): the migration chain requires the
+          -- dedicated control-plane CONNECTION identity cluster-wide. Same
+          -- propagated-provisioning pattern as sanad_migrator below — these
+          -- path-filtered workflows had not run since V20261118_1 landed, which
+          -- unmasked the latent gap (G1_C4_CONTROL_PLANE_ROLE_REQUIRED).
+          SELECT 'CREATE ROLE sanad_control_plane LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'sanad_control_plane')\gexec
+          ALTER ROLE sanad_control_plane NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS LOGIN;
+          ALTER ROLE sanad_control_plane PASSWORD :'cp_password';
+          GRANT CONNECT ON DATABASE sanad_g4_payroll TO sanad_control_plane;
+          GRANT USAGE ON SCHEMA public TO sanad_control_plane;
 
           -- V20261103_1 (migrator/runtime role separation): the chain requires the
           -- dedicated migrator role cluster-wide. These path-filtered workflows had

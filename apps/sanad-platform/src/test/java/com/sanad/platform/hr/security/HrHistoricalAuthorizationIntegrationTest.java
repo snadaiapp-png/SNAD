@@ -3,6 +3,7 @@ package com.sanad.platform.hr.security;
 import com.sanad.platform.access.AccessDecisionResponse;
 import com.sanad.platform.access.evaluation.CapabilityEvaluationService;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -15,6 +16,7 @@ import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.UUID;
@@ -38,6 +40,8 @@ class HrHistoricalAuthorizationIntegrationTest {
 
     private Connection connection;
     private JdbcTemplate jdbc;
+    /** The tenant every fixture statement of the running test is signed-bound to. */
+    private UUID fixtureTenant;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -100,10 +104,9 @@ class HrHistoricalAuthorizationIntegrationTest {
         UUID roleId = UUID.randomUUID();
         String capabilityCode = "TEST.WS4.HISTORICAL." + capabilityId;
 
-        resetTenant();
+        fixtureTenant = tenant;
         exec("INSERT INTO tenants(id,name,subdomain,status,created_at,updated_at) VALUES (?,?,?,'ACTIVE',NOW(),NOW())",
                 tenant, "WS4 Historical " + tenant, "ws4hist-" + tenant.toString().substring(0,8));
-        setTenant(tenant);
         exec("INSERT INTO users(id,tenant_id,email,status,created_at,updated_at) VALUES (?,?,?,'ACTIVE',NOW(),NOW())",
                 managerUser, tenant, managerUser + "@example.invalid");
         exec("INSERT INTO users(id,tenant_id,email,status,created_at,updated_at) VALUES (?,?,?,'ACTIVE',NOW(),NOW())",
@@ -181,23 +184,52 @@ class HrHistoricalAuthorizationIntegrationTest {
     private Object authorize(Object service, Object request) throws Exception {
         Class<?> requestType = Class.forName("com.sanad.platform.security.scope.ScopedAuthorizationRequest");
         Method method = service.getClass().getMethod("authorize", requestType);
-        return method.invoke(service, request);
+        // Signed RLS contract (V20261124_1/_2): the scope-grant and resource
+        // context queries are tenant-scoped FORCE RLS — the whole authorize
+        // call runs inside ONE signed-bound transaction on the fixture
+        // connection (the ScopedAuthorizationService joins this transaction).
+        UUID tenantId = (UUID) requestType.getMethod("tenantId").invoke(request);
+        connection.setAutoCommit(false);
+        TenantGucDataSource.bindSignedContext(connection, tenantId);
+        try {
+            Object decision = method.invoke(service, request);
+            connection.commit();
+            return decision;
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
+        }
     }
 
     private static Object accessor(Object target, String method) throws Exception {
         return target.getClass().getMethod(method).invoke(target);
     }
 
-    private void exec(String sql, Object... args) { jdbc.update(sql, args); }
-
-    private void setTenant(UUID tenantId) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString()); ps.execute();
+    /**
+     * Signed RLS contract (V20261124_1/_2): the raw session GUC is untrusted.
+     * Every fixture statement runs in its own short explicit transaction
+     * carrying the HMAC-signed binding for the fixture tenant (legacy
+     * autocommit persistence semantics preserved — each statement commits).
+     */
+    private void exec(String sql, Object... args) {
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, fixtureTenant);
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                for (int i = 0; i < args.length; i++) {
+                    ps.setObject(i + 1, args[i]);
+                }
+                ps.executeUpdate();
+            }
+            connection.commit();
+        } catch (SQLException e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw new IllegalStateException("fixture seed SQL failed: " + e.getMessage(), e);
+        } finally {
+            try { connection.setAutoCommit(true); } catch (SQLException ignored) { }
         }
-    }
-
-    private void resetTenant() throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', '', false)")) { ps.execute(); }
     }
 
     private record Fixture(UUID tenantId, UUID managerUserId, UUID employeePersonId, UUID employeeEmploymentId,

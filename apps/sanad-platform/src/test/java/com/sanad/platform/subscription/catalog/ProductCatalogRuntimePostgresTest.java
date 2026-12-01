@@ -28,9 +28,6 @@ import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
 
-import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -126,13 +123,14 @@ class ProductCatalogRuntimePostgresTest {
         flyway.migrate();
         flyway.validate();
 
-        // FORCE-RLS tenant binding (V20261029_1): every physical connection
-        // this fixture hands out carries the session-scoped app.tenant_id GUC
-        // — the same identity the application binds per authenticated request.
-        // Not a bypass: the fail-closed policy predicate stays authoritative.
-        // The default tenant is bound once generated in newTenant() below;
-        // helpers that re-scope explicitly (set_config / cross-tenant reads)
-        // still win over the session value.
+        // FORCE-RLS tenant binding (V20261029_1 + V20261124_1/_2): every
+        // physical connection this fixture hands out carries the HMAC-SIGNED
+        // tenant context — the same identity the application binds per
+        // authenticated request. Not a bypass: the fail-closed policy predicate
+        // stays authoritative. The default tenant is bound once generated in
+        // newTenant() below; helpers that re-scope explicitly (per-tenant
+        // signed blocks via TenantGucDataSource.runAsTenant/readAsTenant) win
+        // over the default value.
         DriverManagerDataSource rawDs = new DriverManagerDataSource(isolatedUrl, user, password);
         rawDs.setDriverClassName("org.postgresql.Driver");
         gucDs = new TenantGucDataSource(rawDs, null);
@@ -162,25 +160,23 @@ class ProductCatalogRuntimePostgresTest {
     }
 
     /**
-     * D6 FORCE RLS (V20261029_1) makes role_capabilities invisible unless
-     * app.tenant_id is bound, so the tenant-agnostic grant-chain contract is
-     * evaluated per tenant: each tenant is counted under its own session-scoped
-     * GUC on a dedicated connection and the counts are aggregated. The sum is
-     * > 0 iff at least one tenant's seeded matrix carries the grant chain.
+     * D6 FORCE RLS (V20261029_1) makes role_capabilities invisible unless a
+     * valid tenant context is bound, so the tenant-agnostic grant-chain
+     * contract is evaluated per tenant: each tenant is counted under its own
+     * HMAC-SIGNED context (V20261124_1/_2 — TenantGucDataSource binds the
+     * signed protocol per acquisition, so each count runs on its own
+     * dedicated, signed-bound transaction) and the counts are aggregated. The
+     * sum is > 0 iff at least one tenant's seeded matrix carries the grant
+     * chain. The former raw session {@code set_config} write cannot be used:
+     * it desynchronizes app.tenant_id from the transaction's signed mac and
+     * the enforced policies fail closed for every non-default tenant.
      */
     private int sumGrantChainCountAcrossTenants(String countSql) {
         List<UUID> tenants = jdbc.queryForList("SELECT id FROM tenants ORDER BY id", UUID.class);
         int total = 0;
         for (UUID tenant : tenants) {
-            Integer count = jdbc.execute((Connection con) -> {
-                try (Statement st = con.createStatement()) {
-                    st.execute("SELECT set_config('app.tenant_id', '" + tenant + "', false)");
-                    try (ResultSet rs = st.executeQuery(countSql)) {
-                        rs.next();
-                        return rs.getInt(1);
-                    }
-                }
-            });
+            Integer count = TenantGucDataSource.readAsTenant(tenant,
+                    () -> jdbc.queryForObject(countSql, Integer.class));
             total += count == null ? 0 : count;
         }
         return total;

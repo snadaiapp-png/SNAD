@@ -8,6 +8,9 @@ import com.sanad.platform.platformiam.repository.JdbcPlatformMembershipRepositor
 import com.sanad.platform.platformiam.repository.JdbcPlatformRoleMetadataRepository;
 import com.sanad.platform.platformiam.repository.PlatformMembershipRepository;
 import com.sanad.platform.platformiam.repository.PlatformRoleMetadataRepository;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -16,7 +19,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -45,9 +47,14 @@ class PlatformMembershipRepositoryPostgresTest {
     private static final UUID OWNER_USER_ID =
             UUID.fromString("00000000-0000-0000-0000-000000000010");
 
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     private JdbcTemplate jdbc;
     private NamedParameterJdbcTemplate namedJdbc;
     private TransactionTemplate transactions;
+    private TenantRlsTransactionContext signedTenantContext;
     private PlatformMembershipRepository memberships;
     private PlatformRoleMetadataRepository roleMetadata;
 
@@ -83,6 +90,14 @@ class PlatformMembershipRepositoryPostgresTest {
         transactions = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
         memberships = new JdbcPlatformMembershipRepository(namedJdbc);
         roleMetadata = new JdbcPlatformRoleMetadataRepository(namedJdbc);
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixture binds use the HMAC-signed tenant
+        // context — the raw set_config('app.tenant_id', ...) write is untrusted
+        // and fails closed since V20261124_2.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                true));
+        signedTenantContext = new TenantRlsTransactionContext(jdbc);
     }
 
     @Test
@@ -238,20 +253,14 @@ class PlatformMembershipRepositoryPostgresTest {
 
     private <T> T inTenant(UUID tenantId, Supplier<T> work) {
         return transactions.execute(status -> {
-            namedJdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', :tenantId, true)",
-                    new MapSqlParameterSource("tenantId", tenantId.toString()),
-                    String.class);
+            signedTenantContext.applyForCurrentTransaction(tenantId);
             return work.get();
         });
     }
 
     private void inTenantVoid(UUID tenantId, Runnable work) {
         transactions.executeWithoutResult(status -> {
-            namedJdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', :tenantId, true)",
-                    new MapSqlParameterSource("tenantId", tenantId.toString()),
-                    String.class);
+            signedTenantContext.applyForCurrentTransaction(tenantId);
             work.run();
         });
     }

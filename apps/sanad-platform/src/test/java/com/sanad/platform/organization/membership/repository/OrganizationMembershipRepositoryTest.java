@@ -5,6 +5,8 @@ import com.sanad.platform.organization.domain.OrganizationStatus;
 import com.sanad.platform.organization.repository.OrganizationRepository;
 import com.sanad.platform.organization.membership.domain.MembershipStatus;
 import com.sanad.platform.organization.membership.domain.OrganizationMembership;
+import com.sanad.platform.crm.test.RlsTestSupport;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -63,13 +65,21 @@ class OrganizationMembershipRepositoryTest {
 
     @BeforeEach
     void setUp() {
-        // Create two tenants
-        Tenant tenantA = tenantRepository.save(
-                new Tenant("Tenant A", "tenant-a-" + UUID.randomUUID(), TenantStatus.ACTIVE));
-        Tenant tenantB = tenantRepository.save(
-                new Tenant("Tenant B", "tenant-b-" + UUID.randomUUID(), TenantStatus.ACTIVE));
-        tenantAId = tenantA.getId();
-        tenantBId = tenantB.getId();
+        // Create two tenants. Tenant creation is a pre-authentication
+        // control-plane bootstrap: the saves are explicitly classified via
+        // TenantRlsPreAuthScope so the strict signed-binding contract
+        // (V20261124_1/_2) passes them through.
+        Tenant[] box = new Tenant[2];
+        TenantRlsPreAuthScope.run(() -> {
+            box[0] = tenantRepository.save(
+                    new Tenant("Tenant A", "tenant-a-" + UUID.randomUUID(), TenantStatus.ACTIVE));
+            box[1] = tenantRepository.save(
+                    new Tenant("Tenant B", "tenant-b-" + UUID.randomUUID(), TenantStatus.ACTIVE));
+        });
+        tenantAId = box[0].getId();
+        tenantBId = box[1].getId();
+        Tenant tenantA = box[0];
+        Tenant tenantB = box[1];
 
         // Create organizations under each tenant
         // V20261029_1: organizations is FORCE RLS — seed per tenant under its
@@ -88,9 +98,10 @@ class OrganizationMembershipRepositoryTest {
 
     private void scopeGuc(UUID tenantId) {
         // V20261029_1: FORCE RLS on organizations / organization_memberships —
-        // scope the test transaction to the acting tenant inline.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantId.toString());
+        // scope the test transaction to the acting tenant inline via the
+        // HMAC-signed binding (the raw GUC no longer authorizes anything;
+        // "last call wins" re-binds are legal mid-transaction).
+        RlsTestSupport.bindSignedTenant(jdbc, tenantId);
     }
 
     // ============================================================

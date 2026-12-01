@@ -1,5 +1,6 @@
 package com.sanad.platform.security.rls;
 
+import com.sanad.platform.crm.test.RlsTestSupport;
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -33,16 +34,16 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
  * {@link SecurityContextHolder} after {@code mockMvc.perform()} returns, but
  * Hibernate's deferred INSERT flushes LATER (during a subsequent query).
  * The {@link TenantRlsConnectionHandler} then sees
- * {@code tenantAppliedFor=tenantId} (set during mockMvc.perform) !=
- * {@code currentTenantId()=NULL} (cleared by STATELESS filter) and throws
- * "Tenant identity changed inside an active RLS transaction".
+ * {@code tenantAppliedFor=tenantId} (bound via the HMAC-signed protocol during
+ * mockMvc.perform) != {@code currentTenantId()=NULL} (cleared by STATELESS
+ * filter) and throws "Tenant identity changed inside an active RLS transaction".
  *
  * <h3>Hypothesis to prove</h3>
  * <ol>
  *   <li>{@code mockMvc.perform(get(...).with(authentication(auth(tenantId, userId))))}
  *       sets SecurityContextHolder=tenantId BEFORE the request.
- *   <li>During the request, the handler fires and sets
- *       {@code tenantAppliedFor=tenantId} on the tx-bound Connection.
+ *   <li>During the request, the handler fires and binds tenantId's HMAC-SIGNED
+ *       context on the tx-bound Connection ({@code tenantAppliedFor=tenantId}).
  *   <li>AFTER {@code mockMvc.perform()} returns, Spring Security's STATELESS
  *       session policy clears SecurityContextHolder (NullSecurityContextRepository
  *       saves NULL).
@@ -106,18 +107,22 @@ class CauseBSecurityContextClearingTest {
         UUID userId = UUID.randomUUID();
         Instant now = Instant.now();
         try {
-            // Seed tenant
-            jdbc.update(
-                    "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
-                            + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
-                    tenantId, "Cause B Tenant",
-                    "cause-b-" + tenantId.toString().substring(0, 8),
-                    Timestamp.from(now), Timestamp.from(now));
+            // Seed tenant (RLS-off control-plane table) — pre-authentication
+            // control-plane bootstrap (Idiom 1): the explicit classification
+            // keeps the driver transparent; no signed binding is established
+            // and no RLS policy is bypassed.
+            TenantRlsPreAuthScope.run(() ->
+                    jdbc.update(
+                            "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
+                                    + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
+                            tenantId, "Cause B Tenant",
+                            "cause-b-" + tenantId.toString().substring(0, 8),
+                            Timestamp.from(now), Timestamp.from(now)));
 
-            // Seed user with right GUC (Pattern A2)
+            // Seed user under the HMAC-signed tenant context (signed Pattern A2:
+            // bind + INSERT in the same tx-bound Connection)
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
@@ -154,8 +159,9 @@ class CauseBSecurityContextClearingTest {
 
             // B2 assertion (corrected contract): the next DB query does NOT
             // throw — a cleared context is not an identity change. The handler
-            // keeps the tenant GUC that was applied during mockMvc.perform, so
-            // the statement stays tenant-scoped and RLS stays fail-closed.
+            // keeps the HMAC-signed tenant context applied during
+            // mockMvc.perform, so the statement stays tenant-scoped and RLS
+            // stays fail-closed.
             // platform_audit_logs has no RLS; the point is that the handler no
             // longer rejects the statement on the null-current path.
             org.assertj.core.api.Assertions.assertThatCode(() -> {
@@ -169,11 +175,11 @@ class CauseBSecurityContextClearingTest {
             // No explicit cleanup needed — the class-level @Transactional rolls back
             // the test tx (including the tenants INSERT, users INSERT, and any
             // controller-side writes from mockMvc.perform) at end of test method.
-            // Note: we intentionally DON'T do a cleanup tx.execute because it would
-            // hit the SAME "Tenant identity changed" issue (tenantAppliedFor=tenantId
-            // is still set from mockMvc.perform, currentTenantId()=NULL after filter
-            // cleared SecurityContextHolder). This confirms Cause B affects even
-            // cleanup operations, not just assertion-time queries.
+            // Note: we intentionally DON'T do a cleanup tx.execute here — the
+            // signed tenant bound during mockMvc.perform still scopes this tx, and
+            // post-request work relies on that already-applied scope. This
+            // confirms Cause B affects even cleanup operations, not just
+            // assertion-time queries.
             SecurityContextHolder.clearContext();
         }
     }
@@ -197,16 +203,18 @@ class CauseBSecurityContextClearingTest {
         UUID userId = UUID.randomUUID();
         Instant now = Instant.now();
         try {
-            // Seed tenant + user with right GUC
-            jdbc.update(
-                    "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
-                            + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
-                    tenantId, "Cause B2 Tenant",
-                    "cause-b2-" + tenantId.toString().substring(0, 8),
-                    Timestamp.from(now), Timestamp.from(now));
+            // Seed tenant (RLS-off control-plane table) — pre-authentication
+            // control-plane bootstrap classification (Idiom 1).
+            TenantRlsPreAuthScope.run(() ->
+                    jdbc.update(
+                            "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
+                                    + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
+                            tenantId, "Cause B2 Tenant",
+                            "cause-b2-" + tenantId.toString().substring(0, 8),
+                            Timestamp.from(now), Timestamp.from(now)));
+            // Seed user under the HMAC-signed tenant context (signed Pattern A2)
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
@@ -230,8 +238,9 @@ class CauseBSecurityContextClearingTest {
             // RE-BIND before the post-mockMvc DB query
             bindTenantContext(tenantId);
 
-            // The query should NOT throw — tenantAppliedFor=tenantId (from mockMvc.perform),
-            // currentTenantId()=tenantId (from re-bind) → match, no throw.
+            // The query should NOT throw — tenantAppliedFor=tenantId (signed
+            // context bound during mockMvc.perform), currentTenantId()=tenantId
+            // (from re-bind) → match, no throw.
             Integer count = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM users WHERE id = ?", Integer.class, userId);
             assertThat(count).as("post-mockMvc query succeeds with re-bind").isEqualTo(1);

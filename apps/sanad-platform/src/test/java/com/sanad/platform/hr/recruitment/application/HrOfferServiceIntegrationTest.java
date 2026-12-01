@@ -1,6 +1,9 @@
 package com.sanad.platform.hr.recruitment.application;
 
 import com.sanad.platform.hr.compliance.domain.HrCommandContext;
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
@@ -13,6 +16,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import javax.sql.DataSource;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
@@ -81,6 +85,7 @@ class HrOfferServiceIntegrationTest {
 
     private DataSource dataSource;
     private JdbcTemplate jdbc;
+    private TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private Object repository;
     private Object service;
     private Object offerWorkflowStub;
@@ -122,7 +127,13 @@ class HrOfferServiceIntegrationTest {
         flyway.migrate();
         dataSource = ds;
         tenantId = UUID.randomUUID();
-        jdbc = new JdbcTemplate(sessionTenantDataSource(ds, tenantId));
+        // Signed RLS contract (V20261124_2 + G1-i strict gate): this is a
+        // PostgreSQL-Direct harness without a Spring container, so the
+        // disposable signed fixture policy is installed here (P6). Production
+        // repositories bind their own transactions via the signed protocol and
+        // the fixture statements below do the same per connection.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(new JdbcTemplate(ds));
+        jdbc = new JdbcTemplate(signedTenantDataSource(ds, tenantId));
         jdbc.update("INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
                         + "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())",
                 tenantId, "Tenant " + tenantId, "t-" + tenantId.toString().substring(0, 8));
@@ -169,7 +180,11 @@ class HrOfferServiceIntegrationTest {
 
     @AfterEach
     void drainExecutors() {
-        // nothing persistent; hook kept for symmetry with concurrency tests
+        // nothing persistent; hook kept for symmetry with concurrency tests.
+        // Signed RLS contract: manually managed connections MUST clear the
+        // thread-scoped signed-binding marker; restore the prior policy.
+        TenantSignedConnectionBinder.clearThreadBinding();
+        PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
     }
 
     // ==================== T7.3/T7.4 — aggregate + immutable versions ====================
@@ -1049,18 +1064,67 @@ class HrOfferServiceIntegrationTest {
                 new com.sanad.platform.security.crypto.EnvironmentKeyMaterialProvider("v1", encKey, "v1", encKey));
     }
 
-    private DataSource sessionTenantDataSource(DataSource base, UUID tenant) {
+    /**
+     * Signed RLS contract (V20261124_2): the raw session GUC write
+     * (set_config('app.tenant_id', ...)) is no longer trusted by the enforced
+     * policies — they consume the HMAC-validated signed context bound through
+     * app_bind_tenant_ctx. Each connection handed to the test-side JdbcTemplate
+     * therefore opens ONE explicit transaction bound via
+     * TenantSignedConnectionBinder and commits it when the JdbcTemplate
+     * releases the connection — preserving the previous per-statement
+     * persistence semantics without any raw GUC write.
+     */
+    private DataSource signedTenantDataSource(DataSource base, UUID tenant) {
         return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
                 new Class<?>[]{DataSource.class},
                 (proxy, method, args) -> {
                     if (method.getName().equals("getConnection")) {
-                        Connection c = (Connection) method.invoke(base, args);
-                        try (var st = c.createStatement()) {
-                            st.execute("SELECT set_config('app.tenant_id', '" + tenant + "', false)");
-                        }
-                        return c;
+                        return signedTenantConnection((Connection) method.invoke(base, args), tenant);
                     }
                     return method.invoke(base, args);
+                });
+    }
+
+    private Connection signedTenantConnection(Connection raw, UUID tenant) throws SQLException {
+        boolean previousAutoCommit = raw.getAutoCommit();
+        raw.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(raw, tenant);
+        } catch (SQLException | RuntimeException bindFailure) {
+            try {
+                raw.close();
+            } catch (SQLException suppressed) {
+                bindFailure.addSuppressed(suppressed);
+            }
+            throw bindFailure;
+        }
+        return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (connectionProxy, method, args) -> {
+                    if (method.getName().equals("close")) {
+                        try {
+                            try {
+                                raw.commit();
+                            } catch (SQLException aborted) {
+                                // an expected-throw probe left the transaction
+                                // aborted — discard it instead of re-committing
+                                raw.rollback();
+                            }
+                        } finally {
+                            try {
+                                raw.setAutoCommit(previousAutoCommit);
+                            } finally {
+                                TenantSignedConnectionBinder.clearThreadBinding();
+                                raw.close();
+                            }
+                        }
+                        return null;
+                    }
+                    try {
+                        return method.invoke(raw, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
                 });
     }
 

@@ -1,9 +1,13 @@
 package com.sanad.platform.hr.compliance;
 
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -50,6 +54,7 @@ class HrComplianceOverrideIntegrationTest {
 
     private Connection connection;
     private DataSource dataSource;
+    private TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -81,6 +86,25 @@ class HrComplianceOverrideIntegrationTest {
         connection = ds.getConnection();
         connection.setAutoCommit(true);
         dataSource = ds;
+        // Signed RLS contract (V20261124_2 + G1 strict gate): PostgreSQL-Direct
+        // tests run without a Spring container, so the disposable signed
+        // fixture policy is installed here (P6). The production
+        // ComplianceOverrideService binds its own transactions through the
+        // HMAC protocol and the fixture statements below use the same protocol.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(
+                new org.springframework.jdbc.core.JdbcTemplate(ds));
+    }
+
+    @AfterEach
+    void restoreSignedRlsFixture() throws Exception {
+        try {
+            if (connection != null && !connection.isClosed()) connection.close();
+        } finally {
+            // Signed RLS contract: manually managed connections MUST clear the
+            // thread-scoped marker; restore the prior runtime policy.
+            TenantSignedConnectionBinder.clearThreadBinding();
+            PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     @Test
@@ -103,9 +127,11 @@ class HrComplianceOverrideIntegrationTest {
         UUID tenantId = UUID.randomUUID();
         UUID requester = UUID.randomUUID();
         UUID ruleId = seedTenantUserAndRule(tenantId, requester);
-        setTenant(tenantId);
 
-        assertThatThrownBy(() -> {
+        // Signed RLS contract: the row is written inside the tenant's
+        // signed-bound transaction so the RLS WITH CHECK passes and the
+        // four-eyes CHECK constraint (SQLSTATE 23514) is what rejects.
+        assertThatThrownBy(() -> inTenantScope(tenantId, () -> {
             try (PreparedStatement ps = connection.prepareStatement(
                     "INSERT INTO hr_compliance_override_requests " +
                             "(tenant_id, compliance_rule_id, resource_type, resource_id, " +
@@ -120,12 +146,11 @@ class HrComplianceOverrideIntegrationTest {
                 ps.setObject(6, LocalDate.of(2026, 1, 1));
                 ps.executeUpdate();
             }
-        }).isInstanceOf(SQLException.class)
+        })).isInstanceOf(SQLException.class)
           .satisfies(error -> assertThat(((SQLException) error).getSQLState()).isEqualTo("23514"));
     }
 
     private UUID seedTenantUserAndRule(UUID tenantId, UUID userId) throws Exception {
-        resetTenant();
         try (PreparedStatement ps = connection.prepareStatement(
                 "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) " +
                         "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
@@ -134,18 +159,19 @@ class HrComplianceOverrideIntegrationTest {
             ps.setString(3, "ws3-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        // public.users is FORCE RLS (V20261011_3). resetTenant() above cleared the
-        // session GUC. setTenant(tenantId) restores it on the SAME physical Connection
-        // before INSERT INTO users so the RLS WITH CHECK clause accepts the row.
-        setTenant(tenantId);
-        try (PreparedStatement ps = connection.prepareStatement(
-                "INSERT INTO users (id, tenant_id, email, status, created_at, updated_at) " +
-                        "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, userId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, userId + "@example.invalid");
-            ps.executeUpdate();
-        }
+        // public.users is FORCE RLS (V20261011_3). The INSERT runs inside the
+        // tenant's signed-bound transaction so the RLS WITH CHECK clause accepts
+        // the row (HMAC binding via app_bind_tenant_ctx).
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO users (id, tenant_id, email, status, created_at, updated_at) " +
+                            "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, userId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, userId + "@example.invalid");
+                ps.executeUpdate();
+            }
+        });
         UUID packId = UUID.randomUUID();
         try (PreparedStatement ps = connection.prepareStatement(
                 "INSERT INTO hr_country_packs (id, country_code, pack_code, pack_version, status, effective_from) " +
@@ -169,17 +195,48 @@ class HrComplianceOverrideIntegrationTest {
         return ruleId;
     }
 
-    private void setTenant(UUID tenantId) throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString());
-            ps.execute();
+    /** One tenant-scoped block (signed RLS contract — V20261124_2). */
+    private interface ScopeBlock {
+        void run() throws Exception;
+    }
+
+    /** One tenant-scoped query returning a value. */
+    private interface ScopeQuery<T> {
+        T run() throws Exception;
+    }
+
+    /**
+     * Execute the block inside ONE signed-bound explicit transaction on the
+     * fixture connection. The V20261124_2 policies consume the HMAC-validated
+     * context (app_bind_tenant_ctx / app_tenant_ctx_text); a raw session GUC
+     * is no longer trusted. The connection stays unbound between scopes.
+     */
+    private <T> T inTenantScopeQuery(UUID tenantId, ScopeQuery<T> action) throws Exception {
+        boolean previousAutoCommit = connection.getAutoCommit();
+        connection.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(connection, tenantId);
+            T result = action.run();
+            connection.commit();
+            return result;
+        } catch (Throwable failure) {
+            try {
+                connection.rollback();
+            } catch (Exception suppressed) {
+                failure.addSuppressed(suppressed);
+            }
+            throw failure;
+        } finally {
+            connection.setAutoCommit(previousAutoCommit);
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 
-    private void resetTenant() throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', '', false)")) {
-            ps.execute();
-        }
+    private void inTenantScope(UUID tenantId, ScopeBlock block) throws Exception {
+        inTenantScopeQuery(tenantId, () -> {
+            block.run();
+            return null;
+        });
     }
 
     // ============================================================
@@ -193,7 +250,6 @@ class HrComplianceOverrideIntegrationTest {
         seedOverrideUser(tenantId); // independent approver exists
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-A");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
@@ -201,8 +257,8 @@ class HrComplianceOverrideIntegrationTest {
         assertThatThrownBy(() -> approve(service, tenantId, requestId, requester, "self approval attempt"))
                 .as("four-eyes: requester must never approve own override")
                 .hasMessageContaining("HRM_OVERRIDE_SELF_APPROVAL_DENIED");
-        assertThat(overrideStatus(requestId)).isEqualTo("PENDING_APPROVAL");
-        assertThat(overrideApprovedBy(requestId)).isNull();
+        assertThat(overrideStatus(tenantId, requestId)).isEqualTo("PENDING_APPROVAL");
+        assertThat(overrideApprovedBy(tenantId, requestId)).isNull();
     }
 
     @Test
@@ -211,7 +267,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID requester = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-B");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_HARD", false);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         assertThatThrownBy(() -> requestOverride(service, tenantId, requester, ruleId))
@@ -226,14 +281,13 @@ class HrComplianceOverrideIntegrationTest {
         UUID requester = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-C");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
 
         assertThat(requestId).isNotNull();
-        assertThat(overrideStatus(requestId)).isEqualTo("PENDING_APPROVAL");
-        assertThat(overrideRuleId(requestId)).isEqualTo(ruleId);
+        assertThat(overrideStatus(tenantId, requestId)).isEqualTo("PENDING_APPROVAL");
+        assertThat(overrideRuleId(tenantId, requestId)).isEqualTo(ruleId);
     }
 
     @Test
@@ -242,7 +296,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID requester = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-D");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", false);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         assertThatThrownBy(() -> requestOverride(service, tenantId, requester, ruleId))
@@ -258,7 +311,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-E");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(denyingAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
@@ -266,8 +318,8 @@ class HrComplianceOverrideIntegrationTest {
         assertThatThrownBy(() -> approve(service, tenantId, requestId, approver, "no capability"))
                 .as("approval requires HRM.COMPLIANCE_OVERRIDE.APPROVE through the authorization port")
                 .hasMessageContaining("HRM_SCOPE_DENIED");
-        assertThat(overrideStatus(requestId)).isEqualTo("PENDING_APPROVAL");
-        assertThat(overrideApprovedBy(requestId)).isNull();
+        assertThat(overrideStatus(tenantId, requestId)).isEqualTo("PENDING_APPROVAL");
+        assertThat(overrideApprovedBy(tenantId, requestId)).isNull();
     }
 
     @Test
@@ -277,15 +329,14 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-F");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
         Object approved = approve(service, tenantId, requestId, approver, "governed exception approved");
 
-        assertThat(overrideStatus(requestId)).isEqualTo("APPROVED");
-        assertThat(overrideApprovedBy(requestId)).isEqualTo(approver);
-        assertThat(overrideApprovalComment(requestId)).isEqualTo("governed exception approved");
+        assertThat(overrideStatus(tenantId, requestId)).isEqualTo("APPROVED");
+        assertThat(overrideApprovedBy(tenantId, requestId)).isEqualTo(approver);
+        assertThat(overrideApprovalComment(tenantId, requestId)).isEqualTo("governed exception approved");
         assertThat(statusOfReturnedRequest(approved)).isEqualTo("APPROVED");
     }
 
@@ -296,7 +347,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-G");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         LocalDate today = LocalDate.now();
@@ -308,7 +358,7 @@ class HrComplianceOverrideIntegrationTest {
                 "EMPLOYMENT", UUID.randomUUID(), today.minusDays(4));
 
         assertThat(stillAuthorizes).as("expired override cannot authorize action").isFalse();
-        assertThat(overrideStatus(requestId)).as("APPROVED -> EXPIRED transition must be recorded").isEqualTo("EXPIRED");
+        assertThat(overrideStatus(tenantId, requestId)).as("APPROVED -> EXPIRED transition must be recorded").isEqualTo("EXPIRED");
     }
 
     @Test
@@ -318,7 +368,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-H");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
@@ -327,7 +376,7 @@ class HrComplianceOverrideIntegrationTest {
 
         assertThat(authorizes(service, tenantId, requestId, ruleId,
                 "EMPLOYMENT", UUID.randomUUID(), LocalDate.now())).isFalse();
-        assertThat(overrideStatus(requestId)).isEqualTo("REVOKED");
+        assertThat(overrideStatus(tenantId, requestId)).isEqualTo("REVOKED");
     }
 
     @Test
@@ -337,7 +386,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-I");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
@@ -345,7 +393,7 @@ class HrComplianceOverrideIntegrationTest {
 
         assertThat(authorizes(service, tenantId, requestId, ruleId,
                 "EMPLOYMENT", UUID.randomUUID(), LocalDate.now())).isFalse();
-        assertThat(overrideStatus(requestId)).isEqualTo("REJECTED");
+        assertThat(overrideStatus(tenantId, requestId)).isEqualTo("REJECTED");
     }
 
     @Test
@@ -354,14 +402,13 @@ class HrComplianceOverrideIntegrationTest {
         UUID requester = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-J");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
 
         assertThat(authorizes(service, tenantId, requestId, ruleId,
                 "EMPLOYMENT", UUID.randomUUID(), LocalDate.now())).isFalse();
-        assertThat(overrideStatus(requestId)).isEqualTo("PENDING_APPROVAL");
+        assertThat(overrideStatus(tenantId, requestId)).isEqualTo("PENDING_APPROVAL");
     }
 
     @Test
@@ -371,7 +418,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-K");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         LocalDate today = LocalDate.now();
@@ -397,7 +443,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approverA = seedOverrideUser(tenantA);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-L");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantA);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantA, requesterA, ruleId);
@@ -405,7 +450,6 @@ class HrComplianceOverrideIntegrationTest {
 
         UUID tenantB = seedOverrideTenant();
         UUID approverB = seedOverrideUser(tenantB);
-        setTenant(tenantB);
 
         assertThat(authorizes(service, tenantB, requestId, ruleId, "EMPLOYMENT", UUID.randomUUID(),
                 LocalDate.now())).as("cross-tenant override must be invisible").isFalse();
@@ -420,7 +464,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-M");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
@@ -444,7 +487,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-N");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
@@ -479,7 +521,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-O");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         // Use relative dates so the test is future-proof and does not
@@ -511,7 +552,6 @@ class HrComplianceOverrideIntegrationTest {
         UUID approver = seedOverrideUser(tenantId);
         UUID packId = seedActiveOverridePack("SA", "WS3-T4-PACK-P");
         UUID ruleId = seedRuleWith(packId, "MANDATORY_WITH_EXCEPTION", true);
-        setTenant(tenantId);
         Object service = newOverrideService(allowAllAuthorizationPort(), noopAuditPort(), noopEventPort());
 
         UUID requestId = requestOverride(service, tenantId, requester, ruleId);
@@ -520,9 +560,9 @@ class HrComplianceOverrideIntegrationTest {
         assertThatThrownBy(() -> approve(service, tenantId, requestId, approver, "duplicate approval"))
                 .as("duplicate approval must resolve to a deterministic domain conflict")
                 .hasMessageContaining("HRM_OVERRIDE_INVALID_TRANSITION");
-        assertThat(overrideStatus(requestId)).isEqualTo("APPROVED");
-        assertThat(overrideApprovalComment(requestId)).isEqualTo("first approval");
-        assertThat(overrideApproverCount(requestId)).isEqualTo(1);
+        assertThat(overrideStatus(tenantId, requestId)).isEqualTo("APPROVED");
+        assertThat(overrideApprovalComment(tenantId, requestId)).isEqualTo("first approval");
+        assertThat(overrideApproverCount(tenantId, requestId)).isEqualTo(1);
     }
 
     // ============================================================
@@ -674,44 +714,51 @@ class HrComplianceOverrideIntegrationTest {
         return String.valueOf(status);
     }
 
-    private String overrideStatus(UUID requestId) throws Exception {
-        return queryScalar("SELECT status FROM hr_compliance_override_requests WHERE id = '" + requestId + "'");
+    private String overrideStatus(UUID tenantId, UUID requestId) throws Exception {
+        return queryScalarAsTenant(tenantId, "SELECT status FROM hr_compliance_override_requests WHERE id = '" + requestId + "'");
     }
 
-    private UUID overrideApprovedBy(UUID requestId) throws Exception {
-        String raw = queryScalar("SELECT approved_by::text FROM hr_compliance_override_requests WHERE id = '" + requestId + "'");
+    private UUID overrideApprovedBy(UUID tenantId, UUID requestId) throws Exception {
+        String raw = queryScalarAsTenant(tenantId, "SELECT approved_by::text FROM hr_compliance_override_requests WHERE id = '" + requestId + "'");
         return raw == null ? null : UUID.fromString(raw);
     }
 
-    private String overrideApprovalComment(UUID requestId) throws Exception {
-        return queryScalar("SELECT approval_comment FROM hr_compliance_override_requests WHERE id = '" + requestId + "'");
+    private String overrideApprovalComment(UUID tenantId, UUID requestId) throws Exception {
+        return queryScalarAsTenant(tenantId, "SELECT approval_comment FROM hr_compliance_override_requests WHERE id = '" + requestId + "'");
     }
 
-    private UUID overrideRuleId(UUID requestId) throws Exception {
-        return UUID.fromString(queryScalar(
+    private UUID overrideRuleId(UUID tenantId, UUID requestId) throws Exception {
+        return UUID.fromString(queryScalarAsTenant(tenantId,
                 "SELECT compliance_rule_id::text FROM hr_compliance_override_requests WHERE id = '" + requestId + "'"));
     }
 
-    private int overrideApproverCount(UUID requestId) throws Exception {
-        return Integer.parseInt(queryScalar(
+    private int overrideApproverCount(UUID tenantId, UUID requestId) throws Exception {
+        return Integer.parseInt(queryScalarAsTenant(tenantId,
                 "SELECT COUNT(*) FROM hr_compliance_override_requests WHERE id = '" + requestId + "' AND approved_by IS NOT NULL"));
     }
 
     private int countOverrideRequests(UUID tenantId) throws Exception {
-        return Integer.parseInt(queryScalar(
+        return Integer.parseInt(queryScalarAsTenant(tenantId,
                 "SELECT COUNT(*) FROM hr_compliance_override_requests WHERE tenant_id = '" + tenantId + "'"));
     }
 
-    private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
-        }
+    /**
+     * Signed RLS contract: hr_compliance_override_requests is FORCE-RLS
+     * tenant-owned evidence — the verification read runs inside the tenant's
+     * signed-bound transaction (an unbound read is fail-closed → 0 rows).
+     */
+    private String queryScalarAsTenant(UUID tenantId, String sql) throws Exception {
+        return inTenantScopeQuery(tenantId, () -> {
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        });
     }
 
     private UUID seedOverrideTenant() throws Exception {
         UUID tenantId = UUID.randomUUID();
-        resetTenant();
+        // tenants has no RLS; the autocommit statement is allowed unbound.
         try (PreparedStatement ps = connection.prepareStatement(
                 "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) " +
                         "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
@@ -720,20 +767,23 @@ class HrComplianceOverrideIntegrationTest {
             ps.setString(3, "ws3t4-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(tenantId);
         return tenantId;
     }
 
     private UUID seedOverrideUser(UUID tenantId) throws Exception {
         UUID userId = UUID.randomUUID();
-        try (PreparedStatement ps = connection.prepareStatement(
-                "INSERT INTO users (id, tenant_id, email, status, created_at, updated_at) " +
-                        "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, userId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, userId + "@override-test.example.invalid");
-            ps.executeUpdate();
-        }
+        // Signed RLS contract: users is FORCE RLS — the INSERT runs inside the
+        // tenant's signed-bound transaction.
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO users (id, tenant_id, email, status, created_at, updated_at) " +
+                            "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, userId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, userId + "@override-test.example.invalid");
+                ps.executeUpdate();
+            }
+        });
         return userId;
     }
 

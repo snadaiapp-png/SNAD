@@ -169,8 +169,7 @@ class AddressCommunicationOperationsHttpIntegrationTest {
         org.springframework.transaction.support.TransactionTemplate verifyTx =
                 new org.springframework.transaction.support.TransactionTemplate(txManager);
         Map<String, Object> job = verifyTx.execute(tx -> {
-            jdbc.getJdbcTemplate().queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class, fixture.tenantId().toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), fixture.tenantId());
             return jdbc.queryForMap(
                     "SELECT status,total_rows,processed_rows,succeeded_rows,failed_rows FROM crm_import_jobs " +
                             "WHERE tenant_id=:tenantId AND id=:jobId",
@@ -187,15 +186,13 @@ class AddressCommunicationOperationsHttpIntegrationTest {
         // crm_party_addresses to zero rows and the assertion counts a false
         // negative (the imported row IS committed — see job bookkeeping).
         Long errors = verifyTx.execute(tx -> {
-            jdbc.getJdbcTemplate().queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class, fixture.tenantId().toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), fixture.tenantId());
             return jdbc.queryForObject(
                     "SELECT COUNT(*) FROM crm_import_errors WHERE tenant_id=:tenantId AND import_job_id=:jobId",
                     p().addValue("tenantId", fixture.tenantId()).addValue("jobId", jobId), Long.class);
         });
         Long rows = verifyTx.execute(tx -> {
-            jdbc.getJdbcTemplate().queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class, fixture.tenantId().toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), fixture.tenantId());
             return jdbc.queryForObject(
                     "SELECT COUNT(*) FROM crm_party_addresses WHERE tenant_id=:tenantId AND account_id=:accountId",
                     p().addValue("tenantId", fixture.tenantId()).addValue("accountId", accountId), Long.class);
@@ -221,6 +218,8 @@ class AddressCommunicationOperationsHttpIntegrationTest {
         UUID userId = UUID.randomUUID();
         UUID roleId = UUID.randomUUID();
         Instant now = Instant.now();
+        return new org.springframework.transaction.support.TransactionTemplate(txManager).execute(status -> {
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) " +
                         "VALUES (:id,:name,:subdomain,'ACTIVE',:now,:now)",
                 p().addValue("id", tenantId).addValue("name", key)
@@ -232,9 +231,7 @@ class AddressCommunicationOperationsHttpIntegrationTest {
         // the same connection within a transaction.
         new org.springframework.transaction.support.TransactionTemplate(txManager)
                 .executeWithoutResult(txStatus -> {
-                    jdbc.getJdbcTemplate().queryForObject(
-                            "SELECT set_config('app.tenant_id', ?, true)",
-                            String.class, tenantId.toString());
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), tenantId);
                     jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) " +
                             "VALUES (:id,:tenantId,:email,'CRM-007 Ops User','ACTIVE','dummy',:now,:now)",
                     p().addValue("id", userId).addValue("tenantId", tenantId)
@@ -258,13 +255,14 @@ class AddressCommunicationOperationsHttpIntegrationTest {
                 p().addValue("id", UUID.randomUUID()).addValue("tenantId", tenantId)
                         .addValue("userId", userId).addValue("roleId", roleId).addValue("now", java.sql.Timestamp.from(now)));
         return new Fixture(tenantId, userId);
+        });
     }
 
     private UUID account(Fixture fixture, String name) {
         UUID id = UUID.randomUUID();
         Instant now = Instant.now();
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                p().addValue("t", fixture.tenantId().toString()), String.class);
+        return new org.springframework.transaction.support.TransactionTemplate(txManager).execute(tx -> {
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), fixture.tenantId());
         jdbc.update("INSERT INTO crm_accounts (id,tenant_id,version,display_name,normalized_name,account_type," +
                         "lifecycle_status,primary_currency_code,preferred_locale,time_zone,source,owner_user_id," +
                         "created_by,updated_by,created_at,updated_at) VALUES (:id,:tenantId,0,:name,:normalized," +
@@ -272,14 +270,15 @@ class AddressCommunicationOperationsHttpIntegrationTest {
                 p().addValue("id", id).addValue("tenantId", fixture.tenantId()).addValue("name", name)
                         .addValue("normalized", name.toLowerCase()).addValue("owner", fixture.userId()).addValue("now", java.sql.Timestamp.from(now)));
         return id;
+        });
     }
 
     private UUID contact(Fixture fixture, String givenName, String familyName) {
         UUID id = UUID.randomUUID();
         Instant now = Instant.now();
+        return new org.springframework.transaction.support.TransactionTemplate(txManager).execute(tx -> {
         String displayName = givenName + " " + familyName;
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                p().addValue("t", fixture.tenantId().toString()), String.class);
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc.getJdbcTemplate(), fixture.tenantId());
         jdbc.update("INSERT INTO crm_contacts (id,tenant_id,version,account_id,given_name,family_name,display_name," +
                         "normalized_name,preferred_locale,time_zone,lifecycle_status,owner_user_id,consent_summary," +
                         "created_by,updated_by,created_at,updated_at) VALUES (:id,:tenantId,0,NULL,:givenName,:familyName," +
@@ -289,6 +288,7 @@ class AddressCommunicationOperationsHttpIntegrationTest {
                         .addValue("displayName", displayName).addValue("normalized", displayName.toLowerCase())
                         .addValue("owner", fixture.userId()).addValue("now", java.sql.Timestamp.from(now)));
         return id;
+        });
     }
 
     private Authentication auth(Fixture fixture, String... extraAuthorities) {

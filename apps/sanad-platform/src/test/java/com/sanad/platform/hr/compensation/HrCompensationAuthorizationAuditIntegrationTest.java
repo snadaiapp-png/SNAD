@@ -12,7 +12,10 @@ import com.sanad.platform.hr.compensation.domain.CompensationPackage;
 import com.sanad.platform.hr.compensation.domain.CompensationRepository;
 import com.sanad.platform.hr.compensation.infrastructure.JdbcCompensationRepository;
 import com.sanad.platform.hr.compliance.domain.HrCommandContext;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -75,6 +78,17 @@ class HrCompensationAuthorizationAuditIntegrationTest {
         Assumptions.assumeTrue(available, "PostgreSQL Direct is not available");
         MigrationTestSchemaSupport.ensureDatabase(DB_URL, DB_USER, DB_PASSWORD);
         isolatedUrl = MigrationTestSchemaSupport.getIsolatedJdbcUrl(DB_URL);
+        // G1 signed-context contract (V20261124_1/_2): the production
+        // CompensationService/JdbcCompensationRepository bind their own
+        // transactions via TenantSignedConnectionBinder, which requires a
+        // runtime signing policy. The policy below mirrors TenantRlsSecurityConfig
+        // on a fixture topology (documented disposable fixture key).
+        String keyHex = TenantGucDataSource.signingKeyHex();
+        boolean fixtureFallback =
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".equals(keyHex);
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(keyHex), fixtureFallback),
+                true));
     }
 
     @BeforeEach
@@ -97,7 +111,6 @@ class HrCompensationAuthorizationAuditIntegrationTest {
         actorUserId = UUID.randomUUID();
         employmentId = UUID.randomUUID();
         insertTenant();
-        setTenant(tenantId);
         insertLegalEntity();
         insertPerson();
         insertEmployment();
@@ -337,24 +350,44 @@ class HrCompensationAuthorizationAuditIntegrationTest {
                 });
     }
 
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString());
-            ps.execute();
-        }
-    }
-
+    /**
+     * Signed RLS contract (V20261124_1/_2): the raw session GUC is untrusted.
+     * Every tenant-data statement runs in its own short explicit transaction
+     * carrying the HMAC-signed binding (legacy autocommit persistence
+     * semantics preserved — each helper commits before returning).
+     */
     private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, tenantId);
+            try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                String value = rs.getString(1);
+                connection.commit();
+                return value;
+            }
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 
     private void executeUpdate(String sql, SqlBinder binder) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            if (binder != null) binder.bind(ps);
-            ps.executeUpdate();
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, tenantId);
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                if (binder != null) binder.bind(ps);
+                ps.executeUpdate();
+            }
+            connection.commit();
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 

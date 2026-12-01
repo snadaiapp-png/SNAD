@@ -5,6 +5,8 @@ import com.sanad.platform.hr.assignment.domain.AssignmentType;
 import com.sanad.platform.hr.assignment.domain.HrAssignment;
 import com.sanad.platform.hr.assignment.domain.OccupancyMode;
 import com.sanad.platform.hr.assignment.infrastructure.JdbcHrAssignmentRepository;
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -12,11 +14,13 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.Statement;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -34,6 +38,7 @@ class HrReportingCycleIntegrationTest {
 
     private Connection conn;
     private DriverManagerDataSource dataSource;
+    private com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private static String ISOLATED_URL;
     private static final String DB_URL = System.getenv().getOrDefault("SPRING_DATASOURCE_URL", "jdbc:postgresql://localhost:5432/sanad");
     private static final String DB_USER = System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "sanad");
@@ -64,13 +69,23 @@ class HrReportingCycleIntegrationTest {
         flyway.migrate();
         conn = dataSource.getConnection();
         conn.setAutoCommit(true);
+        // Signed RLS contract (V20261124_2 + G1-i strict gate): no Spring context
+        // exists in this PostgreSQL-Direct fixture, so the documented disposable
+        // signing policy is installed explicitly and restored after each test.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(
+                new JdbcTemplate(new SingleConnectionDataSource(conn, true)));
         repository = new JdbcHrAssignmentRepository(dataSource);
         assignmentService = new HrAssignmentService(repository);
     }
 
     @AfterEach
     void cleanup() throws Exception {
-        if (conn != null && !conn.isClosed()) conn.close();
+        try {
+            if (conn != null && !conn.isClosed()) conn.close();
+        } finally {
+            TenantSignedConnectionBinder.clearThreadBinding();
+            PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== FIXTURE HELPERS (same as temporal test) ====================
@@ -84,70 +99,103 @@ class HrReportingCycleIntegrationTest {
         }
     }
 
+    /** Tenant-data seed: signed short transaction (raw session GUC is untrusted after V20261124_2). */
     private UUID seedOrganization(UUID tenantId) throws Exception {
         UUID orgId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) VALUES (?, ?, 'Test Org ' || substring(md5(random()::text), 1, 8), 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, orgId);
-            ps.setObject(2, tenantId);
-            ps.executeUpdate();
-        }
+        inSignedTenantUpdate(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) VALUES (?, ?, 'Test Org ' || substring(md5(random()::text), 1, 8), 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, orgId);
+                ps.setObject(2, tenantId);
+                ps.executeUpdate();
+            }
+        });
         return orgId;
     }
 
     private UUID seedLegalEntity(UUID tenantId, String code) throws Exception {
         UUID leId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, leId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, code);
-            ps.setString(4, "Test LE " + code);
-            ps.executeUpdate();
-        }
+        inSignedTenantUpdate(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, leId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, code);
+                ps.setString(4, "Test LE " + code);
+                ps.executeUpdate();
+            }
+        });
         return leId;
     }
 
     private UUID seedPerson(UUID tenantId, String first, String last) throws Exception {
         UUID personId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_people (id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
-                "VALUES (?, ?, NULL, ?, ?, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, personId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, first);
-            ps.setString(4, last);
-            ps.setString(5, first + " " + last);
-            ps.executeUpdate();
-        }
+        inSignedTenantUpdate(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_people (id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
+                    "VALUES (?, ?, NULL, ?, ?, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, personId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, first);
+                ps.setString(4, last);
+                ps.setString(5, first + " " + last);
+                ps.executeUpdate();
+            }
+        });
         return personId;
     }
 
     private UUID seedEmployment(UUID tenantId, UUID personId, UUID legalEntityId, String empNum) throws Exception {
         UUID empId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employees (id, tenant_id, person_id, legal_entity_id, employee_number, " +
-                "first_name, last_name, display_name, employment_type, status, hire_date, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, 0, NOW(), NOW())")) {
-            ps.setObject(1, empId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, personId);
-            ps.setObject(4, legalEntityId);
-            ps.setString(5, empNum);
-            ps.setString(6, "Test");
-            ps.setString(7, "Employee");
-            ps.setString(8, "Test Employee");
-            ps.setString(9, "2026-01-01");
-            ps.executeUpdate();
-        }
+        inSignedTenantUpdate(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employees (id, tenant_id, person_id, legal_entity_id, employee_number, " +
+                    "first_name, last_name, display_name, employment_type, status, hire_date, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, 0, NOW(), NOW())")) {
+                ps.setObject(1, empId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, personId);
+                ps.setObject(4, legalEntityId);
+                ps.setString(5, empNum);
+                ps.setString(6, "Test");
+                ps.setString(7, "Employee");
+                ps.setString(8, "Test Employee");
+                ps.setString(9, "2026-01-01");
+                ps.executeUpdate();
+            }
+        });
         return empId;
     }
 
-    private void setTenant(UUID tenantId) throws Exception {
-        try (Statement s = conn.createStatement()) {
-            s.execute("SET app.tenant_id = '" + tenantId + "'");
+    /**
+     * Signed RLS contract: replaces the deprecated {@code SET app.tenant_id}
+     * fixture GUC — tenant-data statements authenticate the fixture tenant
+     * through the production HMAC binding protocol (app_bind_tenant_ctx) in a
+     * short explicit transaction (per-tenant, last-call-wins semantics are
+     * preserved because each helper call binds its own tenant).
+     */
+    private void inSignedTenantUpdate(UUID tenantId, SqlWork work) throws Exception {
+        try {
+            conn.setAutoCommit(false);
+            TenantSignedConnectionBinder.bind(conn, tenantId);
+            work.run();
+            conn.commit();
+        } catch (Exception | AssertionError e) {
+            try { conn.rollback(); } catch (SQLException rb) { e.addSuppressed(rb); }
+            throw e;
+        } finally {
+            try {
+                conn.setAutoCommit(true);
+            } finally {
+                TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
+    }
+
+    @FunctionalInterface
+    private interface SqlWork {
+        void run() throws Exception;
     }
 
     private static final LocalDate D1 = LocalDate.of(2026, 1, 1);
@@ -170,7 +218,6 @@ class HrReportingCycleIntegrationTest {
     void reportsToAssignmentId_persisted() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID[] managerChain = seedFullEmploymentChain(tenantId, "Mgr");
         UUID[] employeeChain = seedFullEmploymentChain(tenantId, "Emp");
         UUID orgId = managerChain[0];
@@ -201,7 +248,6 @@ class HrReportingCycleIntegrationTest {
     void selfReporting_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID[] chain = seedFullEmploymentChain(tenantId, "Self");
         UUID orgId = chain[0];
         UUID empId = chain[3];
@@ -227,7 +273,6 @@ class HrReportingCycleIntegrationTest {
     void twoNodeReportingCycle_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID[] mgrChain = seedFullEmploymentChain(tenantId, "TwoA");
         UUID[] empChain = seedFullEmploymentChain(tenantId, "TwoB");
         UUID orgId = mgrChain[0];
@@ -263,7 +308,6 @@ class HrReportingCycleIntegrationTest {
     void multiHopReportingCycle_rejected() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID[] chainA = seedFullEmploymentChain(tenantId, "MultiA");
         UUID[] chainB = seedFullEmploymentChain(tenantId, "MultiB");
         UUID[] chainC = seedFullEmploymentChain(tenantId, "MultiC");
@@ -307,7 +351,6 @@ class HrReportingCycleIntegrationTest {
     void historicalNonOverlapReporting_noFalseCycle() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID[] chainA = seedFullEmploymentChain(tenantId, "HistA");
         UUID[] chainB = seedFullEmploymentChain(tenantId, "HistB");
         UUID orgId = chainA[0];
@@ -351,18 +394,15 @@ class HrReportingCycleIntegrationTest {
         UUID tenantB = UUID.randomUUID();
         seedTenant(tenantA);
         seedTenant(tenantB);
-        setTenant(tenantA);
         UUID[] chainA = seedFullEmploymentChain(tenantA, "CrossA");
         UUID orgA = chainA[0];
         UUID empA = chainA[3];
 
-        setTenant(tenantB);
         UUID[] chainB = seedFullEmploymentChain(tenantB, "CrossB");
         UUID orgB = chainB[0];
         UUID empB = chainB[3];
 
         // Create assignment in Tenant A.
-        setTenant(tenantA);
         seedOrgLegalEntity(tenantA, orgA, chainA[1]);
         HrAssignment assignA = assignmentService.createAssignment(
                 tenantA, empA, orgA, null, null, null, null,
@@ -370,7 +410,6 @@ class HrReportingCycleIntegrationTest {
                 HUNDRED, D1, null);
 
         // Create assignment in Tenant B.
-        setTenant(tenantB);
         seedOrgLegalEntity(tenantB, orgB, chainB[1]);
         HrAssignment assignB = assignmentService.createAssignment(
                 tenantB, empB, orgB, null, null, null, null,
@@ -387,17 +426,19 @@ class HrReportingCycleIntegrationTest {
     }
 
     private void seedOrgLegalEntity(UUID tenantId, UUID orgId, UUID leId) throws Exception {
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, " +
-                "effective_from, effective_to, status, created_at) " +
-                "VALUES (?, ?, ?, ?, ?::date, NULL, 'ACTIVE', NOW())")) {
-            ps.setObject(1, UUID.randomUUID());
-            ps.setObject(2, tenantId);
-            ps.setObject(3, orgId);
-            ps.setObject(4, leId);
-            ps.setString(5, "2026-01-01");
-            ps.executeUpdate();
-        }
+        inSignedTenantUpdate(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, " +
+                    "effective_from, effective_to, status, created_at) " +
+                    "VALUES (?, ?, ?, ?, ?::date, NULL, 'ACTIVE', NOW())")) {
+                ps.setObject(1, UUID.randomUUID());
+                ps.setObject(2, tenantId);
+                ps.setObject(3, orgId);
+                ps.setObject(4, leId);
+                ps.setString(5, "2026-01-01");
+                ps.executeUpdate();
+            }
+        });
     }
 
 

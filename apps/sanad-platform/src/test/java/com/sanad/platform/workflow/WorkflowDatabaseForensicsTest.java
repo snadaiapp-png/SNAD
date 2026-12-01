@@ -10,6 +10,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 
 import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -47,6 +48,13 @@ class WorkflowDatabaseForensicsTest {
     /** Tenant-scoped transaction template (FORCE RLS — V20261029_1). */
     private org.springframework.transaction.support.TransactionTemplate tx() {
         return new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+    }
+
+    private void withSignedTenant(UUID tenant, Runnable work) {
+        tx().executeWithoutResult(status -> {
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenant);
+            work.run();
+        });
     }
 
     // ===== ALL WORKFLOW TABLES EXIST =====
@@ -143,8 +151,7 @@ class WorkflowDatabaseForensicsTest {
         var fakeTenantId = java.util.UUID.randomUUID();
         try {
             tx().executeWithoutResult(status -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, fakeTenantId.toString());
+                com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, fakeTenantId);
                 jdbc.update("INSERT INTO workflow_definitions "
                         + "(id, tenant_id, definition_family_id, code, name, description, module, version, status, trigger_type, "
                         + "created_by, version_lock, created_at, updated_at) "
@@ -181,25 +188,16 @@ class WorkflowDatabaseForensicsTest {
                 + "VALUES (?, 'Test', ?, 'ACTIVE', ?, ?)",
                 tenantId, "rls-" + tenantId.toString().substring(0, 8), now, now);
         // FIXED: ConnectionCallback — set_config + INSERT on same connection
-        jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) conn -> {
-            var st = conn.createStatement();
-            st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
-            var ps = conn.prepareStatement("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)");
-            ps.setObject(1, userId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, "rls-" + userId.toString().substring(0, 8) + "@test");
-            ps.setObject(4, now);
-            ps.setObject(5, now);
-            ps.executeUpdate();
-            return null;
-        });
+        withSignedTenant(tenantId, () -> jdbc.update(
+                "INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
+                userId, tenantId, "rls-" + userId.toString().substring(0, 8) + "@test", now, now));
 
-        jdbc.update("INSERT INTO workflow_definitions "
+        withSignedTenant(tenantId, () -> jdbc.update("INSERT INTO workflow_definitions "
                 + "(id, tenant_id, definition_family_id, code, name, description, module, version, status, trigger_type, "
                 + "created_by, version_lock, created_at, updated_at) "
                 + "VALUES (?, ?, ?, 'RLS-TEST-1', 'Test', null, 'GENERAL', 1, 'DRAFT', 'MANUAL', "
                 + "?, 0, ?, ?)",
-                java.util.UUID.randomUUID(), tenantId, java.util.UUID.randomUUID(), userId, now, now);
+                java.util.UUID.randomUUID(), tenantId, java.util.UUID.randomUUID(), userId, now, now));
 
         // In H2 (local profile), RLS policies are NOT enforced because H2 doesn't support
         // CREATE POLICY. The application-level tenant scoping handles isolation.
@@ -232,37 +230,18 @@ class WorkflowDatabaseForensicsTest {
                     "rls2-" + tid.toString().substring(0, 8), now, now);
         }
         // FIXED: ConnectionCallback — set_config + INSERT on same connection
-        jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) conn -> {
-            var st = conn.createStatement();
-            st.execute("SELECT set_config('app.tenant_id', '" + tenantA + "', false)");
-            var ps = conn.prepareStatement("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User A', 'ACTIVE', 'dummy', ?, ?)");
-            ps.setObject(1, userIdA);
-            ps.setObject(2, tenantA);
-            ps.setString(3, "rls2-" + userIdA.toString().substring(0, 8) + "@test");
-            ps.setObject(4, now);
-            ps.setObject(5, now);
-            ps.executeUpdate();
-            return null;
-        });
+        withSignedTenant(tenantA, () -> jdbc.update(
+                "INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User A', 'ACTIVE', 'dummy', ?, ?)",
+                userIdA, tenantA, "rls2-" + userIdA.toString().substring(0, 8) + "@test", now, now));
         // FIXED: ConnectionCallback — set_config + INSERT on same connection
-        jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) conn -> {
-            var st = conn.createStatement();
-            st.execute("SELECT set_config('app.tenant_id', '" + tenantB + "', false)");
-            var ps = conn.prepareStatement("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User B', 'ACTIVE', 'dummy', ?, ?)");
-            ps.setObject(1, userIdB);
-            ps.setObject(2, tenantB);
-            ps.setString(3, "rls2-" + userIdB.toString().substring(0, 8) + "@test");
-            ps.setObject(4, now);
-            ps.setObject(5, now);
-            ps.executeUpdate();
-            return null;
-        });
+        withSignedTenant(tenantB, () -> jdbc.update(
+                "INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User B', 'ACTIVE', 'dummy', ?, ?)",
+                userIdB, tenantB, "rls2-" + userIdB.toString().substring(0, 8) + "@test", now, now));
 
         // Insert 1 row in tenantA, 1 row in tenantB — each under its own
         // transaction-local tenant scope (FORCE RLS, V20261029_1).
         tx().executeWithoutResult(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantA.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
             jdbc.update("INSERT INTO workflow_definitions "
                     + "(id, tenant_id, definition_family_id, code, name, description, module, version, status, trigger_type, "
                     + "created_by, version_lock, created_at, updated_at) "
@@ -270,8 +249,7 @@ class WorkflowDatabaseForensicsTest {
                     java.util.UUID.randomUUID(), tenantA, java.util.UUID.randomUUID(), userIdA, now, now);
         });
         tx().executeWithoutResult(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantB.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantB);
             jdbc.update("INSERT INTO workflow_definitions "
                     + "(id, tenant_id, definition_family_id, code, name, description, module, version, status, trigger_type, "
                     + "created_by, version_lock, created_at, updated_at) "
@@ -281,8 +259,7 @@ class WorkflowDatabaseForensicsTest {
 
         // Tenant-scoped query under tenant A's own scope: 1 row
         var aCount = tx().execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantA.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
             return jdbc.queryForObject(
                 "SELECT COUNT(*) FROM workflow_definitions WHERE tenant_id = ? AND code = 'RLS-A-1'",
                 Integer.class, tenantA);
@@ -290,8 +267,7 @@ class WorkflowDatabaseForensicsTest {
         assertThat(aCount).isEqualTo(1);
 
         var bCount = tx().execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantB.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantB);
             return jdbc.queryForObject(
                 "SELECT COUNT(*) FROM workflow_definitions WHERE tenant_id = ? AND code = 'RLS-B-1'",
                 Integer.class, tenantB);
@@ -300,8 +276,7 @@ class WorkflowDatabaseForensicsTest {
 
         // Cross-tenant query scoped to tenantB — must NOT see tenantA's row
         var crossCount = tx().execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantB.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantB);
             return jdbc.queryForObject(
                 "SELECT COUNT(*) FROM workflow_definitions WHERE tenant_id = ? AND code = 'RLS-A-1'",
                 Integer.class, tenantB);
@@ -342,18 +317,10 @@ class WorkflowDatabaseForensicsTest {
                 + "VALUES (?, 'Test', ?, 'ACTIVE', ?, ?)",
                 tenantId, "fk-" + tenantId.toString().substring(0, 8), now, now);
         // FIXED: ConnectionCallback — set_config + INSERT on same connection
-        jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) conn -> {
-            var st = conn.createStatement();
-            st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
-            var ps = conn.prepareStatement("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)");
-            ps.setObject(1, userId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, "fk-" + userId.toString().substring(0, 8) + "@test");
-            ps.setObject(4, now);
-            ps.setObject(5, now);
-            ps.executeUpdate();
-            return null;
-        });
+        withSignedTenant(tenantId, () -> jdbc.update(
+                "INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
+                userId, tenantId, "fk-" + userId.toString().substring(0, 8) + "@test", now, now));
+        withSignedTenant(tenantId, () -> {
         jdbc.update("INSERT INTO workflow_definitions "
                 + "(id, tenant_id, definition_family_id, code, name, description, module, version, status, trigger_type, "
                 + "created_by, version_lock, created_at, updated_at) "
@@ -378,6 +345,7 @@ class WorkflowDatabaseForensicsTest {
                 "SELECT COUNT(*) FROM workflow_transition_audit WHERE workflow_instance_id = ?",
                 Integer.class, instanceId);
         assertThat(count).isEqualTo(1);
+        });
     }
 
     // ===== FLYWAY SCHEMA HISTORY NOT MANUALLY MANIPULATED =====

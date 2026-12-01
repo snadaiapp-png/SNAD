@@ -1,6 +1,7 @@
 package com.sanad.platform.hr.recruitment.infrastructure;
 
 import com.sanad.platform.hr.recruitment.application.HireApprovalWorkflowPort;
+import org.springframework.transaction.annotation.Transactional;
 import com.sanad.platform.workflow.application.WorkflowEntitlementGuard;
 import com.sanad.platform.workflow.application.WorkflowExecutionService;
 import com.sanad.platform.workflow.application.WorkflowGraphExecutionService;
@@ -77,6 +78,7 @@ public class WorkflowY2HireApprovalAdapter implements HireApprovalWorkflowPort {
     }
 
     @Override
+    @Transactional
     public UUID startHireApproval(UUID tenantId, UUID offerId, UUID submittedBy) {
         entitlementGuard.requireWorkflowEnabled(tenantId);
         WorkflowDefinition definition = findOrPublishDefinition(tenantId, submittedBy);
@@ -104,6 +106,7 @@ public class WorkflowY2HireApprovalAdapter implements HireApprovalWorkflowPort {
     }
 
     @Override
+    @Transactional
     public ApprovalSnapshot loadHireApprovalOutcome(UUID tenantId, UUID workflowInstanceId) {
         Optional<WorkflowInstance> instance = instanceRepository.findById(tenantId, workflowInstanceId);
         if (instance.isEmpty()) {
@@ -138,6 +141,7 @@ public class WorkflowY2HireApprovalAdapter implements HireApprovalWorkflowPort {
     }
 
     @Override
+    @Transactional
     public void cancelHireApproval(UUID tenantId, UUID workflowInstanceId, UUID actorUserId, String reason) {
         Optional<WorkflowInstance> instance = instanceRepository.findById(tenantId, workflowInstanceId);
         if (instance.isEmpty()) {

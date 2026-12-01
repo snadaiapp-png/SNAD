@@ -6,6 +6,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sanad.platform.crm.integration.domain.CrmEventOutboxPort;
 import com.sanad.platform.crm.integration.domain.CrmEventOutboxPort.CrmEventEnvelope;
 import com.sanad.platform.crm.integration.infrastructure.JdbcCrmEventOutboxAdapter;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -94,6 +97,14 @@ class JdbcCrmEventOutboxPostgresTest {
         transactions = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
         adapter = new JdbcCrmEventOutboxAdapter(jdbc, mapper);
+        // G1 signed-context contract (V20261124_1/_2): no Spring context runs
+        // here, so install the documented fixture signer (disposable fixture
+        // topology only) — the raw GUC write is untrusted and fails closed,
+        // so the fixtures bind the HMAC-signed tenant context instead.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
     }
 
     @BeforeEach
@@ -619,9 +630,13 @@ class JdbcCrmEventOutboxPostgresTest {
                 "corr-" + id, null, payload, availableAt, createdAt);
     }
 
+    // V20261124_1/V20261124_2: the signed binding replaces the raw GUC write.
+    // applyForCurrentTransaction runs the HMAC protocol on the CURRENT Spring
+    // transaction's own connection (slot -> mint -> SECURITY DEFINER bind).
+    // Every call site of this helper already runs inside a TransactionTemplate
+    // block, as the signed bind requires.
     private void setGuc(UUID t) {
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                new MapSqlParameterSource("t", t.toString()), String.class);
+        new TenantRlsTransactionContext(jdbc.getJdbcTemplate()).applyForCurrentTransaction(t);
     }
 
     private void ensureTenant(UUID id) {

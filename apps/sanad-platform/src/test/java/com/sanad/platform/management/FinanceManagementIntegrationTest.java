@@ -114,8 +114,7 @@ class FinanceManagementIntegrationTest {
         // owning tenant transaction-locally for this seed (covers both the
         // primary and the cross-tenant fixture). Not a bypass.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenant.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenant);
             jdbc.update("INSERT INTO finance_invoices (id,tenant_id,invoice_number,customer_type,issue_date,currency,subtotal,tax_amount,total_amount,paid_amount,status,version,created_at,updated_at) VALUES (?, ?, ?, 'MANUAL', CURRENT_DATE, 'SAR', ?, 0, ?, ?, ?, 0, ?, ?)",
                     id, tenant, number, new BigDecimal(total), new BigDecimal(total), new BigDecimal(paid), status, now, now);
         });
@@ -127,8 +126,7 @@ class FinanceManagementIntegrationTest {
         // V20261029_1: finance_payments is FORCE RLS fail-closed — same
         // transaction-local GUC binding as the invoice seed. Not a bypass.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO finance_payments (id,tenant_id,payment_number,payment_date,payment_method,amount,currency,invoice_id,status,version,created_at,updated_at) VALUES (?, ?, ?, CURRENT_DATE, 'CASH', ?, 'SAR', ?, ?, 0, ?, ?)",
                     UUID.randomUUID(), tenantId, number, new BigDecimal(amount), invoiceId, status, now, now);
         });

@@ -34,6 +34,7 @@ def main() -> None:
     require("github.event.pull_request.head.sha || github.sha" in workflow, "workflow must bind checkout to exact candidate SHA")
     require('test "$ACTUAL_SHA" = "$CANDIDATE_SHA"' in workflow, "workflow must verify exact checkout identity")
     require("Verify canonical G3 seed contract" in workflow, "runtime seed contract gate is required")
+    require('bash scripts/ci/prepare-maven-central.sh' in workflow, 'G3 must configure approved Maven mirrors before build and Flyway')
 
     require("INSERT INTO saas_plans" in seed, "G3 fixture must use canonical saas_plans table")
     require("INSERT INTO plans (" not in seed, "legacy/nonexistent plans table is forbidden")

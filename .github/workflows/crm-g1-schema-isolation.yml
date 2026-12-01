@@ -211,6 +211,10 @@ jobs:
           java-version: '21'
           cache: maven
 
+      - name: Prepare verified Maven Central transport with bounded 429 retry
+        shell: bash
+        run: bash scripts/ci/prepare-maven-central.sh
+
       - name: Build migration classpath
         working-directory: apps/sanad-platform
         run: mvn --batch-mode --no-transfer-progress -DskipTests -Dmaven.test.skip=true clean package

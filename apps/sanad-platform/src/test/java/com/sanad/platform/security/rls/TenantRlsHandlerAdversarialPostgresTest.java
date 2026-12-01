@@ -31,7 +31,7 @@ import org.springframework.security.core.context.SecurityContextHolder;
  * <p>Every adversarial SQL form is proven to terminate fail-closed in one of
  * exactly two ways:</p>
  * <ol>
- *   <li><b>Driver layer</b> — the handler throws {@code RLS_PRE_AUTH_UNCLASSIFIED}
+ *   <li><b>Driver layer</b> — the handler throws the documented strict-gate rejection ("Tenant RLS context missing for an in-transaction statement...")
  *       before the SQL reaches the engine; or</li>
  *   <li><b>Database layer</b> — the form evades the conservative Java classifier
  *       and the statement reaches the engine, where PostgreSQL FORCE RLS +
@@ -69,6 +69,14 @@ class TenantRlsHandlerAdversarialPostgresTest {
         }
         raw.setPassword(runtimePassword);
         rls = new TenantRlsDataSource(raw);
+        // V20261124_1/_2: fixture provisioning drives the REAL handler path with
+        // authenticated transactions, so the handler performs the HMAC-signed
+        // binding — install the documented fixture signer (disposable topology
+        // only; mirrors TenantRlsSecurityConfig on migration-fixture).
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
 
         // Catalog contract: the runtime identity must be non-bypass, and the
         // tenant tables must be FORCE-RLS protected before any probe runs.
@@ -158,7 +166,7 @@ class TenantRlsHandlerAdversarialPostgresTest {
      * JPA/Hibernate path): every data-modification form submitted through
      * {@code prepareStatement} inside an unclassified pre-auth transaction
      * must be rejected by the handler with an explicit, auditable
-     * {@code RLS_PRE_AUTH_UNCLASSIFIED} marker BEFORE the SQL reaches the
+     * the documented strict-gate rejection marker ("Tenant RLS context missing...") BEFORE the SQL reaches the
      * engine.
      */
     @Test
@@ -187,7 +195,7 @@ class TenantRlsHandlerAdversarialPostgresTest {
             assertThatThrownBy(() -> unclassifiedPreparedWrite(form[1]))
                     .as("driver must fail closed for prepared: " + form[0])
                     .isInstanceOf(SQLException.class)
-                    .hasMessageContaining("RLS_PRE_AUTH_UNCLASSIFIED");
+                    .hasMessageContaining("Tenant RLS context missing");
         }
     }
 
@@ -204,22 +212,32 @@ class TenantRlsHandlerAdversarialPostgresTest {
     @Order(2)
     void statementPathPreAuthWriteReachesEngineAndIsRejectedByRls() throws Exception {
         SecurityContextHolder.clearContext();
-        try (Connection c = rls.getConnection()) {
-            c.setAutoCommit(false);
-            try (Statement st = c.createStatement()) {
-                assertThatThrownBy(() -> st.execute(
-                        "INSERT INTO public.users (id, tenant_id, email, display_name, status, created_at, updated_at)"
-                        + " VALUES ('91919191-9191-4191-8191-919191919191','" + TENANT_B
-                        + "','ev12@example.test','EV12','ACTIVE',NOW(),NOW())"))
-                        .as("PostgreSQL FORCE RLS must reject the raw-Statement pre-auth write (42501)")
-                        .isInstanceOf(SQLException.class)
-                        .hasMessageContaining("row-level security")
-                        .extracting(e -> ((SQLException) e).getSQLState())
-                        .isEqualTo("42501");
-            } finally {
-                try { c.rollback(); } catch (SQLException ignored) { /* aborted txn */ }
+        // V20261124_1/_2 + G1-i: an UNCLASSIFIED context-less transaction is
+        // rejected at statement creation (Order 1 proves that layer). This probe
+        // exercises the SECOND defense layer — a classified pre-auth transaction
+        // whose statement reaches the engine, where PostgreSQL FORCE RLS rejects
+        // it (42501). Classification is explicit and code-visible; no signed
+        // binding is established and no RLS policy is bypassed.
+        TenantRlsPreAuthScope.run(() -> {
+            try (Connection c = rls.getConnection()) {
+                c.setAutoCommit(false);
+                try (Statement st = c.createStatement()) {
+                    assertThatThrownBy(() -> st.execute(
+                            "INSERT INTO public.users (id, tenant_id, email, display_name, status, created_at, updated_at)"
+                            + " VALUES ('91919191-9191-4191-8191-919191919191','" + TENANT_B
+                            + "','ev12@example.test','EV12','ACTIVE',NOW(),NOW())"))
+                            .as("PostgreSQL FORCE RLS must reject the raw-Statement pre-auth write (42501)")
+                            .isInstanceOf(SQLException.class)
+                            .hasMessageContaining("row-level security")
+                            .extracting(e -> ((SQLException) e).getSQLState())
+                            .isEqualTo("42501");
+                } finally {
+                    try { c.rollback(); } catch (SQLException ignored) { /* aborted txn */ }
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
             }
-        }
+        });
         assertThat(userCount("ev12@example.test")).isZero();
     }
 
@@ -244,23 +262,32 @@ class TenantRlsHandlerAdversarialPostgresTest {
     @Order(3)
     void multiStatementSmugglingEvadesClassifierButDatabaseRejects() throws Exception {
         SecurityContextHolder.clearContext();
-        try (Connection c = rls.getConnection()) {
-            c.setAutoCommit(false);
-            // The conservative classifier inspects the statement PREFIX:
-            // "SELECT ..." is classified as a read and passes the driver.
-            try (Statement st = c.createStatement()) {
-                assertThatThrownBy(() -> st.execute(
-                        "SELECT 1; INSERT INTO public.users (id, tenant_id, email, display_name, status, created_at, updated_at)"
-                        + " VALUES ('66666666-6666-4666-8666-666666666666','" + TENANT_B + "','ev6@example.test','EV','ACTIVE',NOW(),NOW())"))
-                        .as("PostgreSQL FORCE RLS must reject the smuggled INSERT (42501)")
-                        .isInstanceOf(SQLException.class)
-                        .hasMessageContaining("row-level security")
-                        .extracting(e -> ((SQLException) e).getSQLState())
-                        .isEqualTo("42501");
-            } finally {
-                try { c.rollback(); } catch (SQLException ignored) { /* aborted txn */ }
+        // Classified pre-auth transaction (see Order 2): the statement reaches
+        // the engine, where FORCE RLS rejects the smuggled INSERT.
+        TenantRlsPreAuthScope.run(() -> {
+            try (Connection c = rls.getConnection()) {
+                c.setAutoCommit(false);
+                // The conservative classifier inspects the statement PREFIX:
+                // "SELECT ..." is classified as a read and passes the driver.
+                try (Statement st = c.createStatement()) {
+                    assertThatThrownBy(() -> st.execute(
+                            "SELECT 1; INSERT INTO public.users (id, tenant_id, email, display_name, status, created_at, updated_at)"
+                            + " VALUES ('66666666-6666-4666-8666-666666666666','" + TENANT_B + "','ev6@example.test','EV','ACTIVE',NOW(),NOW())"))
+                            .as("PostgreSQL FORCE RLS must reject the smuggled INSERT (42501)")
+                            .isInstanceOf(SQLException.class)
+                            .hasMessageContaining("row-level security")
+                            .extracting(e -> ((SQLException) e).getSQLState())
+                            .isEqualTo("42501");
+                    try { c.rollback(); } catch (SQLException ignored) { /* aborted txn */ }
+                } catch (java.lang.RuntimeException rte) {
+                    try { c.rollback(); } catch (SQLException ignored) { /* aborted txn */ }
+                    throw rte;
+                }
+            } catch (Exception e) {
+                if (e instanceof RuntimeException rte) throw rte;
+                throw new RuntimeException(e);
             }
-        }
+        });
         // No row may exist afterwards.
         assertThat(userCount("ev6@example.test")).isZero();
     }
@@ -269,26 +296,31 @@ class TenantRlsHandlerAdversarialPostgresTest {
     @Order(4)
     void nestedBlockCommentEvasionReachesEngineAndIsRejectedByRls() throws Exception {
         SecurityContextHolder.clearContext();
-        try (Connection c = rls.getConnection()) {
-            c.setAutoCommit(false);
-            // PostgreSQL supports NESTED block comments; the Java strip regex
-            // is non-nested — the stripped prefix is " */ INSERT ..." which the
-            // classifier misreads. The engine parses the FULL nested comment
-            // and still executes the INSERT — under FORCE RLS with no GUC:
-            // 42501.
-            try (Statement st = c.createStatement()) {
-                assertThatThrownBy(() -> st.execute(
-                        "/* /* nested */ */ INSERT INTO public.users (id, tenant_id, email, display_name, status, created_at, updated_at)"
-                        + " VALUES ('77777777-7777-4777-8777-777777777777','" + TENANT_B + "','ev7@example.test','EV','ACTIVE',NOW(),NOW())"))
-                        .as("PostgreSQL FORCE RLS must reject the comment-obfuscated INSERT (42501)")
-                        .isInstanceOf(SQLException.class)
-                        .hasMessageContaining("row-level security")
-                        .extracting(e -> ((SQLException) e).getSQLState())
-                        .isEqualTo("42501");
-            } finally {
-                try { c.rollback(); } catch (SQLException ignored) { /* aborted txn */ }
+        // Classified pre-auth transaction (see Order 2): the engine parses the
+        // FULL nested comment and still executes the INSERT — under FORCE RLS
+        // with no signed context: 42501.
+        TenantRlsPreAuthScope.run(() -> {
+            try (Connection c = rls.getConnection()) {
+                c.setAutoCommit(false);
+                // PostgreSQL supports NESTED block comments; the Java strip regex
+                // is non-nested — the stripped prefix is " */ INSERT ..." which the
+                // classifier misreads. The engine parses the FULL nested comment
+                // and still executes the INSERT — under FORCE RLS with no GUC:
+                // 42501.
+                try (Statement st = c.createStatement()) {
+                    assertThatThrownBy(() -> st.execute(
+                            "/* /* nested */ */ INSERT INTO public.users (id, tenant_id, email, display_name, status, created_at, updated_at)"
+                            + " VALUES ('77777777-7777-4777-8777-777777777777','" + TENANT_B + "','ev7@example.test','EV','ACTIVE',NOW(),NOW())"))
+                            .as("PostgreSQL FORCE RLS must reject the comment-obfuscated INSERT (42501)")
+                            .isInstanceOf(SQLException.class)
+                            .hasMessageContaining("row-level security")
+                            .extracting(e -> ((SQLException) e).getSQLState())
+                            .isEqualTo("42501");
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
             }
-        }
+        });
         assertThat(userCount("ev7@example.test")).isZero();
     }
 
@@ -296,19 +328,28 @@ class TenantRlsHandlerAdversarialPostgresTest {
     @Order(5)
     void parseMissFormsFailClosedAtTheDatabase() throws Exception {
         SecurityContextHolder.clearContext();
-        try (Connection c = rls.getConnection()) {
-            c.setAutoCommit(false);
-            // "UPDATE ONLY <table>" — the classifier's target-table regex
-            // captures the ONLY keyword, so the catalog probe misses and the
-            // statement passes the driver. PostgreSQL executes it under FORCE
-            // RLS: zero rows match without a tenant GUC → 0 rows updated.
-            try (Statement st = c.createStatement()) {
-                int updated = st.executeUpdate(
-                        "UPDATE ONLY public.users SET display_name = 'EV-PARSE-MISS'");
-                assertThat(updated).as("unscoped UPDATE ONLY must match 0 rows (FORCE RLS)").isZero();
-                c.rollback();
+        // Classified pre-auth transaction (see Order 2): the statement reaches
+        // the engine; FORCE RLS with no signed context matches 0 rows.
+        TenantRlsPreAuthScope.run(() -> {
+            try (Connection c = rls.getConnection()) {
+                c.setAutoCommit(false);
+                // "UPDATE ONLY <table>" — the classifier's target-table regex
+                // captures the ONLY keyword, so the catalog probe misses and the
+                // statement passes the driver. PostgreSQL executes it under FORCE
+                // RLS: zero rows match without a tenant GUC → 0 rows updated.
+                try (Statement st = c.createStatement()) {
+                    int updated = st.executeUpdate(
+                            "UPDATE ONLY public.users SET display_name = 'EV-PARSE-MISS'");
+                    assertThat(updated).as("unscoped UPDATE ONLY must match 0 rows (FORCE RLS)").isZero();
+                    c.rollback();
+                } catch (SQLException e) {
+                    try { c.rollback(); } catch (SQLException ignored) { /* aborted txn */ }
+                    throw new RuntimeException(e);
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
             }
-        }
+        });
     }
 
     @Test
@@ -474,13 +515,13 @@ class TenantRlsHandlerAdversarialPostgresTest {
         SecurityContextHolder.clearContext();
         try (Connection c = rls.getConnection()) {
             c.setAutoCommit(false);
-            // Bootstrap / tenant-resolver login / system worker classify the
-            // transaction by applying the trusted GUC first
-            // (TenantRlsTransactionContext contract). The handler stays
-            // hands-off and the write proceeds within the trusted scope.
-            try (Statement st = c.createStatement()) {
-                st.execute("SET LOCAL app.tenant_id = '" + TENANT_B + "'");
-            }
+            // Bootstrap / tenant-resolver login / system workers classify the
+            // transaction by completing the HMAC-SIGNED binding protocol first
+            // (TenantRlsTransactionContext / TenantSignedConnectionBinder
+            // contract — the raw GUC is untrusted after V20261124_2). The
+            // handler stays hands-off and the write proceeds within the
+            // DB-verified trusted scope.
+            TenantSignedConnectionBinder.bind(c, TENANT_B);
             try (PreparedStatement ps = c.prepareStatement(
                     "INSERT INTO public.users (id, tenant_id, email, display_name, status, created_at, updated_at)"
                     + " VALUES (?, ?, 'ev11@example.test', 'EV11', 'ACTIVE', NOW(), NOW())")) {
@@ -490,6 +531,8 @@ class TenantRlsHandlerAdversarialPostgresTest {
             }
             assertThat(countUsersInTxn(c)).isEqualTo(2); // fixture + probe
             c.rollback();
+        } finally {
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
         assertThat(userCount("ev11@example.test")).isZero();
     }
@@ -503,21 +546,30 @@ class TenantRlsHandlerAdversarialPostgresTest {
             ca.setAutoCommit(false);
             cb.setAutoCommit(false);
             setSecurityContext(TENANT_A);
-            ca.prepareStatement("SELECT 1").close(); // handler applies A
-            try (Statement st = cb.createStatement()) {
-                st.execute("SET LOCAL app.tenant_id = '" + TENANT_B + "'"); // classified worker scope
-            }
-            int aSees = countUsersInTxn(ca);
-            int bSees = countUsersInTxn(cb);
-            assertThat(aSees).as("session A must see only its own row").isEqualTo(1);
-            assertThat(bSees).as("session B must see only its own row").isEqualTo(1);
-            // Deferred flush visibility: a row committed by B while A's txn
-            // is open must never appear in A's snapshot (READ COMMITTED,
-            // statement-level snapshots).
-            cb.commit();
-            int aSeesAfterBCommit = countUsersInTxn(ca);
-            assertThat(aSeesAfterBCommit).as("A must still see only its own row after B commits").isEqualTo(1);
-            ca.rollback();
+            ca.prepareStatement("SELECT 1").close(); // handler applies A (signed)
+            // Classified worker scope for session B: the HMAC-signed binding
+            // protocol runs ON THE CONNECTION (marker-free — the thread-scoped
+            // marker cannot represent two concurrent scopes on one thread), so
+            // the gate passes via the explicit pre-auth classification while
+            // every statement on cb executes under B's DB-verified signed scope.
+            TenantRlsPreAuthScope.run(() -> {
+                try {
+                    com.sanad.platform.test.TenantGucDataSource.bindSignedContext(cb, TENANT_B);
+                    int aSees = countUsersInTxn(ca);
+                    int bSees = countUsersInTxn(cb);
+                    assertThat(aSees).as("session A must see only its own row").isEqualTo(1);
+                    assertThat(bSees).as("session B must see only its own row").isEqualTo(1);
+                    // Deferred flush visibility: a row committed by B while A's txn
+                    // is open must never appear in A's snapshot (READ COMMITTED,
+                    // statement-level snapshots).
+                    cb.commit();
+                    int aSeesAfterBCommit = countUsersInTxn(ca);
+                    assertThat(aSeesAfterBCommit).as("A must still see only its own row after B commits").isEqualTo(1);
+                    ca.rollback();
+                } catch (SQLException e) {
+                    throw new RuntimeException(e);
+                }
+            });
         } finally {
             SecurityContextHolder.clearContext();
         }
@@ -527,13 +579,19 @@ class TenantRlsHandlerAdversarialPostgresTest {
     @Order(15)
     void tenantContextIsRestoredDeterministicallyAcrossBoundaries() throws Exception {
         SecurityContextHolder.clearContext();
-        // 1. pre-auth boundary: no GUC, no rows.
-        try (Connection c = rls.getConnection()) {
-            c.setAutoCommit(false);
-            assertThat(countUsersInTxn(c))
-                    .as("pre-auth transaction must reveal no tenant rows").isZero();
-            c.rollback();
-        }
+        // 1. pre-auth boundary: explicitly classified with NO signed binding —
+        // the FORCE-RLS policies fail closed and reveal no tenant rows (the
+        // unclassified in-transaction rejection itself is proven at Order 1).
+        TenantRlsPreAuthScope.run(() -> {
+            try (Connection c = rls.getConnection()) {
+                c.setAutoCommit(false);
+                assertThat(countUsersInTxn(c))
+                        .as("pre-auth transaction must reveal no tenant rows").isZero();
+                c.rollback();
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        });
         // 2. authenticated as A: exactly A's row.
         setSecurityContext(TENANT_A);
         try (Connection c = rls.getConnection()) {
@@ -571,22 +629,23 @@ class TenantRlsHandlerAdversarialPostgresTest {
     }
 
     private int userCount(String email) throws Exception {
-        // Directory-level check through the RAW connection: users rows carry
-        // no tenant data beyond their own scope; the count probe itself is a
-        // whole-table read permitted to the CI-contract owner. In the
-        // separated topology the same proof runs via the psql battery.
+        // Directory-level check under the signed TENANT_B scope: a committed
+        // probe row would be visible here, so a zero count is a real fail-closed
+        // proof, not a vacuous one (the raw GUC is untrusted after V20261124_2).
         SecurityContextHolder.clearContext();
         try (Connection c = rls.getConnection()) {
             c.setAutoCommit(false);
-            try (Statement st = c.createStatement()) {
-                st.execute("SET LOCAL app.tenant_id = '" + TENANT_B + "'");
-                try (ResultSet rs = st.executeQuery(
-                        "SELECT count(*) FROM public.users WHERE email = '" + email + "'")) {
-                    rs.next();
-                    c.rollback();
-                    return rs.getInt(1);
-                }
+            TenantSignedConnectionBinder.bind(c, TENANT_B);
+            try (Statement st = c.createStatement();
+                 ResultSet rs = st.executeQuery(
+                         "SELECT count(*) FROM public.users WHERE email = '" + email + "'")) {
+                rs.next();
+                int count = rs.getInt(1);
+                c.rollback();
+                return count;
             }
+        } finally {
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 

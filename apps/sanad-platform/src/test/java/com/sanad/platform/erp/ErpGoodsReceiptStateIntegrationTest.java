@@ -303,7 +303,7 @@ class ErpGoodsReceiptStateIntegrationTest {
         // rows — run it in a transaction-local GUC scope (fail-closed
         // predicate unchanged, not a bypass).
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("UPDATE erp_purchase_orders SET status = ?, updated_at = ?, version = version + 1 "
                             + "WHERE tenant_id = ? AND id = ?",
                     newStatus, Timestamp.from(Instant.now()), tenantId, poId);

@@ -48,6 +48,8 @@ class WorkflowGraphPersistenceTest {
     @BeforeEach
     void setUp() {
         tenantId = UUID.randomUUID();
+        // Explicit signed scope for the test-managed transaction (no raw GUC).
+        WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
         userId = UUID.randomUUID();
         definitionId = UUID.randomUUID();
         stepFrom = UUID.randomUUID();
@@ -57,7 +59,7 @@ class WorkflowGraphPersistenceTest {
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                         + "VALUES (?, 'Workflow Graph Test', ?, 'ACTIVE', ?, ?)",
                 tenantId, "wf-graph-" + tenantId.toString().substring(0, 8), now, now);
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
+        // Signed fixture scope was bound before any tenant-data SQL.
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                         + "VALUES (?, ?, ?, 'Workflow Graph User', 'ACTIVE', 'dummy', ?, ?)",
                 userId, tenantId, "wf-graph-" + userId.toString().substring(0, 8) + "@test", now, now);

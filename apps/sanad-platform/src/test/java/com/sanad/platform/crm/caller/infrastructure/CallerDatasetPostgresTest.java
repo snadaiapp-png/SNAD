@@ -134,7 +134,7 @@ class CallerDatasetPostgresTest {
         // join with the tenant for the WHERE clause — wrap in tenant transaction
         // for safety so the GUC matches the row's tenant_id.
         transactions.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenant.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenant);
             jdbc.update("UPDATE crm_communication_methods SET status='ARCHIVED', updated_at=? " +
                             "WHERE id=? AND tenant_id=?", java.sql.Timestamp.from(Instant.now().plusSeconds(5)),
                     methodId, tenant);
@@ -252,7 +252,7 @@ class CallerDatasetPostgresTest {
      */
     private <T> T inTenantTransaction(UUID tenantId, Supplier<T> action) {
         return transactions.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             return action.get();
         });
     }
@@ -274,7 +274,7 @@ class CallerDatasetPostgresTest {
         UUID id = UUID.randomUUID();
         Instant now = Instant.now();
         transactions.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO crm_contacts (id,tenant_id,version,account_id,given_name,family_name,display_name," +
                             "normalized_name,preferred_locale,time_zone,lifecycle_status,owner_user_id,consent_summary," +
                             "created_by,updated_by,created_at,updated_at) " +

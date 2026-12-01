@@ -70,12 +70,12 @@ class WorkflowParallelEndToEndTest {
         tenantId = UUID.randomUUID();
         userId = UUID.randomUUID();
         var now = Timestamp.from(Instant.now());
+
+        tx.executeWithoutResult(txStatus -> {
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) VALUES (?,?,?,?,?,?)",
                 tenantId, "T14E2E", "t14e2e-" + tenantId.toString().substring(0, 8), "ACTIVE", now, now);
-        tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
             // public.users is FORCE RLS (V20261011_3). The tenant GUC and user insert
             // must use this same transaction-bound connection, including for tests that
             // disable the test-managed transaction. The outer transaction already set
@@ -110,8 +110,7 @@ class WorkflowParallelEndToEndTest {
         // FORCE RLS (V20261029_1): the sweep runs inside the tenant scope —
         // unscoped DELETEs are denied (0 rows) and leave FK-anchored rows.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
             jdbc.update("DELETE FROM workflow_branch_tokens WHERE tenant_id = ?", tenantId);
             jdbc.update("DELETE FROM workflow_step_instances WHERE tenant_id = ?", tenantId);
             jdbc.update("DELETE FROM workflow_instances WHERE tenant_id = ?", tenantId);
@@ -126,9 +125,7 @@ class WorkflowParallelEndToEndTest {
         // tenant context on the same connection. Same root cause as setUp(); the
         // NOT_SUPPORTED test method leaves no tx context for cleanup either.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
             jdbc.update("DELETE FROM users WHERE tenant_id = ?", tenantId);
         });
         jdbc.update("DELETE FROM tenants WHERE id = ?", tenantId);
@@ -256,8 +253,7 @@ class WorkflowParallelEndToEndTest {
                 CountDownLatch ready = new CountDownLatch(1);
                 var grant = (java.util.function.Supplier<Boolean>) () ->
                         tx.execute(status -> {
-                            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                                    String.class, tenantId.toString());
+                            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
                             return graph.grantJoinIfComplete(tenantId, instanceId, joinInstanceId, joinId(), 2, "branch_b");
                         });
                 Future<Boolean> f1 = pool.submit(() -> { ready.await(); return grant.get(); });
@@ -267,8 +263,7 @@ class WorkflowParallelEndToEndTest {
                 boolean w2 = f2.get(30, TimeUnit.SECONDS);
                 int winners = (w1 ? 1 : 0) + (w2 ? 1 : 0);
                 Integer completed = tx.execute(status -> {
-                    jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                            String.class, tenantId.toString());
+                    WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
                     return jdbc.queryForObject(
                         "SELECT COUNT(*) FROM workflow_branch_tokens WHERE tenant_id=? AND workflow_instance_id=? AND status='COMPLETED'",
                         Integer.class, tenantId, instanceId);
@@ -374,8 +369,7 @@ class WorkflowParallelEndToEndTest {
         // FORCE RLS (V20261029_1): joins the ambient test transaction when one
         // exists; under NOT_SUPPORTED it opens its own tenant-scoped tx.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
             jdbc.update("""
                 INSERT INTO workflow_instances (id, tenant_id, workflow_definition_id, workflow_version,
                     business_entity_type, business_entity_id, status, current_step_key, started_by, started_at,
@@ -395,8 +389,7 @@ class WorkflowParallelEndToEndTest {
     /** Tenant-scoped graph advance for no-ambient-tx (NOT_SUPPORTED) paths. */
     private void scopedAdvance(UUID tenant, UUID instance, String action, UUID actor) {
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenant.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenant);
             graph.advance(tenant, instance, action, actor);
         });
     }
@@ -428,8 +421,7 @@ class WorkflowParallelEndToEndTest {
     private int joinAttempts() {
         // FORCE RLS (V20261029_1): scoped read (joins ambient tx when present).
         return tx.execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
             Integer n = jdbc.queryForObject(
                 "SELECT attempt_count FROM workflow_step_instances WHERE tenant_id=? AND workflow_instance_id=? AND step_key='join'",
                 Integer.class, tenantId, instanceId);
@@ -439,8 +431,7 @@ class WorkflowParallelEndToEndTest {
 
     private UUID joinInstanceId() {
         return tx.execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
             return jdbc.queryForObject(
                 "SELECT id FROM workflow_step_instances WHERE tenant_id=? AND workflow_instance_id=? AND step_key='join'",
                 UUID.class, tenantId, instanceId);
@@ -454,8 +445,7 @@ class WorkflowParallelEndToEndTest {
     private void cleanupTenantData() {
         // FORCE RLS (V20261029_1): sweep inside the owning tenant's scope.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
             jdbc.update("DELETE FROM workflow_branch_tokens WHERE tenant_id=?", tenantId);
             jdbc.update("DELETE FROM workflow_step_instances WHERE tenant_id=?", tenantId);
             jdbc.update("DELETE FROM workflow_instances WHERE tenant_id=?", tenantId);

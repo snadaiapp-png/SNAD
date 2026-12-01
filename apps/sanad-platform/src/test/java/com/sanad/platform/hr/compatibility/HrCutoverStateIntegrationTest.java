@@ -209,19 +209,27 @@ class HrCutoverStateIntegrationTest {
     }
 
     private String stateOf(UUID tenantId) {
-        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
-             Statement st = c.createStatement()) {
-            // Session-scoped binding (same pattern as executeAsTenant):
-            // set_config(..., is_local => true) evaporates in autocommit
-            // mode, so RLS would hide the row and the lookup would
-            // fall back to LEGACY regardless of the real state.
-            st.execute("SET app.tenant_id = '" + tenantId + "'");
-            try (PreparedStatement q = c.prepareStatement(
-                    "SELECT state FROM hr_migration_tenant_state WHERE tenant_id = ?")) {
-                q.setObject(1, tenantId);
-                try (ResultSet rs = q.executeQuery()) {
-                    return rs.next() ? rs.getString(1) : "LEGACY";
+        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
+            // Signed-bound read (V20261124_1/_2): hr_migration_tenant_state is
+            // tenant-scoped under FORCE RLS, so the state lookup runs inside
+            // ONE signed-bound explicit transaction (the raw session GUC the
+            // old fixture relied on is rejected fail-closed).
+            c.setAutoCommit(false);
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(c, tenantId);
+            try {
+                String state;
+                try (PreparedStatement q = c.prepareStatement(
+                        "SELECT state FROM hr_migration_tenant_state WHERE tenant_id = ?")) {
+                    q.setObject(1, tenantId);
+                    try (ResultSet rs = q.executeQuery()) {
+                        state = rs.next() ? rs.getString(1) : "LEGACY";
+                    }
                 }
+                c.commit();
+                return state;
+            } catch (Exception failure) {
+                c.rollback();
+                throw failure;
             }
         } catch (Exception e) {
             throw new IllegalStateException("state lookup failed: " + e.getMessage(), e);
@@ -292,29 +300,50 @@ class HrCutoverStateIntegrationTest {
         void bind(PreparedStatement ps) throws Exception;
     }
 
+    /**
+     * Signed-bound seed/mutation transaction (V20261124_1/_2 contract): the
+     * raw session GUC ({@code SET app.tenant_id}) is rejected by the enforced
+     * FORCE-RLS policies, so tenant-data statements run inside ONE explicit
+     * transaction carrying the HMAC-signed binding protocol.
+     */
     private static void executeAsTenant(UUID tenantId, String sql, SqlBinder binder) {
         try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
-            try (Statement st = c.createStatement()) {
-                st.execute("SET app.tenant_id = '" + tenantId + "'");
-            }
-            try (PreparedStatement ps = c.prepareStatement(sql)) {
-                binder.bind(ps);
-                ps.executeUpdate();
+            c.setAutoCommit(false);
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(c, tenantId);
+            try {
+                try (PreparedStatement ps = c.prepareStatement(sql)) {
+                    binder.bind(ps);
+                    ps.executeUpdate();
+                }
+                c.commit();
+            } catch (Exception failure) {
+                c.rollback();
+                throw failure;
             }
         } catch (Exception e) {
             throw new IllegalStateException("Seed failed: " + e.getMessage(), e);
         }
     }
 
-    /** For statements that RETURN a result (e.g. hr_reconcile_tenant). */
+    /**
+     * Signed-bound variant for statements that RETURN a result (e.g.
+     * {@code hr_reconcile_tenant}): same HMAC-signed explicit transaction as
+     * {@link #executeAsTenant}, with the function call inside the bound
+     * transaction so its tenant-scoped reads/writes are authorized.
+     */
     private static void executeResultingAsTenant(UUID tenantId, String sql, SqlBinder binder) {
         try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
-            try (Statement st = c.createStatement()) {
-                st.execute("SET app.tenant_id = '" + tenantId + "'");
-            }
-            try (PreparedStatement ps = c.prepareStatement(sql)) {
-                binder.bind(ps);
-                ps.execute();
+            c.setAutoCommit(false);
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(c, tenantId);
+            try {
+                try (PreparedStatement ps = c.prepareStatement(sql)) {
+                    binder.bind(ps);
+                    ps.execute();
+                }
+                c.commit();
+            } catch (Exception failure) {
+                c.rollback();
+                throw failure;
             }
         } catch (Exception e) {
             throw new IllegalStateException("Execution failed: " + e.getMessage(), e);

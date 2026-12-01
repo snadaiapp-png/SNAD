@@ -1,6 +1,7 @@
 package com.sanad.platform.workflow;
 
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.TestIsolation;
 import com.sanad.platform.workflow.api.WorkflowController;
 import org.junit.jupiter.api.Test;
@@ -50,6 +51,8 @@ class WorkflowApiContractTest {
 
     @Autowired private MockMvc mockMvc;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private org.springframework.transaction.PlatformTransactionManager transactionManager;
+    @Autowired private TenantRlsTransactionContext signedTenantContext;
 
     private UUID tenantId;
     private UUID userId;
@@ -59,12 +62,15 @@ class WorkflowApiContractTest {
         TestIsolation.truncateAll("workflow_transition_audit", "workflow_approval_requests", "workflow_step_instances", "workflow_instances", "workflow_steps", "workflow_definitions");
         tenantId = UUID.randomUUID();
         userId = UUID.randomUUID();
+        com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenantId, userId);
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                .executeWithoutResult(tx -> {
+        signedTenantContext.applyForCurrentTransaction(tenantId);
         var now = java.sql.Timestamp.from(java.time.Instant.now());
 
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                 + "VALUES (?, 'Test', ?, 'ACTIVE', ?, ?)",
                 tenantId, "ct-" + tenantId.toString().substring(0, 8), now, now);
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', false)");
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                 + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
                 userId, tenantId, "ct-" + userId.toString().substring(0, 8) + "@test", now, now);
@@ -78,6 +84,7 @@ class WorkflowApiContractTest {
             jdbc.update("INSERT INTO role_capabilities (id,tenant_id,role_id,capability_id,created_at) "
                     + "VALUES (?, ?, ?, ?, ?)", UUID.randomUUID(), tenantId, roleId, cap.get("id"), now);
         }
+                });
     }
 
 
@@ -111,6 +118,7 @@ class WorkflowApiContractTest {
 
 
     private void grantSourceModuleEntitlement(String moduleCode) {
+        withSignedTenant(() -> {
         UUID planId = jdbc.queryForObject(
                 "SELECT plan_id FROM tenant_subscriptions WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 1",
                 UUID.class, tenantId);
@@ -120,6 +128,20 @@ class WorkflowApiContractTest {
                 SELECT ?, ?, id, true, NULL, NOW(), NOW()
                 FROM modules WHERE code = ?
                 """, UUID.randomUUID(), planId, moduleCode);
+        });
+    }
+
+    private void withSignedTenant(Runnable body) {
+        new org.springframework.transaction.support.TransactionTemplate(transactionManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    body.run();
+                });
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void clearFixtureIdentity() {
+        com.sanad.platform.crm.test.RlsTestSupport.clearSecurityContext();
     }
 
     private Authentication auth() {
@@ -318,6 +340,7 @@ class WorkflowApiContractTest {
         UUID endId = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
 
+        withSignedTenant(() -> {
         jdbc.update("""
                 INSERT INTO workflow_definitions (
                     id, tenant_id, definition_family_id, code, name, module, version, status,
@@ -350,6 +373,8 @@ class WorkflowApiContractTest {
                 """,
                 UUID.randomUUID(), tenantId, definitionId, startId, notifyId, now, now,
                 UUID.randomUUID(), tenantId, definitionId, notifyId, endId, now, now);
+
+        });
 
         mockMvc.perform(post("/api/v1/workflows/instances")
                         .with(authentication(auth()))

@@ -10,6 +10,10 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 
 import io.micrometer.core.instrument.MeterRegistry;
 
@@ -52,6 +56,8 @@ public class WorkflowSlaScheduler {
     private final WorkflowMonitoringService monitoringService;
     private final WorkflowSlaEscalationService escalationService;
     private final JdbcTemplate jdbc;
+    private final PlatformTransactionManager transactionManager;
+    private final TenantRlsTransactionContext tenantContext;
     private final boolean schedulerEnabled;
     private final long schedulingIntervalSeconds;
 
@@ -68,12 +74,16 @@ public class WorkflowSlaScheduler {
             WorkflowMonitoringService monitoringService,
             WorkflowSlaEscalationService escalationService,
             JdbcTemplate jdbc,
+            PlatformTransactionManager transactionManager,
+            TenantRlsTransactionContext tenantContext,
             @Value("${scheduling.enabled:false}") boolean schedulerEnabled,
             @Value("${sanad.workflow.sla.interval-ms:300000}") long schedulingIntervalMs,
             MeterRegistry meterRegistry) {
         this.monitoringService = monitoringService;
         this.escalationService = escalationService;
         this.jdbc = jdbc;
+        this.transactionManager = transactionManager;
+        this.tenantContext = tenantContext;
         this.schedulerEnabled = schedulerEnabled;
         this.schedulingIntervalSeconds = Math.max(1, (schedulingIntervalMs + 999) / 1000);
         this.tickCounter = meterRegistry.counter("workflow_scheduler_ticks_total");
@@ -124,9 +134,22 @@ public class WorkflowSlaScheduler {
             return new SlaCheckResult(0, 0, 0, 0, System.currentTimeMillis() - startedAt);
         }
 
+        // A self-call to @Transactional checkTenant() does NOT traverse a
+        // Spring proxy. Open a real REQUIRES_NEW transaction explicitly and
+        // attach the HMAC-verified tenant scope before any tenant-data SQL.
+        // The selected tenant comes exclusively from this trusted scheduler's
+        // bounded database enumeration, never from an HTTP caller.
+        TransactionTemplate tenantTransaction = new TransactionTemplate(transactionManager);
+        tenantTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         for (UUID tenantId : tenantIds) {
             try {
-                int breaches = checkTenant(tenantId);
+                Integer breaches = tenantTransaction.execute(status -> {
+                    tenantContext.applyForCurrentTransaction(tenantId);
+                    return checkTenant(tenantId);
+                });
+                if (breaches == null) {
+                    throw new IllegalStateException("SLA tenant transaction returned no breach count");
+                }
                 totalBreaches += breaches;
                 tenantsProcessed++;
             } catch (Exception e) {

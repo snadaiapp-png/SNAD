@@ -101,13 +101,9 @@ class OrganizationApiIntegrationTest {
                 TenantStatus.ACTIVE);
         Tenant saved = tenantRepository.save(tenant);
         this.tenantId = saved.getId();
-        // V20261029_1: organizations is FORCE RLS and this suite drives the API
-        // without an authenticated principal (SecurityPermitAllTestConfig), so
-        // the TenantRlsConnectionHandler has no context to read. Scope the test
-        // transaction to the fixture tenant directly — every API call in the
-        // test joins this transaction and inherits the GUC.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantId.toString());
+        // Signed tenant fixture: PostgreSQL refuses raw app.tenant_id
+        // after V20261124_2. Bind on the same Spring transaction as MockMvc.
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
     }
 
     // ============================================================

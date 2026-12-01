@@ -13,7 +13,7 @@ AS $$
 DECLARE
     v_caller_tenant TEXT;
 BEGIN
-    v_caller_tenant := NULLIF(BTRIM(current_setting('app.tenant_id', true)), '');
+    v_caller_tenant := NULLIF(BTRIM((SELECT public.app_tenant_ctx_text())), '');
 
     IF v_caller_tenant IS NULL OR v_caller_tenant <> p_tenant_id::text THEN
         RAISE EXCEPTION 'HR migration tenant scope denied: caller tenant %, requested tenant %',

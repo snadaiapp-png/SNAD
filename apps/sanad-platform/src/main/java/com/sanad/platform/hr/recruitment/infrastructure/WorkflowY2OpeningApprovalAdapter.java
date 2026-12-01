@@ -1,6 +1,7 @@
 package com.sanad.platform.hr.recruitment.infrastructure;
 
 import com.sanad.platform.hr.recruitment.application.OpeningApprovalWorkflowPort;
+import org.springframework.transaction.annotation.Transactional;
 import com.sanad.platform.workflow.application.WorkflowEntitlementGuard;
 import com.sanad.platform.workflow.application.WorkflowExecutionService;
 import com.sanad.platform.workflow.application.WorkflowGraphExecutionService;
@@ -69,6 +70,7 @@ public class WorkflowY2OpeningApprovalAdapter implements OpeningApprovalWorkflow
     }
 
     @Override
+    @Transactional
     public UUID startOpeningApproval(UUID tenantId, UUID openingId, UUID submittedBy) {
         entitlementGuard.requireWorkflowEnabled(tenantId);
         WorkflowDefinition definition = findOrPublishDefinition(tenantId, submittedBy);
@@ -96,6 +98,7 @@ public class WorkflowY2OpeningApprovalAdapter implements OpeningApprovalWorkflow
     }
 
     @Override
+    @Transactional
     public ApprovalSnapshot loadOpeningApprovalOutcome(UUID tenantId, UUID workflowInstanceId) {
         Optional<WorkflowInstance> instance = instanceRepository.findById(tenantId, workflowInstanceId);
         if (instance.isEmpty()) {
@@ -119,6 +122,7 @@ public class WorkflowY2OpeningApprovalAdapter implements OpeningApprovalWorkflow
     }
 
     @Override
+    @Transactional
     public void cancelOpeningApproval(UUID tenantId, UUID workflowInstanceId, UUID actorUserId, String reason) {
         Optional<WorkflowInstance> instance = instanceRepository.findById(tenantId, workflowInstanceId);
         if (instance.isEmpty()) {

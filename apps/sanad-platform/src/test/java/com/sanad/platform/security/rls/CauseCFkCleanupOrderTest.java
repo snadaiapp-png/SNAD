@@ -1,5 +1,6 @@
 package com.sanad.platform.security.rls;
 
+import com.sanad.platform.crm.test.RlsTestSupport;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -86,8 +87,7 @@ class CauseCFkCleanupOrderTest {
                     "cause-c-" + tenantId.toString().substring(0, 8),
                     Timestamp.from(now), Timestamp.from(now));
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
@@ -97,10 +97,9 @@ class CauseCFkCleanupOrderTest {
                         Timestamp.from(now), Timestamp.from(now));
             });
             // Insert refresh_token referencing the user (RLS may or may not apply to
-            // refresh_tokens — set GUC regardless to be safe)
+            // refresh_tokens — bind the signed tenant scope regardless to be safe)
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update(
                         "INSERT INTO refresh_tokens (id, tenant_id, user_id, token_hash, "
                                 + "status, expires_at, created_at) "
@@ -114,8 +113,7 @@ class CauseCFkCleanupOrderTest {
             // Attempt DELETE FROM users FIRST (wrong order) — must fail with FK violation
             assertThatThrownBy(() -> {
                 tx.executeWithoutResult(s -> {
-                    jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                            String.class, tenantId.toString());
+                    RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                     jdbc.update("DELETE FROM users WHERE id = ?", userId);
                 });
             })
@@ -125,8 +123,7 @@ class CauseCFkCleanupOrderTest {
         } finally {
             // Cleanup: correct order — refresh_tokens FIRST, then users
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update("DELETE FROM refresh_tokens WHERE id = ?", refreshTokenId);
                 jdbc.update("DELETE FROM users WHERE id = ?", userId);
             });
@@ -157,8 +154,7 @@ class CauseCFkCleanupOrderTest {
                     "cause-c3-" + tenantId.toString().substring(0, 8),
                     Timestamp.from(now), Timestamp.from(now));
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
@@ -176,10 +172,10 @@ class CauseCFkCleanupOrderTest {
                         Timestamp.from(now));
             });
 
-            // Correct order: refresh_tokens FIRST, then users (both in same tx with GUC set)
+            // Correct order: refresh_tokens FIRST, then users (both in the same tx
+            // under the signed tenant scope)
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update("DELETE FROM refresh_tokens WHERE id = ?", refreshTokenId);
                 jdbc.update("DELETE FROM users WHERE id = ?", userId);
             });
@@ -194,8 +190,7 @@ class CauseCFkCleanupOrderTest {
         } finally {
             // Final cleanup (in case the test left rows behind)
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update("DELETE FROM refresh_tokens WHERE id = ?", refreshTokenId);
                 jdbc.update("DELETE FROM users WHERE id = ?", userId);
             });

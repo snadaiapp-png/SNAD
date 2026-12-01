@@ -3,6 +3,7 @@ package com.sanad.platform.access;
 import com.sanad.platform.access.capability.*;
 import com.sanad.platform.access.grant.*;
 import com.sanad.platform.access.role.*;
+import com.sanad.platform.crm.test.RlsTestSupport;
 import com.sanad.platform.organization.domain.Organization;
 import com.sanad.platform.organization.domain.OrganizationStatus;
 import com.sanad.platform.organization.repository.OrganizationRepository;
@@ -18,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -73,16 +75,17 @@ class AccessPersistenceIntegrationTest {
         tenantA = saveTenant("Access A");
         tenantB = saveTenant("Access B");
         // V20261029_1: organizations / roles / role_capabilities /
-        // user_role_assignments are FORCE RLS. Seed via raw JDBC with an inline
-        // set_config per seed (the established seedUserRaw pattern) — repository
-        // saves would desync TenantRlsConnectionHandler's per-transaction
-        // bookkeeping after an external set_config flips the GUC mid-transaction.
+        // user_role_assignments are FORCE RLS. Seed via raw JDBC with the
+        // HMAC-signed binding per seed (the established seedUserRaw pattern) —
+        // repository saves would desync TenantRlsConnectionHandler's
+        // per-transaction bookkeeping after a mid-transaction re-scope.
         organizationA = seedOrgRaw(tenantA, "Org A");
-        // Cause A fix: use seedUserRaw (raw JdbcTemplate set_config + INSERT) for
-        // multi-tenant user INSERTs. JPA userRepository.save() defers INSERTs via
-        // Hibernate; at flush time all deferred INSERTs run with the LAST set GUC,
-        // causing RLS rejection for userB (tenant_id=tenantB mismatches GUC=tenantA).
-        // seedUserRaw executes each INSERT immediately with the correct GUC.
+        // Cause A fix: use seedUserRaw (raw JdbcTemplate INSERT under the signed
+        // binding) for multi-tenant user INSERTs. JPA userRepository.save()
+        // defers INSERTs via Hibernate; at flush time all deferred INSERTs run
+        // with the LAST applied binding, causing RLS rejection for userB
+        // (tenant_id=tenantB mismatches tenantA). seedUserRaw executes each
+        // INSERT immediately under its own signed binding.
         userA = seedUserRaw(tenantA, "a@example.com", "A");
         userB = seedUserRaw(tenantB, "b@example.com", "B");
         // V20261029_1: raw per-tenant seeding for the RBAC rows.
@@ -90,10 +93,9 @@ class AccessPersistenceIntegrationTest {
         roleB = seedRoleRaw(tenantB, "ADMIN", "Admin B");
         capabilityId = capabilityRepository.save(new AccessCapability(
                 "TEST_PERSISTENCE.READ", "Test persistence read", null)).getId();
-        // Most test bodies act on tenantA: leave the transaction GUC scoped to
-        // tenantA so tenant-scoped body writes pass RLS WITH CHECK.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantA.toString());
+        // Most test bodies act on tenantA: leave the transaction signed-bound
+        // to tenantA so tenant-scoped body writes pass RLS WITH CHECK.
+        RlsTestSupport.bindSignedTenant(jdbc, tenantA);
     }
 
     @AfterEach
@@ -123,15 +125,14 @@ class AccessPersistenceIntegrationTest {
     void sameRoleCodeIsAllowedAcrossTenants() {
         assertThat(roleRepository.findByTenantIdAndCode(tenantA, "ADMIN")).isPresent();
         // V20261029_1: roles is FORCE RLS — the tenantB read must run under
-        // tenant B's own GUC (this intentionally proves the SAME code is
-        // legibly provisioned in BOTH tenants, each within its own scope).
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantB.toString());
+        // tenant B's own signed binding (this intentionally proves the SAME
+        // code is legibly provisioned in BOTH tenants, each within its own
+        // scope; "last call wins" re-binds are legal mid-transaction).
+        RlsTestSupport.bindSignedTenant(jdbc, tenantB);
         try {
             assertThat(roleRepository.findByTenantIdAndCode(tenantB, "ADMIN")).isPresent();
         } finally {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantA.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, tenantA);
         }
     }
 
@@ -202,19 +203,24 @@ class AccessPersistenceIntegrationTest {
     }
 
     private UUID saveTenant(String name) {
-        // Cause A fix: use saveAndFlush to force tenant INSERT immediately
-        return tenantRepository.saveAndFlush(new Tenant(
-                name, name.toLowerCase().replace(' ', '-') + "-" + UUID.randomUUID(),
-                TenantStatus.ACTIVE)).getId();
+        // Cause A fix: use saveAndFlush to force tenant INSERT immediately.
+        // Tenant creation is a pre-authentication control-plane bootstrap: the
+        // saveAndFlush is explicitly classified via TenantRlsPreAuthScope so the
+        // strict signed-binding contract (V20261124_1/_2) passes it through.
+        UUID[] box = new UUID[1];
+        TenantRlsPreAuthScope.run(() ->
+                box[0] = tenantRepository.saveAndFlush(new Tenant(
+                        name, name.toLowerCase().replace(' ', '-') + "-" + UUID.randomUUID(),
+                        TenantStatus.ACTIVE)).getId());
+        return box[0];
     }
 
-    /** Tenant-scoped org seeding: raw JDBC with an inline set_config, mirroring
-     *  seedUserRaw — required under FORCE RLS (V20261029_1). */
+    /** Tenant-scoped org seeding: raw JDBC under the signed tenant binding,
+     *  mirroring seedUserRaw — required under FORCE RLS (V20261029_1). */
     private UUID seedOrgRaw(UUID tenantId, String name) {
         UUID orgId = UUID.randomUUID();
         tx.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update(
                     "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) "
                             + "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())",
@@ -223,13 +229,12 @@ class AccessPersistenceIntegrationTest {
         return orgId;
     }
 
-    /** Tenant-scoped role seeding: raw JDBC with an inline set_config, mirroring
-     *  seedUserRaw — required under FORCE RLS (V20261029_1). */
+    /** Tenant-scoped role seeding: raw JDBC under the signed tenant binding,
+     *  mirroring seedUserRaw — required under FORCE RLS (V20261029_1). */
     private UUID seedRoleRaw(UUID tenantId, String code, String name) {
         UUID roleId = UUID.randomUUID();
         tx.executeWithoutResult(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update(
                     "INSERT INTO roles (id, tenant_id, code, name, status, created_at, updated_at) "
                             + "VALUES (?, ?, ?, ?, 'ACTIVE', NOW(), NOW())",
@@ -239,16 +244,15 @@ class AccessPersistenceIntegrationTest {
     }
 
     /**
-     * Cause A fix helper — raw JdbcTemplate set_config + INSERT INTO users per
-     * tenant, so each INSERT runs immediately with the correct GUC. Bypasses
-     * Hibernate's deferred-flush + handler's per-tx GUC model.
+     * Cause A fix helper — raw JdbcTemplate INSERT INTO users per tenant under
+     * the HMAC-signed tenant binding, so each INSERT runs immediately under its
+     * own tenant scope. Bypasses Hibernate's deferred-flush + handler's
+     * per-transaction binding model (the raw GUC no longer authorizes anything).
      */
     private UUID seedUserRaw(UUID tenantId, String email, String displayName) {
         UUID userId = UUID.randomUUID();
         tx.executeWithoutResult(s -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update(
                     "INSERT INTO users (id, tenant_id, email, display_name, status, "
                             + "password_hash, must_change_password, platform_admin, session_version, "

@@ -192,10 +192,11 @@ class PartnerReferenceIntegrityPostgresTest {
     }
 
     private static void setTenant(Connection connection, UUID tenantId) throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString());
-            try (ResultSet ignored = ps.executeQuery()) { }
-        }
+        // G1 signed-context contract (V20261124_1/_2): bind through the SAME
+        // HMAC signed protocol the production application executes — inside
+        // this test's OPEN explicit transaction (autocommit is disabled at
+        // every call site). A raw app.tenant_id GUC is no longer authorized by
+        // the enforced policies (public.app_tenant_ctx_text()). No RLS bypass.
+        com.sanad.platform.test.TenantGucDataSource.bindSignedContext(connection, tenantId);
     }
 }

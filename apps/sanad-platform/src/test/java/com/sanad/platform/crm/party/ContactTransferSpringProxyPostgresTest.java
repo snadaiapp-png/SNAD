@@ -13,7 +13,10 @@ import com.sanad.platform.crm.party.application.ContactTransferUseCases;
 import com.sanad.platform.crm.party.domain.ContactRepository;
 import com.sanad.platform.crm.party.domain.ContactRepository.ContactRecord;
 import com.sanad.platform.crm.party.infrastructure.JdbcContactRepository;
+import com.sanad.platform.security.rls.TenantContextSigner;
 import com.sanad.platform.security.rls.TenantRlsDataSource;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
@@ -181,6 +184,16 @@ class ContactTransferSpringProxyPostgresTest {
         rawJdbc = new NamedParameterJdbcTemplate(rawDataSource);
         rawTransactions = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(rawDataSource));
+
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so BOTH the fixture seeding (rawTransactions) and the
+        // production RLS path (TenantRlsConnectionHandler via SecurityContext)
+        // bind the HMAC-signed tenant context. The raw GUC write is untrusted
+        // and fails closed since V20261124_2.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
 
         // SERVICE datasource — wraps raw in TenantRlsDataSource (production RLS path).
         // TenantRlsDataSource's constructor accepts AbstractDataSource; DriverManagerDataSource
@@ -466,15 +479,16 @@ class ContactTransferSpringProxyPostgresTest {
 
         // Spring still begins a transaction because @Transactional exists.
         // But TenantRlsConnectionHandler.currentTenantId() returns null
-        // (no authenticated Authentication), so it does NOT apply SET LOCAL.
-        // FORCE RLS on crm_contacts then hides the row — findByIdForUpdate
-        // returns 0 rows → JdbcContactRepository throws CRM_CONTACT_NOT_FOUND.
+        // (no authenticated Authentication) and no signed marker exists, so
+        // the G1-i strict gate REJECTS the statement loudly before it reaches
+        // PostgreSQL — the documented post-V20261124_2 fail-closed surface
+        // (previously the row was hidden by FORCE RLS and the repository
+        // translated the empty read into CRM_CONTACT_NOT_FOUND; the loud gate
+        // rejection is the strictly earlier, stronger contract).
         assertThatThrownBy(() ->
                 service.transferContact(TENANT_A, contactId, USER_B, initialVersion, ACTOR_ID, OCCURRED_AT))
-                .isInstanceOf(com.sanad.platform.crm.error.CrmContractException.class)
-                .satisfies(ex -> assertThat(
-                        ((com.sanad.platform.crm.error.CrmContractException) ex).code())
-                        .isEqualTo(com.sanad.platform.crm.error.CrmErrorCode.CRM_CONTACT_NOT_FOUND));
+                .isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasMessageContaining("Tenant RLS context missing");
 
         // Terminal DB state — nothing changed.
         ContactRecord current = readContact(contactId);
@@ -574,10 +588,11 @@ class ContactTransferSpringProxyPostgresTest {
         }
     }
 
-    /** RAW GUC setter — for fixture/verification queries ONLY (NOT the production path). */
+    /** Signed tenant bind — for fixture/verification queries ONLY (NOT the production path).
+     *  V20261124_1/_2: the HMAC-signed binding replaces the raw GUC write; every
+     *  call site runs inside an active rawTransactions TransactionTemplate block. */
     private static void setRawGuc(UUID t) {
-        rawJdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                new MapSqlParameterSource().addValue("t", t.toString()), String.class);
+        new TenantRlsTransactionContext(rawJdbc.getJdbcTemplate()).applyForCurrentTransaction(t);
     }
 
     private UUID seedContact(UUID ownerId) {

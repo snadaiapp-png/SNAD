@@ -2,6 +2,7 @@ package com.sanad.platform.hr.recruitment.db;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -120,20 +121,65 @@ class HrG1RlsFailClosedIntegrationTest {
         cleanupStatements.add("DELETE FROM hr_candidates WHERE candidate_number = 'G1-RLS-PROBE-A'");
         cleanupStatements.add("DELETE FROM hr_candidates WHERE candidate_number = 'G1-RLS-PROBE-B'");
 
-        exec("SET app.tenant_id = '" + tenantA + "'");
-        exec("INSERT INTO hr_candidates (id, tenant_id, candidate_number, display_name, pool_state) "
+        // G1 signed-RLS contract (V20261124_1/_2): the raw session GUC
+        // (SET/RESET app.tenant_id) is untrusted and fails closed; the positive
+        // seeding runs each tenant-scoped statement in its own short explicit
+        // transaction carrying the HMAC-signed tenant binding.
+        execAsTenant(tenantA, "DELETE FROM hr_candidates WHERE candidate_number = 'G1-RLS-PROBE-A'");
+        execAsTenant(tenantA, "DELETE FROM hr_onboarding_checklist_templates WHERE code = 'G1-RLS-PROBE'");
+        execAsTenant(tenantA, "INSERT INTO hr_candidates (id, tenant_id, candidate_number, display_name, pool_state) "
                 + "VALUES (gen_random_uuid(), '" + tenantA + "', 'G1-RLS-PROBE-A', 'RLS Probe A', 'ACTIVE')");
-        exec("INSERT INTO hr_onboarding_checklist_templates (id, tenant_id, code, name, version, definition) "
+        execAsTenant(tenantA, "INSERT INTO hr_onboarding_checklist_templates (id, tenant_id, code, name, version, definition) "
                 + "VALUES (gen_random_uuid(), '" + tenantA + "', 'G1-RLS-PROBE', 'RLS Probe Template', 1, '[]'::jsonb)");
-        exec("SET app.tenant_id = '" + tenantB + "'");
-        exec("INSERT INTO hr_candidates (id, tenant_id, candidate_number, display_name, pool_state) "
+        execAsTenant(tenantB, "INSERT INTO hr_candidates (id, tenant_id, candidate_number, display_name, pool_state) "
                 + "VALUES (gen_random_uuid(), '" + tenantB + "', 'G1-RLS-PROBE-B', 'RLS Probe B', 'ACTIVE')");
-        exec("RESET app.tenant_id");
     }
 
     private void exec(String sql) throws SQLException {
         try (Statement st = connection.createStatement()) {
             st.execute(sql);
+        }
+    }
+
+    /**
+     * Signed RLS contract (V20261124_1/_2): the tenant-scoped statement runs
+     * in a short explicit transaction carrying the HMAC-signed binding for the
+     * given tenant; the legacy autocommit persistence semantics are preserved
+     * (the block commits before returning, an expected SQL failure rolls back
+     * only its own transaction).
+     */
+    private void execAsTenant(String tenantId, String sql) throws SQLException {
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, java.util.UUID.fromString(tenantId));
+            try (Statement st = connection.createStatement()) {
+                st.execute(sql);
+            }
+            connection.commit();
+        } catch (SQLException e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
+        }
+    }
+
+    /** Signed-bound tenant-scoped count read. */
+    private int countRowsAsTenant(String tenantId, String sql) throws SQLException {
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, java.util.UUID.fromString(tenantId));
+            try (Statement st = connection.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+                rs.next();
+                int value = rs.getInt(1);
+                connection.commit();
+                return value;
+            }
+        } catch (SQLException e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 
@@ -146,15 +192,15 @@ class HrG1RlsFailClosedIntegrationTest {
 
     @Test
     void ownTenantRead_isAllowed() throws Exception {
-        exec("SET app.tenant_id = '" + tenantA + "'");
-        int own = countRows("SELECT COUNT(*) FROM hr_candidates WHERE candidate_number = 'G1-RLS-PROBE-A'");
+        int own = countRowsAsTenant(tenantA,
+                "SELECT COUNT(*) FROM hr_candidates WHERE candidate_number = 'G1-RLS-PROBE-A'");
         assertThat(own).as("own-tenant rows visible under own context").isEqualTo(1);
     }
 
     @Test
     void crossTenantRead_returnsEmpty() throws Exception {
-        exec("SET app.tenant_id = '" + tenantA + "'");
-        int leaked = countRows("SELECT COUNT(*) FROM hr_candidates WHERE candidate_number = 'G1-RLS-PROBE-B'");
+        int leaked = countRowsAsTenant(tenantA,
+                "SELECT COUNT(*) FROM hr_candidates WHERE candidate_number = 'G1-RLS-PROBE-B'");
         assertThat(leaked)
                 .as("§8.1: cross-tenant read must be DENIED (empty set)")
                 .isZero();
@@ -162,8 +208,7 @@ class HrG1RlsFailClosedIntegrationTest {
 
     @Test
     void crossTenantWrite_isDeniedWithPolicyViolation() throws Exception {
-        exec("SET app.tenant_id = '" + tenantA + "'");
-        assertThatThrownBy(() -> exec(
+        assertThatThrownBy(() -> execAsTenant(tenantA,
                 "INSERT INTO hr_candidates (id, tenant_id, candidate_number, display_name, pool_state) "
                         + "VALUES (gen_random_uuid(), '" + tenantB + "', 'G1-RLS-PROBE-B2', 'Illegal', 'ACTIVE')"))
                 .as("§8.1: cross-tenant write must be DENIED (42501-class policy violation)")
@@ -173,7 +218,9 @@ class HrG1RlsFailClosedIntegrationTest {
 
     @Test
     void noContext_failsClosed_forReadAndWrite() throws Exception {
-        exec("RESET app.tenant_id");
+        // NO signed tenant context: the connection is in autocommit with no
+        // binding (every signed block commits and returns it to autocommit),
+        // which is exactly the raw fail-closed surface.
         int leaked = countRows("SELECT COUNT(*) FROM hr_candidates WHERE candidate_number = 'G1-RLS-PROBE-A'");
         assertThat(leaked)
                 .as("§8.1: NO tenant context must see nothing (fail closed)")
@@ -227,16 +274,14 @@ class HrG1RlsFailClosedIntegrationTest {
             if (tenant == null) {
                 continue;
             }
-            exec("SET app.tenant_id = '" + tenant + "'");
             for (String sql : cleanupStatements) {
                 try {
-                    exec(sql);
+                    execAsTenant(tenant, sql);
                 } catch (SQLException ignored) {
                     // cleanup best-effort
                 }
             }
         }
-        exec("RESET app.tenant_id");
         connection.close();
     }
 }

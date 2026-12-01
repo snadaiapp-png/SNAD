@@ -1,7 +1,10 @@
 package com.sanad.platform.hr.onboarding;
 
 import com.sanad.platform.hr.compliance.domain.HrCommandContext;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
@@ -60,7 +63,6 @@ class HrOnboardingServiceIntegrationTest {
     private static String isolatedUrl;
 
     private DataSource baseDataSource;
-    private Connection tenantConnection;
     private JdbcTemplate jdbc;
     private UUID tenantId;
     private UUID actorId;
@@ -80,6 +82,17 @@ class HrOnboardingServiceIntegrationTest {
         Assumptions.assumeTrue(available, "PostgreSQL Direct is not available");
         MigrationTestSchemaSupport.ensureDatabase(DB_URL, DB_USER, DB_PASSWORD);
         isolatedUrl = MigrationTestSchemaSupport.getIsolatedJdbcUrl(DB_URL);
+        // G1 signed-context contract (V20261124_1/_2): the production
+        // JdbcHrOnboardingRepository binds its own transactions via
+        // TenantSignedConnectionBinder, which requires a runtime signing policy.
+        // The policy below mirrors TenantRlsSecurityConfig on a fixture topology
+        // (documented disposable fixture key). NEVER production evidence.
+        String keyHex = TenantGucDataSource.signingKeyHex();
+        boolean fixtureFallback =
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".equals(keyHex);
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(keyHex), fixtureFallback),
+                true));
     }
 
     @BeforeEach
@@ -104,13 +117,14 @@ class HrOnboardingServiceIntegrationTest {
                         + "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())",
                 tenantId, "T9 Tenant", "t9-" + tenantId.toString().substring(0, 8));
 
-        tenantConnection = ds.getConnection();
-        tenantConnection.setAutoCommit(true);
-        try (var ps = tenantConnection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString());
-            ps.execute();
-        }
-        jdbc = new JdbcTemplate(new SingleConnectionDataSource(tenantConnection, true));
+        // Signed RLS contract (V20261124_1/_2): the raw session-GUC tenant
+        // connection is untrusted. The fixture JdbcTemplate now runs every
+        // tenant-scoped seed and verification statement on acquisitions of a
+        // TenantGucDataSource, which establishes the HMAC-signed binding per
+        // acquisition (one explicit committed transaction per operation) —
+        // preserving the legacy per-statement persistence semantics while
+        // every statement satisfies the enforced FORCE-RLS policies.
+        jdbc = new JdbcTemplate(new TenantGucDataSource(ds, tenantId));
         jdbc.update("INSERT INTO hr_employees (id, tenant_id, employee_number, first_name, last_name, "
                         + "display_name, employment_type, status, hire_date) "
                         + "VALUES (?, ?, ?, 'T9', 'Worker', 'T9 Worker', 'FULL_TIME', 'ACTIVE', CURRENT_DATE)",
@@ -124,11 +138,6 @@ class HrOnboardingServiceIntegrationTest {
         grants.put(CAP_PLAN_MANAGE, true);
         grants.put(CAP_TASK_COMPLETE, true);
         grants.put(CAP_TASK_WAIVE, true);
-    }
-
-    @AfterEach
-    void closeTenantConnection() throws Exception {
-        if (tenantConnection != null) tenantConnection.close();
     }
 
     @Test

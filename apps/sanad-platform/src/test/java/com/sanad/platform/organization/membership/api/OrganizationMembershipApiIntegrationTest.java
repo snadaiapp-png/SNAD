@@ -69,13 +69,10 @@ class OrganizationMembershipApiIntegrationTest {
         tenantId = tenant.getId();
 
         Organization org = new Organization(tenant, "Acme Riyadh", "desc", OrganizationStatus.ACTIVE);
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
         organizationId = organizationRepository.save(org).getId();
-        // V20261029_1: organizations / organization_memberships are FORCE RLS and
-        // this suite drives the API without an authenticated principal, so scope
-        // the test transaction to the fixture tenant directly (all API calls join
-        // this transaction and inherit the GUC).
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantId.toString());
+        // Signed RLS must already be established before the first
+        // FORCE-RLS organization operation. Raw session GUC is untrusted.
     }
 
     private String invitePayload(String email, String displayName) throws Exception {

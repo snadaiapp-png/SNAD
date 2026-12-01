@@ -85,17 +85,13 @@ class ManagementDecisionRiskIssueTest {
         // this transaction only — no session-level leak when the connection is returned
         // to HikariCP. Two users (userId + approverId) are inserted in the same tenant.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                             + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
                     userId, tenantId, "user-" + userId.toString().substring(0, 8) + "@test", now, now);
         });
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                             + "VALUES (?, ?, ?, 'Approver', 'ACTIVE', 'dummy', ?, ?)",
                     approverId, tenantId, "appr-" + approverId.toString().substring(0, 8) + "@test", now, now);
@@ -105,9 +101,7 @@ class ManagementDecisionRiskIssueTest {
         // GUC in the SAME transaction as the identity-plane inserts.
         var roleId = UUID.randomUUID();
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) "
                     + "VALUES (?, ?, 'ADMIN', 'Admin', 'Test', 'ACTIVE', ?, ?)",
                     roleId, tenantId, now, now);

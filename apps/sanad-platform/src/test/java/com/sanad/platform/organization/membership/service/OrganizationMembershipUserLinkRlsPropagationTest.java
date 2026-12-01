@@ -6,6 +6,8 @@ import com.sanad.platform.organization.membership.domain.MembershipStatus;
 import com.sanad.platform.organization.membership.domain.OrganizationMembership;
 import com.sanad.platform.organization.membership.dto.OrganizationMembershipResponse;
 import com.sanad.platform.organization.membership.repository.OrganizationMembershipRepository;
+import com.sanad.platform.crm.test.RlsTestSupport;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.organization.repository.OrganizationRepository;
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
 import com.sanad.platform.tenant.domain.Tenant;
@@ -55,8 +57,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * fail-closed.</p>
  *
  * <p>Fixture writes follow the established RLS-scoped pattern: each users-row
- * INSERT carries an explicit transaction-local {@code app.tenant_id} GUC. No
- * role, grant, or policy is weakened by this test.</p>
+ * INSERT carries an explicit HMAC-signed tenant binding. No role, grant, or
+ * policy is weakened by this test.</p>
  */
 @SpringBootTest
 @Import(SecurityPermitAllTestConfig.class)
@@ -86,10 +88,19 @@ class OrganizationMembershipUserLinkRlsPropagationTest {
     void setUp() {
         tx = new TransactionTemplate(transactionManager);
 
-        Tenant tenantA = tx.execute(s -> tenantRepository.saveAndFlush(
-                new Tenant("Rls Prop A", "rls-prop-a-" + UUID.randomUUID(), TenantStatus.ACTIVE)));
-        Tenant tenantB = tx.execute(s -> tenantRepository.saveAndFlush(
-                new Tenant("Rls Prop B", "rls-prop-b-" + UUID.randomUUID(), TenantStatus.ACTIVE)));
+        // Tenant creation is a pre-authentication control-plane bootstrap: the
+        // saves are explicitly classified via TenantRlsPreAuthScope so the
+        // strict signed-binding contract (V20261124_1/_2) passes them through.
+        Tenant[] boxA = new Tenant[1];
+        Tenant[] boxB = new Tenant[1];
+        TenantRlsPreAuthScope.run(() ->
+                boxA[0] = tx.execute(s -> tenantRepository.saveAndFlush(
+                        new Tenant("Rls Prop A", "rls-prop-a-" + UUID.randomUUID(), TenantStatus.ACTIVE))));
+        TenantRlsPreAuthScope.run(() ->
+                boxB[0] = tx.execute(s -> tenantRepository.saveAndFlush(
+                        new Tenant("Rls Prop B", "rls-prop-b-" + UUID.randomUUID(), TenantStatus.ACTIVE))));
+        Tenant tenantA = boxA[0];
+        Tenant tenantB = boxB[0];
         tenantAId = tenantA.getId();
         tenantBId = tenantB.getId();
 
@@ -100,7 +111,7 @@ class OrganizationMembershipUserLinkRlsPropagationTest {
         orgA1Id = orgA1.getId();
 
         // public.users is FORCE RLS (V20261011_3): seed with an explicit
-        // transaction-local GUC on its own committed transaction.
+        // HMAC-signed tenant binding on its own committed transaction.
         userAId = seedUserRaw(tenantAId, "rls-prop-alice-" + UUID.randomUUID() + "@example.com");
 
         OrganizationMembership membership = tx.execute(s ->
@@ -113,24 +124,26 @@ class OrganizationMembershipUserLinkRlsPropagationTest {
     void tearDown() {
         SecurityContextHolder.clearContext();
         // FK-safe cleanup of committed fixture rows: memberships → organizations
-        // → users (per-tenant GUC under FORCE RLS) → tenants.
+        // → users (per-tenant signed binding under FORCE RLS) → tenants.
         // V20261029_1: organization_memberships / organizations are FORCE RLS —
-        // the deletes must run under each tenant's own GUC, otherwise the
-        // fail-closed policy deletes zero rows and the users delete hits the
+        // the deletes must run under each tenant's own signed binding, otherwise
+        // the fail-closed policy deletes zero rows and the users delete hits the
         // fk_org_memberships_tenant_user constraint.
         try {
             for (UUID scopedTenant : java.util.List.of(tenantAId, tenantBId)) {
                 tx.executeWithoutResult(s -> {
-                    jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                            String.class, scopedTenant.toString());
+                    RlsTestSupport.bindSignedTenant(jdbc, scopedTenant);
                     jdbc.update("DELETE FROM organization_memberships WHERE tenant_id = ?", scopedTenant);
                     jdbc.update("DELETE FROM organizations WHERE tenant_id = ?", scopedTenant);
                 });
             }
             deleteUserScoped(tenantAId);
             deleteUserScoped(tenantBId);
-            tx.executeWithoutResult(s -> jdbc.update(
-                    "DELETE FROM tenants WHERE id IN (?, ?)", tenantAId, tenantBId));
+            // The tenants row is control-plane data (RLS-off): the DELETE is
+            // explicitly classified via TenantRlsPreAuthScope so the strict
+            // signed-binding contract passes it through.
+            TenantRlsPreAuthScope.run(() -> tx.executeWithoutResult(s -> jdbc.update(
+                    "DELETE FROM tenants WHERE id IN (?, ?)", tenantAId, tenantBId)));
         } finally {
             SecurityContextHolder.clearContext();
         }
@@ -162,16 +175,14 @@ class OrganizationMembershipUserLinkRlsPropagationTest {
     }
 
     /**
-     * Insert a user under an explicit transaction-local app.tenant_id GUC on
+     * Insert a user under an explicit HMAC-signed tenant binding on
      * its own committed transaction. SecurityContextHolder is bound to the
      * same tenant, so TenantRlsConnectionHandler state stays consistent.
      */
     private UUID seedUserRaw(UUID scopedTenantId, String email) {
         UUID userId = UUID.randomUUID();
         tx.executeWithoutResult(s -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class,
-                    scopedTenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, scopedTenantId);
             jdbc.update(
                     "INSERT INTO users (id, tenant_id, email, display_name, status, "
                             + "password_hash, must_change_password, platform_admin, session_version, "
@@ -184,9 +195,7 @@ class OrganizationMembershipUserLinkRlsPropagationTest {
 
     private void deleteUserScoped(UUID scopedTenantId) {
         tx.executeWithoutResult(s -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class,
-                    scopedTenantId.toString());
+            RlsTestSupport.bindSignedTenant(jdbc, scopedTenantId);
             jdbc.update("DELETE FROM users WHERE tenant_id = ?", scopedTenantId);
         });
     }

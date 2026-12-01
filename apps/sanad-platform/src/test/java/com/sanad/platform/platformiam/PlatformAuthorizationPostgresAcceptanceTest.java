@@ -1,6 +1,9 @@
 package com.sanad.platform.platformiam;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.security.scope.AccessScopeGrant;
 import com.sanad.platform.security.scope.JdbcAccessScopeRepository;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
@@ -10,7 +13,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -34,9 +36,14 @@ class PlatformAuthorizationPostgresAcceptanceTest {
             UUID.fromString("00000000-0000-0000-0000-000000000010");
     private static final String CAPABILITY = "PLATFORM.USER.READ";
 
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     private JdbcTemplate jdbc;
     private NamedParameterJdbcTemplate namedJdbc;
     private TransactionTemplate transactions;
+    private TenantRlsTransactionContext signedTenantContext;
     private JdbcAccessScopeRepository scopeRepository;
 
     @BeforeAll
@@ -71,6 +78,14 @@ class PlatformAuthorizationPostgresAcceptanceTest {
         namedJdbc = new NamedParameterJdbcTemplate(dataSource);
         transactions = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
         scopeRepository = new JdbcAccessScopeRepository(jdbc);
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixture binds use the HMAC-signed tenant
+        // context — the raw set_config('app.tenant_id', ...) write is untrusted
+        // and fails closed since V20261124_2.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                true));
+        signedTenantContext = new TenantRlsTransactionContext(jdbc);
     }
 
     @Test
@@ -141,20 +156,14 @@ class PlatformAuthorizationPostgresAcceptanceTest {
 
     private <T> T inTenant(Supplier<T> work) {
         return transactions.execute(status -> {
-            namedJdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', :tenantId, true)",
-                    new MapSqlParameterSource("tenantId", CONTROL_TENANT_ID.toString()),
-                    String.class);
+            signedTenantContext.applyForCurrentTransaction(CONTROL_TENANT_ID);
             return work.get();
         });
     }
 
     private void inTenantVoid(Runnable work) {
         transactions.executeWithoutResult(status -> {
-            namedJdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', :tenantId, true)",
-                    new MapSqlParameterSource("tenantId", CONTROL_TENANT_ID.toString()),
-                    String.class);
+            signedTenantContext.applyForCurrentTransaction(CONTROL_TENANT_ID);
             work.run();
         });
     }

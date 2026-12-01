@@ -2,6 +2,9 @@ package com.sanad.platform.crm.collaboration.infrastructure;
 
 import com.sanad.platform.crm.collaboration.domain.*;
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -43,6 +46,13 @@ class JdbcEntityParticipantRepositoryPostgresTest {
         jdbc = new NamedParameterJdbcTemplate(ds);
         transactions = new TransactionTemplate(new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
         repository = new JdbcEntityParticipantRepository(jdbc);
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixtures bind the HMAC-signed tenant context
+        // (the raw GUC write is untrusted and fails closed since V20261124_2).
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
     }
 
     @BeforeEach
@@ -182,7 +192,11 @@ class JdbcEntityParticipantRepositoryPostgresTest {
     }
 
     // ========== HELPERS ==========
-    private void setGuc(UUID t) { jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)", p("t", t.toString()), String.class); }
+    // V20261124_1/V20261124_2: the signed binding replaces the raw GUC write.
+    // applyForCurrentTransaction runs the HMAC protocol on the CURRENT Spring
+    // transaction's own connection (slot -> mint -> SECURITY DEFINER bind).
+    // Every setGuc call site stays inside an active TransactionTemplate block.
+    private void setGuc(UUID t) { new TenantRlsTransactionContext(jdbc.getJdbcTemplate()).applyForCurrentTransaction(t); }
     private MapSqlParameterSource p(String k, Object v) { return new MapSqlParameterSource().addValue(k, v); }
     private UUID seedContact(UUID t, String n) { UUID id = UUID.randomUUID(); transactions.executeWithoutResult(s -> { setGuc(t); jdbc.update("INSERT INTO crm_contacts (id, tenant_id, given_name, display_name, normalized_name, lifecycle_status, created_by, updated_by, created_at, updated_at) VALUES (:id,:t,:n,:n,:norm,'ACTIVE',:u,:u,NOW(),NOW())", p("id",id).addValue("t",t).addValue("n",n).addValue("norm",n.toLowerCase()).addValue("u",USER_A)); }); return id; }
     private void ensureTenant(UUID id) { jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) VALUES (:id,:name,:sub,'ACTIVE',NOW(),NOW()) ON CONFLICT (id) DO NOTHING", p("id",id).addValue("name","Test "+id).addValue("sub","repo-"+id)); }

@@ -161,6 +161,13 @@ jobs:
           key="$(openssl rand -base64 32 | tr -d '\n')"
           echo "::add-mask::$key"
           echo "CRM_CUSTOM_FIELD_ENCRYPTION_KEY=$key" >> "$GITHUB_ENV"
+          # Disposable migration-fixture PostgreSQL: V20261124_2 provisions
+          # the documented fixture-only ACTIVE key. Do not inject an
+          # unrelated random Java signer: it provably fails closed at the
+          # app_bind_tenant_ctx verifier. The runtime config's test-only
+          # fallback uses the matching key; separated/prod topology still
+          # requires an independent explicit operator-provisioned key.
+          echo "SANAD_RLS_DEPLOYMENT_TOPOLOGY=migration-fixture" >> "$GITHUB_ENV"
       - name: Run Task 20 security, idempotency, tenant isolation, and break-glass suites
         run: mvn -B -ntp -Dtest=WorkflowSecurityNegativeTest,WorkflowIdempotencyTest,WorkflowY2TenantIsolationTest,WorkflowBreakGlassTest test
 

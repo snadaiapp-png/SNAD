@@ -13,6 +13,9 @@ import com.sanad.platform.crm.party.application.ContactTransferUseCases;
 import com.sanad.platform.crm.party.domain.ContactRepository;
 import com.sanad.platform.crm.party.domain.ContactRepository.ContactRecord;
 import com.sanad.platform.crm.party.infrastructure.JdbcContactRepository;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -109,6 +112,13 @@ class ContactTransferPostgresTest {
         jdbc = new NamedParameterJdbcTemplate(ds);
         PlatformTransactionManager txm = new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds);
         transactions = new TransactionTemplate(txm);
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixtures bind the HMAC-signed tenant context
+        // (the raw GUC write is untrusted and fails closed since V20261124_2).
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
 
         contactRepo = new JdbcContactRepository(jdbc);
         participantRepo = new JdbcEntityParticipantRepository(jdbc);
@@ -493,9 +503,12 @@ class ContactTransferPostgresTest {
 
     // ── Helpers ──────────────────────────────────────────────────────────
 
+    // V20261124_1/V20261124_2: the signed binding replaces the raw GUC write.
+    // applyForCurrentTransaction runs the HMAC protocol on the CURRENT Spring
+    // transaction's own connection (slot -> mint -> SECURITY DEFINER bind).
+    // Every setGuc call site stays inside an active TransactionTemplate block.
     private static void setGuc(UUID t) {
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                new MapSqlParameterSource().addValue("t", t.toString()), String.class);
+        new TenantRlsTransactionContext(jdbc.getJdbcTemplate()).applyForCurrentTransaction(t);
     }
 
     private UUID seedContact(UUID ownerId) {

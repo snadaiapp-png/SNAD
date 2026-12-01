@@ -1,6 +1,7 @@
 package com.sanad.platform.workflow;
 
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.workflow.application.WorkflowExecutionService;
 import com.sanad.platform.workflow.application.WorkflowGraphExecutionService;
 import com.sanad.platform.workflow.domain.WorkflowDefinition;
@@ -45,6 +46,9 @@ class WorkflowY2CutoverTest {
 
     @Autowired
     private JdbcTemplate jdbc;
+
+    @Autowired
+    private TenantRlsTransactionContext signedTenantContext;
 
     private UUID tenantId;
     private UUID userId;
@@ -295,10 +299,12 @@ class WorkflowY2CutoverTest {
     private UUID createUser(UUID tenant, String prefix) {
         UUID id = UUID.randomUUID();
         var now = Timestamp.from(Instant.now());
+        com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenant, id);
+        signedTenantContext.applyForCurrentTransaction(tenant);
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                         + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
                 tenant, "Cutover " + prefix, "wf-cut-" + tenant.toString().substring(0, 8), now, now);
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenant + "', true)");
+        // The signed tenant context above remains transaction-local under FORCE RLS.
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                         + "VALUES (?, ?, ?, ?, 'ACTIVE', 'dummy', ?, ?)",
                 id, tenant, prefix + "-" + id.toString().substring(0, 8) + "@test",

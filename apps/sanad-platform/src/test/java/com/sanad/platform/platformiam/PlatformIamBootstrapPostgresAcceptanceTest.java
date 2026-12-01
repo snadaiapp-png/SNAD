@@ -1,7 +1,11 @@
 package com.sanad.platform.platformiam;
 
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -11,7 +15,6 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,6 +36,10 @@ class PlatformIamBootstrapPostgresAcceptanceTest {
             UUID.fromString("00000000-0000-0000-0000-000000000001");
     private static final UUID OWNER_USER_ID =
             UUID.fromString("00000000-0000-0000-0000-000000000010");
+
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     private DataSource dataSource;
 
@@ -57,12 +64,33 @@ class PlatformIamBootstrapPostgresAcceptanceTest {
         dataSource = new DriverManagerDataSource(isolatedUrl, username, password);
     }
 
-    /** Get a connection with the control tenant RLS context set. */
+    @AfterEach
+    void clearSignedTenantBindingMarker() {
+        // TenantSignedConnectionBinder contract: manually managed unwrapped
+        // connections must clear the thread-scoped binding marker after the
+        // transaction ends (including the implicit rollback on close).
+        TenantSignedConnectionBinder.clearThreadBinding();
+    }
+
+    /**
+     * Get a connection bound to the control tenant with the HMAC-SIGNED
+     * tenant context.
+     *
+     * <p>G1 signed-context contract (V20261124_1/_2): the legacy raw
+     * {@code SET app.tenant_id = ...} session GUC is untrusted — the enforced
+     * RLS policies read {@code public.app_tenant_ctx_text()} (HMAC-validated)
+     * and fail closed on the raw write, which silently returned zero rows for
+     * every bootstrap verification read. The read-only acceptance probes below
+     * therefore run inside one explicit caller-managed transaction bound with
+     * the signed protocol (slot → mint → SECURITY DEFINER bind → validate).
+     */
     private Connection getTenantConnection() throws Exception {
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                true));
         Connection conn = dataSource.getConnection();
-        try (Statement stmt = conn.createStatement()) {
-            stmt.execute("SET app.tenant_id = '" + CONTROL_TENANT_ID + "'");
-        }
+        conn.setAutoCommit(false);
+        TenantSignedConnectionBinder.bind(conn, CONTROL_TENANT_ID);
         return conn;
     }
 
@@ -187,7 +215,9 @@ class PlatformIamBootstrapPostgresAcceptanceTest {
 
     @Test
     void noCrossTenantPlatformOwnerAssignment() throws Exception {
-        // No tenant context needed — queries all tenants
+        // Control-plane read without any tenant context — since V20261124_2 the
+        // tenant-scoped tables fail closed here (0 visible rows), which keeps
+        // this negative assertion's expectation intact.
         try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(
                 "SELECT COUNT(*) FROM user_role_assignments ura " +
                 "JOIN roles r ON r.id = ura.role_id AND r.tenant_id = ura.tenant_id " +

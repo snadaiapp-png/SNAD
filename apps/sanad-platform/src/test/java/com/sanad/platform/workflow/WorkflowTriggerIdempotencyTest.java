@@ -49,12 +49,14 @@ class WorkflowTriggerIdempotencyTest {
     @BeforeEach
     void setUp() {
         tenantId = UUID.randomUUID();
+        // Explicit signed scope for the test-managed transaction (no raw GUC).
+        WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
         startUserId = UUID.randomUUID();
         var now = Timestamp.from(Instant.now());
         jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
                         + "VALUES (?, 'Trigger Idempotency', ?, 'ACTIVE', ?, ?)",
                 tenantId, "wf-trg-" + tenantId.toString().substring(0, 8), now, now);
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
+        // Signed fixture scope was bound before any tenant-data SQL.
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                         + "VALUES (?, ?, ?, 'Trigger User', 'ACTIVE', 'dummy', ?, ?)",
                 startUserId, tenantId, "wf-trg-" + startUserId.toString().substring(0, 8) + "@test", now, now);

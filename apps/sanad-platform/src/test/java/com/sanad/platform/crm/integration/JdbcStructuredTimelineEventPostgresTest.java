@@ -5,6 +5,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sanad.platform.crm.integration.domain.TimelineEventPort;
 import com.sanad.platform.crm.integration.infrastructure.JdbcTimelineEventAdapter;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -80,6 +83,13 @@ class JdbcStructuredTimelineEventPostgresTest {
         transactions = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
         adapter = new JdbcTimelineEventAdapter(jdbc, mapper);
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixtures bind the HMAC-signed tenant context
+        // (the raw GUC write is untrusted and fails closed since V20261124_2).
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
     }
 
     @BeforeEach
@@ -385,9 +395,12 @@ class JdbcStructuredTimelineEventPostgresTest {
 
     // ---------- helpers ----------
 
+    // V20261124_1/V20261124_2: the signed binding replaces the raw GUC write.
+    // applyForCurrentTransaction runs the HMAC protocol on the CURRENT Spring
+    // transaction's own connection (slot -> mint -> SECURITY DEFINER bind).
+    // Every setGuc call site stays inside an active TransactionTemplate block.
     private void setGuc(UUID t) {
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                new MapSqlParameterSource("t", t.toString()), String.class);
+        new TenantRlsTransactionContext(jdbc.getJdbcTemplate()).applyForCurrentTransaction(t);
     }
 
     private void ensureTenant(UUID id) {

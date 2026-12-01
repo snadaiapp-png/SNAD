@@ -1,6 +1,8 @@
 package com.sanad.platform.crm.collaboration;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -55,6 +57,9 @@ class ContactParticipantInvariantPostgresTest {
 
     private static NamedParameterJdbcTemplate jdbc;
     private static TransactionTemplate transactions;
+    /** Production RLS gate path (TenantRlsDataSource) for the strict-contract negative tests. */
+    private static NamedParameterJdbcTemplate gatedJdbc;
+    private static TransactionTemplate gatedTransactions;
 
     @BeforeAll
     static void setup() {
@@ -85,6 +90,35 @@ class ContactParticipantInvariantPostgresTest {
         jdbc = new NamedParameterJdbcTemplate(ds);
         transactions = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
+        // The strict driver-level gate lives on the PRODUCTION DataSource proxy
+        // (TenantRlsDataSource — the same wrapper the runtime pool uses). The
+        // missing-context negative tests below drive their statements through
+        // this gated path so the rejection happens exactly where production
+        // rejects it (G1-i red-contract closure, V20261124_1).
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the POSITIVE seeding paths (setGuc ->
+        // RlsTestSupport.bindSignedTenant -> TenantRlsTransactionContext) bind
+        // the HMAC-signed tenant context deterministically instead of relying
+        // on another test class having installed a policy earlier in this JVM.
+        // The missing-context negative tests below are untouched.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
+        // Production RLS gate path for the strict-contract negative tests:
+        // same construction as the runtime pool (raw DataSource wrapped in the
+        // production TenantRlsDataSource proxy).
+        org.springframework.jdbc.datasource.DriverManagerDataSource gatedRaw =
+                new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                        MigrationTestSchemaSupport.getIsolatedJdbcUrl(
+                                System.getenv().getOrDefault("SPRING_DATASOURCE_URL", "jdbc:postgresql://localhost:5432/sanad")),
+                        System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "sanad"),
+                        System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", ""));
+        com.sanad.platform.security.rls.TenantRlsDataSource gatedDs =
+                new com.sanad.platform.security.rls.TenantRlsDataSource(gatedRaw);
+        gatedJdbc = new NamedParameterJdbcTemplate(gatedDs);
+        gatedTransactions = new TransactionTemplate(
+                new org.springframework.jdbc.datasource.DataSourceTransactionManager(gatedDs));
     }
 
     @BeforeEach
@@ -105,10 +139,9 @@ class ContactParticipantInvariantPostgresTest {
             del("crm_accounts");
             del("users");
         });
-        // Clear GUC outside the cleanup transaction so subsequent seeding
-        // (which runs without a transaction) doesn't accidentally inherit it.
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', NULL, false)",
-                new MapSqlParameterSource(), String.class);
+        // Transaction-local signed bindings end at the cleanup transaction's
+        // rollback — no session-level GUC carries over, so the deprecated raw
+        // GUC reset is no longer needed (and is no longer trusted anyway).
         ensureTenant(TENANT_A, "Tenant A");
         ensureTenant(TENANT_B, "Tenant B");
         ensureUser(USER_A, TENANT_A);
@@ -283,11 +316,15 @@ class ContactParticipantInvariantPostgresTest {
     @DisplayName("M. Missing app.tenant_id fails closed for participant insert")
     void m_missingGucFailsClosed() {
         UUID contactId = seedContact(TENANT_A, "Contact", null);
-        // Attempt insert WITHOUT GUC
-        assertThatThrownBy(() -> transactions.executeWithoutResult(s -> {
-            jdbc.update("SELECT set_config('app.tenant_id', '', false)", new MapSqlParameterSource());
-            insertParticipant(UUID.randomUUID(), TENANT_A, "CONTACT", contactId, USER_A, "COLLABORATOR");
-        })).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        // Attempt insert WITHOUT a signed tenant context, through the PRODUCTION
+        // RLS gate (TenantRlsDataSource). The driver-level gate refuses the
+        // statement before it reaches PostgreSQL (stronger, earlier fail-closed
+        // than the historical DB-level 42501 marker).
+        assertThatThrownBy(() -> gatedTransactions.executeWithoutResult(s -> {
+            insertParticipantVia(gatedJdbc, UUID.randomUUID(), TENANT_A, "CONTACT", contactId, USER_A, "COLLABORATOR");
+        }))
+                .isInstanceOf(org.springframework.dao.DataAccessException.class)
+                .hasMessageContaining("Tenant RLS context missing");
     }
 
     // ── N. Wrong app.tenant_id fails closed ──
@@ -407,8 +444,10 @@ class ContactParticipantInvariantPostgresTest {
     // ── HELPERS ──────────────────────────────────────────────────────────
 
     private void setGuc(UUID t) {
-        jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                p("t", t.toString()), String.class);
+        // Signed RLS contract (V20261124_2): the raw GUC write is untrusted and
+        // rejected by the strict gate. Bind through the production HMAC protocol
+        // instead — same transaction-local scope, verified by app_bind_tenant_ctx.
+        com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, t);
     }
 
     private void tx(UUID t, Runnable r) {
@@ -419,7 +458,12 @@ class ContactParticipantInvariantPostgresTest {
     }
 
     private void insertParticipant(UUID id, UUID tenant, String type, UUID entity, UUID user, String role) {
-        jdbc.update("""
+        insertParticipantVia(jdbc, id, tenant, type, entity, user, role);
+    }
+
+    private void insertParticipantVia(org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate target,
+                                      UUID id, UUID tenant, String type, UUID entity, UUID user, String role) {
+        target.update("""
                 INSERT INTO crm_entity_participants
                   (id, tenant_id, version, entity_type, entity_id, user_id, role, added_at, added_by)
                 VALUES (:id, :t, 0, :type, :eid, :uid, :role, NOW(), :uid)

@@ -1,6 +1,7 @@
 package com.sanad.platform.hr.recruitment.application;
 
 import com.sanad.platform.hr.compliance.domain.HrCommandContext;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.workflow.application.WorkflowApprovalService;
 import com.sanad.platform.workflow.domain.WorkflowApprovalRequestRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -50,6 +51,24 @@ class HrOfferApprovalWorkflowIntegrationTest {
     @Autowired
     private javax.sql.DataSource dataSource;
 
+    // Signed-context execution plumbing (G1 signed-RLS contract): the cancel
+    // path drives plain-JdbcTemplate workflow repositories outside any
+    // transactional boundary; those reads/writes must execute inside ONE
+    // Spring transaction carrying the HMAC-signed tenant binding.
+    @Autowired
+    private com.sanad.platform.security.rls.TenantRlsTransactionContext signedTenantContext;
+
+    @Autowired
+    private org.springframework.transaction.PlatformTransactionManager txManager;
+
+    private void asSignedTenant(Runnable work) {
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    signedTenantContext.applyForCurrentTransaction(tenantId);
+                    work.run();
+                });
+    }
+
     private UUID tenantId;
     private UUID submitterId;
     private UUID approverUserId;
@@ -57,16 +76,18 @@ class HrOfferApprovalWorkflowIntegrationTest {
     private final Timestamp now = Timestamp.from(Instant.now());
 
 
-    // ===== tenant-scoped seed/query helpers (committed; each runs in its own
-    // ===== transaction with the FORCE-RLS tenant GUC set, matching how the
-    // ===== production repositories bound their own transactions) =====
+    // ===== tenant-scoped seed/query helpers (each runs in its own
+    // ===== transaction bound through the signed tenant-context protocol,
+    // ===== matching how the production repositories bind their transactions) =====
 
     private void seed(String sql, Object... args) {
         try (java.sql.Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);
-            try (var st = c.createStatement()) {
-                st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
-            }
+            // Signed RLS contract (V20261124_2 + G1-i strict gate): the raw
+            // set_config GUC write is untrusted and rejected by the strict
+            // gate; bind the signed tenant context through the production
+            // protocol before any statement of this transaction.
+            TenantSignedConnectionBinder.bind(c, tenantId);
             try (var ps = c.prepareStatement(sql)) {
                 for (int i = 0; i < args.length; i++) {
                     ps.setObject(i + 1, args[i]);
@@ -76,15 +97,20 @@ class HrOfferApprovalWorkflowIntegrationTest {
             c.commit();
         } catch (java.sql.SQLException e) {
             throw new RuntimeException(e);
+        } finally {
+            // Signed RLS contract: a manually managed connection must never
+            // leak its thread-scoped binding marker past its transaction.
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 
     private <T> T qObj(String sql, Class<T> type, Object... args) {
         try (java.sql.Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);
-            try (var st = c.createStatement()) {
-                st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
-            }
+            // Signed RLS contract (V20261124_2 + G1-i strict gate): bind the
+            // signed tenant context through the production protocol before any
+            // statement of this transaction.
+            TenantSignedConnectionBinder.bind(c, tenantId);
             try (var ps = c.prepareStatement(sql)) {
                 for (int i = 0; i < args.length; i++) {
                     ps.setObject(i + 1, args[i]);
@@ -110,6 +136,10 @@ class HrOfferApprovalWorkflowIntegrationTest {
             }
         } catch (java.sql.SQLException e) {
             throw new RuntimeException(e);
+        } finally {
+            // Signed RLS contract: a manually managed connection must never
+            // leak its thread-scoped binding marker past its transaction.
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 
@@ -183,12 +213,14 @@ class HrOfferApprovalWorkflowIntegrationTest {
         grantWorkflowEntitlement();
         applicationId = seedCandidateOpeningApplication();
         bindTenantToSecurityContext();
-        bindPoolToTenant();
     }
 
     @org.junit.jupiter.api.AfterEach
     void resetPool() throws Exception {
-        resetPoolTenant();
+        // Signed RLS contract: the pool-hijack prewarm (session SET app.tenant_id)
+        // is obsolete — production paths bind the signed scope per transaction;
+        // only the thread-scoped marker cleanup remains here.
+        TenantSignedConnectionBinder.clearThreadBinding();
     }
 
     private void grantWorkflowEntitlement() {
@@ -254,9 +286,10 @@ class HrOfferApprovalWorkflowIntegrationTest {
     private List<Map<String, Object>> requestsFor(UUID instanceId) {
         try (java.sql.Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);
-            try (var st = c.createStatement()) {
-                st.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
-            }
+            // Signed RLS contract (V20261124_2 + G1-i strict gate): bind the
+            // signed tenant context through the production protocol before any
+            // statement of this transaction.
+            TenantSignedConnectionBinder.bind(c, tenantId);
             try (var ps = c.prepareStatement(
                     "SELECT id, requested_from_user_id, status, version FROM workflow_approval_requests "
                             + "WHERE workflow_instance_id = ?")) {
@@ -276,6 +309,10 @@ class HrOfferApprovalWorkflowIntegrationTest {
             }
         } catch (java.sql.SQLException e) {
             throw new RuntimeException(e);
+        } finally {
+            // Signed RLS contract: a manually managed connection must never
+            // leak its thread-scoped binding marker past its transaction.
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 
@@ -453,9 +490,15 @@ class HrOfferApprovalWorkflowIntegrationTest {
         assertThat(offerState(offerId)).isEqualTo("PENDING_APPROVAL");
     }
 
-    // Production binds the FORCE-RLS tenant GUC on every pooled connection via
-    // TenantRlsConnectionHandler reading the SecurityContext details; the test
-    // mirrors that contract for the seeded tenant.
+    // Production binds the signed tenant context on every pooled connection
+    // via TenantRlsConnectionHandler reading the SecurityContext details; the
+    // test mirrors that contract for the seeded tenant.
+    // The scoped-authorization query runs inside the service's transactional
+    // boundary, where the TenantRlsConnectionHandler binds the signed tenant
+    // context from the authenticated principal (production contract). The
+    // deprecated pool prewarm (session SET app.tenant_id) is removed — the
+    // authorization LOGIC (coarse capability + scope matching) still executes
+    // in full.
     private void bindTenantToSecurityContext() {
         var token = new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
                 "t7-test-actor", "n/a", java.util.List.of());
@@ -466,53 +509,11 @@ class HrOfferApprovalWorkflowIntegrationTest {
     }
 
     private UUID managerOrSubmitter() {
-        return tenantId; // identity placeholder; only tenant_id drives the GUC
+        return tenantId; // identity placeholder; only tenant_id drives the binding
     }
 
     @org.junit.jupiter.api.AfterEach
     void clearSecurityContext() {
         org.springframework.security.core.context.SecurityContextHolder.clearContext();
-    }
-
-    // The scoped-authorization query runs on autocommit connections where the
-    // TenantRlsConnectionHandler does not inject the tenant GUC; production
-    // callers run inside tenant-bound transactions. The test binds the whole
-    // pool (default maximumPoolSize=10) to the test tenant for the duration of
-    // each test and resets it afterwards — the authorization LOGIC (coarse
-    // capability + scope matching) still executes in full.
-    private void bindPoolToTenant() throws Exception {
-        java.util.List<java.sql.Connection> held = new java.util.ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            try {
-                java.sql.Connection c = dataSource.getConnection();
-                held.add(c);
-                try (var st = c.createStatement()) {
-                    st.execute("SET app.tenant_id = '" + tenantId + "'");
-                }
-            } catch (Exception e) {
-                break; // pool exhausted — all connections bound
-            }
-        }
-        for (java.sql.Connection c : held) {
-            c.close();
-        }
-    }
-
-    private void resetPoolTenant() throws Exception {
-        java.util.List<java.sql.Connection> held = new java.util.ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            try {
-                java.sql.Connection c = dataSource.getConnection();
-                held.add(c);
-                try (var st = c.createStatement()) {
-                    st.execute("RESET app.tenant_id");
-                }
-            } catch (Exception e) {
-                break;
-            }
-        }
-        for (java.sql.Connection c : held) {
-            c.close();
-        }
     }
 }

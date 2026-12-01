@@ -622,11 +622,11 @@ class PartnerDelegationGrantBoundaryPostgresTest {
     }
 
     private void setPlatformContext(Connection c) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, true)")) {
-            ps.setString(1, PLATFORM_TENANT_ID);
-            ps.execute();
-        }
+        // G1 signed-context contract (V20261124_1/_2): bind through the SAME
+        // HMAC signed protocol the production application executes — inside
+        // this test's OPEN explicit transaction. A raw app.tenant_id GUC is no
+        // longer authorized by the enforced policies. No RLS bypass.
+        bindSignedTenant(c, UUID.fromString(PLATFORM_TENANT_ID));
     }
 
     private void setPartnerContext(Connection c, UUID partnerId) throws SQLException {
@@ -638,11 +638,20 @@ class PartnerDelegationGrantBoundaryPostgresTest {
     }
 
     private void setTenantContext(Connection c, UUID tenantId) throws SQLException {
-        try (PreparedStatement ps = c.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, true)")) {
-            ps.setString(1, tenantId.toString());
-            ps.execute();
-        }
+        // G1 signed-context contract (V20261124_1/_2): see bindSignedTenant.
+        bindSignedTenant(c, tenantId);
+    }
+
+    /**
+     * One-off HMAC signed tenant binding on this fixture's OPEN explicit
+     * transaction (autocommit already disabled at every call site) — the raw
+     * {@code set_config('app.tenant_id', ...)} GUC fails closed since
+     * V20261124_2 because the enforced policies read the HMAC-validated
+     * {@code public.app_tenant_ctx_text()}. Test-support helper only; it does
+     * not weaken or bypass RLS in any way.
+     */
+    private static void bindSignedTenant(Connection c, UUID tenantId) throws SQLException {
+        com.sanad.platform.test.TenantGucDataSource.bindSignedContext(c, tenantId);
     }
 
     private long count(Connection c, String sql) throws SQLException {

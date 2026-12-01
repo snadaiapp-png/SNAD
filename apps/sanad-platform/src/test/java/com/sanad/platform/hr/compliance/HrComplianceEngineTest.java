@@ -1,7 +1,11 @@
 package com.sanad.platform.hr.compliance;
 
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -46,6 +50,7 @@ class HrComplianceEngineTest {
 
     private Connection connection;
     private JdbcTemplate jdbc;
+    private TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -77,6 +82,68 @@ class HrComplianceEngineTest {
         connection = ds.getConnection();
         connection.setAutoCommit(true);
         jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
+        // Signed RLS contract (V20261124_2 + G1 strict gate): PostgreSQL-Direct
+        // tests run without a Spring container, so the disposable signed
+        // fixture policy is installed here (P6) — every tenant-data statement
+        // (fixture seeding, engine evaluation, provenance reads) is bound
+        // through the production HMAC protocol.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(
+                new org.springframework.jdbc.core.JdbcTemplate(ds));
+    }
+
+    @AfterEach
+    void restoreSignedRlsFixture() {
+        // Signed RLS contract: manually managed connections MUST clear the
+        // thread-scoped marker; restore the prior runtime policy.
+        TenantSignedConnectionBinder.clearThreadBinding();
+        PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+    }
+
+    // ==================== signed tenant-scope plumbing ====================
+
+    /** One tenant-scoped block (signed RLS contract — V20261124_2). */
+    private interface ScopeBlock {
+        void run() throws Exception;
+    }
+
+    /** One tenant-scoped query returning a value. */
+    private interface ScopeQuery<T> {
+        T run() throws Exception;
+    }
+
+    /**
+     * Execute the block inside ONE signed-bound explicit transaction on the
+     * fixture connection (shared with {@code jdbc}). The V20261124_2 policies
+     * consume the HMAC-validated context (app_bind_tenant_ctx /
+     * app_tenant_ctx_text); a raw session GUC is no longer trusted. The
+     * connection stays unbound between scopes.
+     */
+    private <T> T inTenantScopeQuery(UUID tenantId, ScopeQuery<T> action) throws Exception {
+        boolean previousAutoCommit = connection.getAutoCommit();
+        connection.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(connection, tenantId);
+            T result = action.run();
+            connection.commit();
+            return result;
+        } catch (Throwable failure) {
+            try {
+                connection.rollback();
+            } catch (Exception suppressed) {
+                failure.addSuppressed(suppressed);
+            }
+            throw failure;
+        } finally {
+            connection.setAutoCommit(previousAutoCommit);
+            TenantSignedConnectionBinder.clearThreadBinding();
+        }
+    }
+
+    private void inTenantScope(UUID tenantId, ScopeBlock block) throws Exception {
+        inTenantScopeQuery(tenantId, () -> {
+            block.run();
+            return null;
+        });
     }
 
     // ==================== DECISION MATRIX ====================
@@ -275,17 +342,20 @@ class HrComplianceEngineTest {
         evaluate(tenantId, employmentId, "HRM.STATUTORY.LOCAL_ACTION",
                 operationType("LOCAL_STATUTORY"), date, null, List.of(violatingHandler("HRM.STATUTORY.LOCAL_ACTION")));
 
-        Integer count = jdbc.queryForObject(
+        // Signed RLS contract: hr_compliance_decisions is FORCE-RLS tenant-owned
+        // evidence — the verification reads run inside the tenant's signed-bound
+        // transaction (an unbound read is fail-closed → 0 rows).
+        Integer count = inTenantScopeQuery(tenantId, () -> jdbc.queryForObject(
                 "SELECT COUNT(*) FROM hr_compliance_decisions WHERE tenant_id = ? AND operation_code = ?",
-                Integer.class, tenantId, "HRM.STATUTORY.LOCAL_ACTION");
+                Integer.class, tenantId, "HRM.STATUTORY.LOCAL_ACTION"));
         assertThat(count).as("exactly one provenance row per evaluated decision").isEqualTo(1);
-        assertThat(jdbc.queryForObject(
+        assertThat(inTenantScopeQuery(tenantId, () -> jdbc.queryForObject(
                 "SELECT decision_type FROM hr_compliance_decisions WHERE tenant_id = ? AND operation_code = ?",
-                String.class, tenantId, "HRM.STATUTORY.LOCAL_ACTION")).isEqualTo("BLOCKED");
-        assertThat(jdbc.queryForObject(
+                String.class, tenantId, "HRM.STATUTORY.LOCAL_ACTION"))).isEqualTo("BLOCKED");
+        assertThat(inTenantScopeQuery(tenantId, () -> jdbc.queryForObject(
                 "SELECT pack_code || '|' || pack_version || '|' || rule_code || '|' || rule_version " +
                         "FROM hr_compliance_decisions WHERE tenant_id = ? AND operation_code = ?",
-                String.class, tenantId, "HRM.STATUTORY.LOCAL_ACTION"))
+                String.class, tenantId, "HRM.STATUTORY.LOCAL_ACTION")))
                 .isEqualTo("SA-HR-FOUNDATION|1|PROVENANCE_RULE|1");
     }
 
@@ -326,7 +396,30 @@ class HrComplianceEngineTest {
                 contextClass, String.class,
                 Class.forName(APP_PACKAGE + ".domain.ComplianceOperationType"),
                 LocalDate.class, resourceClass);
-        return evaluate.invoke(engine, context, operationCode, operationType, effectiveDate, resource);
+        // Signed RLS contract: the engine reads the tenant's jurisdiction and
+        // persists the decision — both run inside the tenant's signed-bound
+        // explicit transaction on the shared fixture connection.
+        boolean previousAutoCommit = connection.getAutoCommit();
+        connection.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(connection, tenantId);
+            Object result;
+            try {
+                result = evaluate.invoke(engine, context, operationCode, operationType, effectiveDate, resource);
+            } catch (Throwable failure) {
+                try {
+                    connection.rollback();
+                } catch (Exception suppressed) {
+                    failure.addSuppressed(suppressed);
+                }
+                throw failure;
+            }
+            connection.commit();
+            return result;
+        } finally {
+            connection.setAutoCommit(previousAutoCommit);
+            TenantSignedConnectionBinder.clearThreadBinding();
+        }
     }
 
     /**
@@ -393,7 +486,7 @@ class HrComplianceEngineTest {
         UUID legalEntityId = UUID.randomUUID();
         UUID personId = UUID.randomUUID();
         UUID employmentId = UUID.randomUUID();
-        resetTenant();
+        // tenants has no RLS; the autocommit statement is allowed unbound.
         try (PreparedStatement ps = connection.prepareStatement(
                 "INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) VALUES (?,?,?,'ACTIVE',NOW(),NOW())")) {
             ps.setObject(1, tenantId);
@@ -401,36 +494,43 @@ class HrComplianceEngineTest {
             ps.setString(3, "ws3t3-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(tenantId);
-        try (PreparedStatement ps = connection.prepareStatement(
-                "INSERT INTO legal_entities (id,tenant_id,code,name,registered_country_code,statutory_country_code,status) " +
-                        "VALUES (?,?,?,?,?,?,'ACTIVE')")) {
-            ps.setObject(1, legalEntityId); ps.setObject(2, tenantId); ps.setString(3, "LE-" + legalEntityId.toString().substring(0, 8));
-            ps.setString(4, "Task3 Employer"); ps.setString(5, "SA"); ps.setString(6, "SA"); ps.executeUpdate();
-        }
-        try (PreparedStatement ps = connection.prepareStatement(
-                "INSERT INTO hr_people (id,tenant_id,first_name,last_name,display_name) VALUES (?,?, 'Task','Three','Task Three')")) {
-            ps.setObject(1, personId); ps.setObject(2, tenantId); ps.executeUpdate();
-        }
-        try (PreparedStatement ps = connection.prepareStatement(
-                "INSERT INTO hr_employees (id,tenant_id,person_id,legal_entity_id,employee_number,first_name,last_name,display_name," +
-                        "worker_classification_code,status,hire_date) VALUES (?,?,?,?,?,'Task','Three','Task Three',?,'ACTIVE',DATE '2026-01-01')")) {
-            ps.setObject(1, employmentId); ps.setObject(2, tenantId); ps.setObject(3, personId); ps.setObject(4, legalEntityId);
-            ps.setString(5, "E-" + employmentId.toString().substring(0, 8)); ps.setString(6, "CANONICAL_EMPLOYEE"); ps.executeUpdate();
-        }
+        // Signed RLS contract: legal_entities / hr_people / hr_employees have
+        // FORCE RLS — the rows are written inside the tenant's signed-bound
+        // transaction (raw session GUC is untrusted).
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO legal_entities (id,tenant_id,code,name,registered_country_code,statutory_country_code,status) " +
+                            "VALUES (?,?,?,?,?,?,'ACTIVE')")) {
+                ps.setObject(1, legalEntityId); ps.setObject(2, tenantId); ps.setString(3, "LE-" + legalEntityId.toString().substring(0, 8));
+                ps.setString(4, "Task3 Employer"); ps.setString(5, "SA"); ps.setString(6, "SA"); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO hr_people (id,tenant_id,first_name,last_name,display_name) VALUES (?,?, 'Task','Three','Task Three')")) {
+                ps.setObject(1, personId); ps.setObject(2, tenantId); ps.executeUpdate();
+            }
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO hr_employees (id,tenant_id,person_id,legal_entity_id,employee_number,first_name,last_name,display_name," +
+                            "worker_classification_code,status,hire_date) VALUES (?,?,?,?,?,'Task','Three','Task Three',?,'ACTIVE',DATE '2026-01-01')")) {
+                ps.setObject(1, employmentId); ps.setObject(2, tenantId); ps.setObject(3, personId); ps.setObject(4, legalEntityId);
+                ps.setString(5, "E-" + employmentId.toString().substring(0, 8)); ps.setString(6, "CANONICAL_EMPLOYEE"); ps.executeUpdate();
+            }
+        });
         return employmentId;
     }
 
     private void seedJurisdiction(UUID tenantId, UUID employmentId, String countryCode, LocalDate from, LocalDate to)
             throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "INSERT INTO hr_employment_jurisdiction_periods " +
-                        "(tenant_id,employment_id,labor_jurisdiction,effective_from,effective_to,approval_status,approval_reference) " +
-                        "VALUES (?,?,?,?,?,'APPROVED','TEST-APPROVAL')")) {
-            ps.setObject(1, tenantId); ps.setObject(2, employmentId); ps.setString(3, countryCode);
-            ps.setObject(4, from); ps.setObject(5, to);
-            ps.executeUpdate();
-        }
+        // Signed RLS contract: bind before the tenant's DML.
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO hr_employment_jurisdiction_periods " +
+                            "(tenant_id,employment_id,labor_jurisdiction,effective_from,effective_to,approval_status,approval_reference) " +
+                            "VALUES (?,?,?,?,?,'APPROVED','TEST-APPROVAL')")) {
+                ps.setObject(1, tenantId); ps.setObject(2, employmentId); ps.setString(3, countryCode);
+                ps.setObject(4, from); ps.setObject(5, to);
+                ps.executeUpdate();
+            }
+        });
     }
 
     private UUID seedActivePack(String country, String code, String version, LocalDate from, LocalDate to)
@@ -477,17 +577,5 @@ class HrComplianceEngineTest {
     private void registerCountry(String code) {
         jdbc.update("INSERT INTO platform_countries(country_code,name_en,name_ar,status) VALUES (?, ?, ?, 'ACTIVE') ON CONFLICT DO NOTHING",
                 code, "Test " + code, "Test " + code);
-    }
-
-    private void setTenant(UUID tenantId) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString()); ps.execute();
-        }
-    }
-
-    private void resetTenant() throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', '', false)")) {
-            ps.execute();
-        }
     }
 }

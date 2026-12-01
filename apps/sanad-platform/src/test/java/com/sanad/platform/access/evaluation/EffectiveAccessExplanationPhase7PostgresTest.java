@@ -1,5 +1,9 @@
 package com.sanad.platform.access.evaluation;
 
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
+
 import com.sanad.platform.access.capability.AccessCapability;
 import com.sanad.platform.access.capability.AccessCapabilityService;
 import com.sanad.platform.access.capability.CapabilityStatus;
@@ -20,13 +24,14 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -52,6 +57,10 @@ class EffectiveAccessExplanationPhase7PostgresTest {
     private static final String USER=System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME","sanad");
     private static final String PASSWORD=System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD","");
 
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     @BeforeAll static void requirePostgres(){
         boolean available;try{available=Crm009TestEnvironment.requirePostgreSqlDirectOrSkip("EffectiveAccessExplanationPhase7PostgresTest");}catch(Throwable ignored){available=false;}
         Assumptions.assumeTrue(available,"PostgreSQL Direct is required");
@@ -61,140 +70,160 @@ class EffectiveAccessExplanationPhase7PostgresTest {
     @Test
     void roleDerivedAllowRowCarriesEffectAndCanonicalReason() throws Exception {
         try (Connection connection = openMigratedConnection()) {
-            Fixture f = findFixture(connection);
-            setTenant(connection, f.tenantId());
-            assignRole(connection, f.tenantId(), f.userId(), f.roleId());
-            JdbcTemplate jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
-            EffectivePermissionProjectionService service = service(jdbc);
+            Harness h = openSignedHarness(connection);
+            Fixture f = h.tx.execute(status -> findFixture(h.jdbc, h.ctx));
 
-            List<EffectivePermissionProjectionService.EffectivePermissionRow> rows =
-                    service.rebuild(f.tenantId(), f.userId());
+            h.tx.executeWithoutResult(status -> {
+                h.ctx.applyForCurrentTransaction(f.tenantId());
+                assignRole(h.jdbc, f.tenantId(), f.userId(), f.roleId());
+                EffectivePermissionProjectionService service = service(h.jdbc);
 
-            Object roleRow = rows.stream()
-                    .filter(r -> "ROLE".equals(field(r, "source")))
-                    .filter(r -> f.capabilityId().equals(field(r, "capabilityId")))
-                    .findFirst()
-                    .orElseThrow(() -> new AssertionError("role-derived ALLOW row missing"));
-            assertThat(field(roleRow, "effect")).as("effect on role-derived row").isEqualTo("ALLOW");
-            assertThat((String) field(roleRow, "reason")).as("canonical reason on role-derived row")
-                    .isNotBlank().isEqualTo("ROLE_CAPABILITY_MATCH");
+                List<EffectivePermissionProjectionService.EffectivePermissionRow> rows =
+                        service.rebuild(f.tenantId(), f.userId());
+
+                Object roleRow = rows.stream()
+                        .filter(r -> "ROLE".equals(field(r, "source")))
+                        .filter(r -> f.capabilityId().equals(field(r, "capabilityId")))
+                        .findFirst()
+                        .orElseThrow(() -> new AssertionError("role-derived ALLOW row missing"));
+                assertThat(field(roleRow, "effect")).as("effect on role-derived row").isEqualTo("ALLOW");
+                assertThat((String) field(roleRow, "reason")).as("canonical reason on role-derived row")
+                        .isNotBlank().isEqualTo("ROLE_CAPABILITY_MATCH");
+            });
         }
     }
 
     @Test
     void allowOverrideRowCarriesEffectAndCanonicalReason() throws Exception {
         try (Connection connection = openMigratedConnection()) {
-            Fixture f = findFixture(connection);
-            setTenant(connection, f.tenantId());
-            assignRole(connection, f.tenantId(), f.userId(), f.roleId());
-            insertOverride(connection, f.tenantId(), f.userId(), f.capabilityId(), "ALLOW", "TEAM", UUID.randomUUID(), "projection override proof");
-            JdbcTemplate jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
-            EffectivePermissionProjectionService service = service(jdbc);
+            Harness h = openSignedHarness(connection);
+            Fixture f = h.tx.execute(status -> findFixture(h.jdbc, h.ctx));
 
-            List<EffectivePermissionProjectionService.EffectivePermissionRow> rows =
-                    service.rebuild(f.tenantId(), f.userId());
+            h.tx.executeWithoutResult(status -> {
+                h.ctx.applyForCurrentTransaction(f.tenantId());
+                assignRole(h.jdbc, f.tenantId(), f.userId(), f.roleId());
+                insertOverride(h.jdbc, f.tenantId(), f.userId(), f.capabilityId(), "ALLOW", "TEAM", UUID.randomUUID(), "projection override proof");
+                EffectivePermissionProjectionService service = service(h.jdbc);
 
-            Object overrideRow = rows.stream()
-                    .filter(r -> "OVERRIDE".equals(field(r, "source")))
-                    .filter(r -> f.capabilityId().equals(field(r, "capabilityId")))
-                    .findFirst()
-                    .orElseThrow(() -> new AssertionError("ALLOW override row missing"));
-            assertThat(field(overrideRow, "effect")).as("effect on override row").isEqualTo("ALLOW");
-            assertThat((String) field(overrideRow, "reason")).as("canonical reason on override row")
-                    .isNotBlank().isEqualTo("EXPLICIT_ALLOW_MATCH");
+                List<EffectivePermissionProjectionService.EffectivePermissionRow> rows =
+                        service.rebuild(f.tenantId(), f.userId());
+
+                Object overrideRow = rows.stream()
+                        .filter(r -> "OVERRIDE".equals(field(r, "source")))
+                        .filter(r -> f.capabilityId().equals(field(r, "capabilityId")))
+                        .findFirst()
+                        .orElseThrow(() -> new AssertionError("ALLOW override row missing"));
+                assertThat(field(overrideRow, "effect")).as("effect on override row").isEqualTo("ALLOW");
+                assertThat((String) field(overrideRow, "reason")).as("canonical reason on override row")
+                        .isNotBlank().isEqualTo("EXPLICIT_ALLOW_MATCH");
+            });
         }
     }
 
     @Test
     void denyOverrideIsRepresentedAsEffectiveDenyRow() throws Exception {
         try (Connection connection = openMigratedConnection()) {
-            Fixture f = findFixture(connection);
-            setTenant(connection, f.tenantId());
-            assignRole(connection, f.tenantId(), f.userId(), f.roleId());
-            insertOverride(connection, f.tenantId(), f.userId(), f.capabilityId(), "DENY", null, null, "hold capability during investigation");
-            JdbcTemplate jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
-            EffectivePermissionProjectionService service = service(jdbc);
+            Harness h = openSignedHarness(connection);
+            Fixture f = h.tx.execute(status -> findFixture(h.jdbc, h.ctx));
 
-            service.rebuild(f.tenantId(), f.userId());
+            h.tx.executeWithoutResult(status -> {
+                h.ctx.applyForCurrentTransaction(f.tenantId());
+                assignRole(h.jdbc, f.tenantId(), f.userId(), f.roleId());
+                insertOverride(h.jdbc, f.tenantId(), f.userId(), f.capabilityId(), "DENY", null, null, "hold capability during investigation");
+                EffectivePermissionProjectionService service = service(h.jdbc);
 
-            Integer denyRows = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM effective_permission_projection "
-                    + "WHERE tenant_id=? AND user_id=? AND capability_id=? AND effect='DENY'",
-                    Integer.class, f.tenantId(), f.userId(), f.capabilityId());
-            assertThat(denyRows).as("active DENY override must be represented as an effective DENY row")
-                    .isNotNull().isEqualTo(1);
+                service.rebuild(f.tenantId(), f.userId());
+
+                Integer denyRows = h.jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM effective_permission_projection "
+                        + "WHERE tenant_id=? AND user_id=? AND capability_id=? AND effect='DENY'",
+                        Integer.class, f.tenantId(), f.userId(), f.capabilityId());
+                assertThat(denyRows).as("active DENY override must be represented as an effective DENY row")
+                        .isNotNull().isEqualTo(1);
+            });
         }
     }
 
     @Test
     void denyDominanceSuppressesRoleDerivedAllowConsistentlyWithAuthoritativeEvaluator() throws Exception {
         try (Connection connection = openMigratedConnection()) {
-            Fixture f = findFixture(connection);
-            setTenant(connection, f.tenantId());
-            assignRole(connection, f.tenantId(), f.userId(), f.roleId());
-            insertOverride(connection, f.tenantId(), f.userId(), f.capabilityId(), "DENY", null, null, "hold capability during investigation");
+            Harness h = openSignedHarness(connection);
+            Fixture f = h.tx.execute(status -> findFixture(h.jdbc, h.ctx));
 
-            JdbcTemplate jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
+            h.tx.executeWithoutResult(status -> {
+                h.ctx.applyForCurrentTransaction(f.tenantId());
+                assignRole(h.jdbc, f.tenantId(), f.userId(), f.roleId());
+                insertOverride(h.jdbc, f.tenantId(), f.userId(), f.capabilityId(), "DENY", null, null, "hold capability during investigation");
 
-            // Canonical evaluator (authoritative) must DENY for the same decision context.
-            CapabilityEvaluationService evaluator = evaluator(jdbc, f);
-            AuthorizationDecision decision = evaluator.evaluateDetailed(
-                    f.tenantId(), f.userId(), f.capabilityCode(), null);
-            assertThat(decision.decision()).as("canonical evaluator decision").isEqualTo("DENY");
-            assertThat(decision.reason()).as("canonical evaluator reason").isEqualTo("EXPLICIT_DIRECT_DENY");
+                // Canonical evaluator (authoritative) must DENY for the same decision context.
+                CapabilityEvaluationService evaluator = evaluator(h.jdbc, f);
+                AuthorizationDecision decision = evaluator.evaluateDetailed(
+                        f.tenantId(), f.userId(), f.capabilityCode(), null);
+                assertThat(decision.decision()).as("canonical evaluator decision").isEqualTo("DENY");
+                assertThat(decision.reason()).as("canonical evaluator reason").isEqualTo("EXPLICIT_DIRECT_DENY");
 
-            // The explanation projection must not contradict the evaluator.
-            EffectivePermissionProjectionService service = service(jdbc);
-            service.rebuild(f.tenantId(), f.userId());
-            Integer effectiveAllowRows = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM effective_permission_projection "
-                    + "WHERE tenant_id=? AND user_id=? AND capability_id=? AND effect='ALLOW'",
-                    Integer.class, f.tenantId(), f.userId(), f.capabilityId());
-            assertThat(effectiveAllowRows)
-                    .as("projection must not show effective ALLOW where the canonical evaluator denies")
-                    .isNotNull().isZero();
+                // The explanation projection must not contradict the evaluator.
+                EffectivePermissionProjectionService service = service(h.jdbc);
+                service.rebuild(f.tenantId(), f.userId());
+                Integer effectiveAllowRows = h.jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM effective_permission_projection "
+                        + "WHERE tenant_id=? AND user_id=? AND capability_id=? AND effect='ALLOW'",
+                        Integer.class, f.tenantId(), f.userId(), f.capabilityId());
+                assertThat(effectiveAllowRows)
+                        .as("projection must not show effective ALLOW where the canonical evaluator denies")
+                        .isNotNull().isZero();
+            });
         }
     }
 
     @Test
     void projectionSchemaCanRepresentDenyEffectAndReasonProvenance() throws Exception {
         try (Connection connection = openMigratedConnection()) {
-            Fixture f = findFixture(connection);
-            setTenant(connection, f.tenantId());
-            JdbcTemplate jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
+            Harness h = openSignedHarness(connection);
+            Fixture f = h.tx.execute(status -> findFixture(h.jdbc, h.ctx));
 
-            Integer reasonColumns = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM information_schema.columns "
-                    + "WHERE table_name='effective_permission_projection' AND column_name='reason'",
-                    Integer.class);
-            assertThat(reasonColumns).as("reason column must exist on the projection").isNotNull().isEqualTo(1);
+            h.tx.executeWithoutResult(status -> {
+                h.ctx.applyForCurrentTransaction(f.tenantId());
 
-            Integer reasonNullable = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM information_schema.columns "
-                    + "WHERE table_name='effective_permission_projection' AND column_name='reason' AND is_nullable='NO'",
-                    Integer.class);
-            assertThat(reasonNullable).as("reason column must be NOT NULL (canonical backfill enforced)")
-                    .isNotNull().isEqualTo(1);
+                Integer reasonColumns = h.jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM information_schema.columns "
+                        + "WHERE table_name='effective_permission_projection' AND column_name='reason'",
+                        Integer.class);
+                assertThat(reasonColumns).as("reason column must exist on the projection").isNotNull().isEqualTo(1);
 
-            // effect CHECK must accept DENY (allow-side of the dominance model).
-            UUID denyRowId = UUID.randomUUID();
-            java.sql.Timestamp now = java.sql.Timestamp.from(java.time.Instant.now());
-            RuntimeException rejection = null;
-            try {
-                jdbc.update("INSERT INTO effective_permission_projection "
-                                + "(id, tenant_id, user_id, capability_id, effect, scope_type, scope_reference, "
-                                + "source, matched_role_id, authorization_version, computed_at, reason) "
-                                + "VALUES (?, ?, ?, ?, 'DENY', 'TENANT_ALL', NULL, 'OVERRIDE', NULL, 0, ?, 'EXPLICIT_DIRECT_DENY')",
-                        denyRowId, f.tenantId(), f.userId(), f.capabilityId(), now);
-            } catch (RuntimeException schemaRejection) {
-                rejection = schemaRejection;
-            } finally {
-                jdbc.update("DELETE FROM effective_permission_projection WHERE id = ?", denyRowId);
-            }
-            assertThat(rejection)
-                    .as("effect CHECK must accept DENY rows (schema cannot yet represent the Phase 7 model): %s",
-                            rejection == null ? "" : String.valueOf(rejection.getMessage()))
-                    .isNull();
+                Integer reasonNullable = h.jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM information_schema.columns "
+                        + "WHERE table_name='effective_permission_projection' AND column_name='reason' AND is_nullable='NO'",
+                        Integer.class);
+                assertThat(reasonNullable).as("reason column must be NOT NULL (canonical backfill enforced)")
+                        .isNotNull().isEqualTo(1);
+
+                // effect CHECK must accept DENY (allow-side of the dominance model).
+                UUID denyRowId = UUID.randomUUID();
+                java.sql.Timestamp now = java.sql.Timestamp.from(java.time.Instant.now());
+                RuntimeException rejection = null;
+                try {
+                    h.jdbc.update("INSERT INTO effective_permission_projection "
+                                    + "(id, tenant_id, user_id, capability_id, effect, scope_type, scope_reference, "
+                                    + "source, matched_role_id, authorization_version, computed_at, reason) "
+                                    + "VALUES (?, ?, ?, ?, 'DENY', 'TENANT_ALL', NULL, 'OVERRIDE', NULL, 0, ?, 'EXPLICIT_DIRECT_DENY')",
+                            denyRowId, f.tenantId(), f.userId(), f.capabilityId(), now);
+                } catch (RuntimeException schemaRejection) {
+                    rejection = schemaRejection;
+                } finally {
+                    try {
+                        h.jdbc.update("DELETE FROM effective_permission_projection WHERE id = ?", denyRowId);
+                    } catch (RuntimeException cleanupFailure) {
+                        // The probe INSERT may have aborted the surrounding
+                        // transaction; the segment rolls back regardless — the
+                        // cleanup must never mask the probe's own rejection.
+                    }
+                }
+                assertThat(rejection)
+                        .as("effect CHECK must accept DENY rows (schema cannot yet represent the Phase 7 model): %s",
+                                rejection == null ? "" : String.valueOf(rejection.getMessage()))
+                        .isNull();
+            });
         }
     }
 
@@ -202,8 +231,25 @@ class EffectiveAccessExplanationPhase7PostgresTest {
     // helpers
     // ------------------------------------------------------------------
 
+    private record Harness(JdbcTemplate jdbc, TransactionTemplate tx, TenantRlsTransactionContext ctx) {}
+
     private static EffectivePermissionProjectionService service(JdbcTemplate jdbc) {
-        return new EffectivePermissionProjectionService(jdbc, new AuthorizationVersionService(jdbc));
+        return new EffectivePermissionProjectionService(jdbc, new AuthorizationVersionService(jdbc), new TenantRlsTransactionContext(jdbc));
+    }
+
+    /**
+     * G1 REV3 — signed-bound management harness over the single migrated
+     * connection: the fixture probe, seeding and verification segments each run
+     * inside a Spring-managed transaction whose HMAC-signed tenant context
+     * replaces the untrusted raw session GUC (V20261124_2 fail-closed policy).
+     */
+    private static Harness openSignedHarness(Connection connection) {
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true), true));
+        SingleConnectionDataSource mgmtDs = new SingleConnectionDataSource(connection, true);
+        JdbcTemplate jdbc = new JdbcTemplate(mgmtDs);
+        TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(mgmtDs));
+        return new Harness(jdbc, tx, new TenantRlsTransactionContext(jdbc));
     }
 
     /** Canonical evaluator wired to the real override/relationship repositories over the migrated schema. */
@@ -260,73 +306,43 @@ class EffectiveAccessExplanationPhase7PostgresTest {
         return DriverManager.getConnection(isolatedUrl(), USER, PASSWORD);
     }
 
-    private static Fixture findFixture(Connection c) throws Exception {
-        try (PreparedStatement tenants = c.prepareStatement("SELECT id FROM tenants ORDER BY id");
-             ResultSet tr = tenants.executeQuery()) {
-            while (tr.next()) {
-                UUID tenant = tr.getObject(1, UUID.class);
-                setTenant(c, tenant);
-                try (PreparedStatement p = c.prepareStatement(
-                        "SELECT u.id, r.id, rc.capability_id, ac.code FROM users u "
-                        + "JOIN roles r ON r.tenant_id = u.tenant_id AND r.status='ACTIVE' "
-                        + "JOIN role_capabilities rc ON rc.tenant_id = r.tenant_id AND rc.role_id = r.id "
-                        + "JOIN access_capabilities ac ON ac.id = rc.capability_id AND ac.status='ACTIVE' "
-                        + "WHERE u.tenant_id = ? AND u.status='ACTIVE' "
-                        + "ORDER BY u.id, r.id, rc.capability_id LIMIT 1")) {
-                    p.setObject(1, tenant);
-                    try (ResultSet r = p.executeQuery()) {
-                        if (r.next()) {
-                            return new Fixture(tenant, r.getObject(1, UUID.class), r.getObject(2, UUID.class),
-                                    r.getObject(3, UUID.class), r.getString(4));
-                        }
-                    }
-                }
+    /** G1 REV3 — signed-context fixture probe across tenants (last call wins). */
+    private static Fixture findFixture(JdbcTemplate jdbc, TenantRlsTransactionContext ctx) {
+        List<UUID> tenantIds = jdbc.queryForList("SELECT id FROM tenants ORDER BY id", UUID.class);
+        for (UUID tenant : tenantIds) {
+            ctx.applyForCurrentTransaction(tenant);
+            List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT u.id AS uid, r.id AS rid, rc.capability_id AS cap, ac.code AS code FROM users u "
+                    + "JOIN roles r ON r.tenant_id = u.tenant_id AND r.status='ACTIVE' "
+                    + "JOIN role_capabilities rc ON rc.tenant_id = r.tenant_id AND rc.role_id = r.id "
+                    + "JOIN access_capabilities ac ON ac.id = rc.capability_id AND ac.status='ACTIVE' "
+                    + "WHERE u.tenant_id = ? AND u.status='ACTIVE' "
+                    + "ORDER BY u.id, r.id, rc.capability_id LIMIT 1", tenant);
+            if (!rows.isEmpty()) {
+                Map<String, Object> row = rows.get(0);
+                return new Fixture(tenant, (UUID) row.get("uid"), (UUID) row.get("rid"),
+                        (UUID) row.get("cap"), (String) row.get("code"));
             }
         }
         throw new AssertionError("No tenant/user/role-capability fixture after migrations");
     }
 
-    private static void assignRole(Connection c, UUID tenantId, UUID userId, UUID roleId) throws Exception {
-        try (PreparedStatement p = c.prepareStatement(
+    private static void assignRole(JdbcTemplate jdbc, UUID tenantId, UUID userId, UUID roleId) {
+        jdbc.update(
                 "INSERT INTO user_role_assignments (id, tenant_id, user_id, role_id, status, created_at, updated_at) "
                 + "SELECT ?, ?, ?, ?, 'ACTIVE', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP "
                 + "WHERE NOT EXISTS (SELECT 1 FROM user_role_assignments "
-                + "WHERE tenant_id = ? AND user_id = ? AND role_id = ? AND status = 'ACTIVE')")) {
-            p.setObject(1, UUID.randomUUID());
-            p.setObject(2, tenantId);
-            p.setObject(3, userId);
-            p.setObject(4, roleId);
-            p.setObject(5, tenantId);
-            p.setObject(6, userId);
-            p.setObject(7, roleId);
-            p.executeUpdate();
-        }
+                + "WHERE tenant_id = ? AND user_id = ? AND role_id = ? AND status = 'ACTIVE')",
+                UUID.randomUUID(), tenantId, userId, roleId, tenantId, userId, roleId);
     }
 
-    private static void insertOverride(Connection c, UUID tenantId, UUID userId, UUID capabilityId,
-                                       String effect, String scopeType, UUID scopeReference, String reason) throws Exception {
-        try (PreparedStatement p = c.prepareStatement(
+    private static void insertOverride(JdbcTemplate jdbc, UUID tenantId, UUID userId, UUID capabilityId,
+                                       String effect, String scopeType, UUID scopeReference, String reason) {
+        jdbc.update(
                 "INSERT INTO user_permission_overrides "
                 + "(id, tenant_id, user_id, capability_id, effect, scope_type, scope_reference, reason, created_by) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
-            p.setObject(1, UUID.randomUUID());
-            p.setObject(2, tenantId);
-            p.setObject(3, userId);
-            p.setObject(4, capabilityId);
-            p.setString(5, effect);
-            p.setString(6, scopeType);
-            p.setObject(7, scopeReference);
-            p.setString(8, reason);
-            p.setObject(9, userId);
-            p.executeUpdate();
-        }
-    }
-
-    private static void setTenant(Connection c, UUID tenant) throws Exception {
-        try (PreparedStatement p = c.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            p.setString(1, tenant.toString());
-            p.executeQuery();
-        }
+                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                UUID.randomUUID(), tenantId, userId, capabilityId, effect, scopeType, scopeReference, reason, userId);
     }
 
     private static String isolatedUrl() {

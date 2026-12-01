@@ -47,6 +47,7 @@ class WorkflowSlaSchedulerTest {
     @Autowired private WorkflowApprovalService approvalService;
     @Autowired private WorkflowMonitoringService monitoringService;
     @Autowired private JdbcTemplate jdbc;
+    @Autowired private org.springframework.transaction.PlatformTransactionManager txManager;
 
     private UUID tenantA;
     private UUID tenantB;
@@ -98,29 +99,42 @@ class WorkflowSlaSchedulerTest {
         // independent of class execution order. Scoped to own rows only.
         jdbc.update("UPDATE tenants SET created_at = TIMESTAMP '1970-01-01 00:00:00' "
                 + "WHERE id IN (?, ?)", tenantA, tenantB);
-        for (var uid : List.of(userA, approverA)) {
-            // FIXED: ConnectionCallback — set_config + INSERT on same connection
-            jdbc.execute((org.springframework.jdbc.core.ConnectionCallback<Void>) conn -> {
-                var st = conn.createStatement();
-                st.execute("SELECT set_config('app.tenant_id', '" + tenantA + "', false)");
-                var ps = conn.prepareStatement("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)");
-                ps.setObject(1, uid);
-                ps.setObject(2, tenantA);
-                ps.setString(3, "sch-" + uid.toString().substring(0, 8) + "@test");
-                ps.setObject(4, now);
-                ps.setObject(5, now);
-                ps.executeUpdate();
-                return null;
-            });
-        }
-        var roleId = UUID.randomUUID();
-        jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) "
-                + "VALUES (?, ?, 'ADMIN', 'Admin', 'Test', 'ACTIVE', ?, ?)",
-                roleId, tenantA, now, now);
-        var caps = jdbc.queryForList("SELECT id FROM access_capabilities WHERE code LIKE 'WORKFLOW.%'");
-        for (var cap : caps) {
-            jdbc.update("INSERT INTO role_capabilities (id,tenant_id,role_id,capability_id,created_at) "
-                    + "VALUES (?, ?, ?, ?, ?)", UUID.randomUUID(), tenantA, roleId, cap.get("id"), now);
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
+            for (var uid : List.of(userA, approverA)) {
+                jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
+                                + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
+                        uid, tenantA, "sch-" + uid.toString().substring(0, 8) + "@test", now, now);
+            }
+            var roleId = UUID.randomUUID();
+            jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) "
+                    + "VALUES (?, ?, 'ADMIN', 'Admin', 'Test', 'ACTIVE', ?, ?)",
+                    roleId, tenantA, now, now);
+            var caps = jdbc.queryForList("SELECT id FROM access_capabilities WHERE code LIKE 'WORKFLOW.%'");
+            for (var cap : caps) {
+                jdbc.update("INSERT INTO role_capabilities (id,tenant_id,role_id,capability_id,created_at) "
+                        + "VALUES (?, ?, ?, ?, ?)", UUID.randomUUID(), tenantA, roleId, cap.get("id"), now);
+            }
+        });
+        com.sanad.platform.crm.test.RlsTestSupport.setSecurityContext(tenantA, userA);
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void clearFixtureAuthentication() {
+        com.sanad.platform.crm.test.RlsTestSupport.clearSecurityContext();
+    }
+
+    /** Mimic the real scheduled worker thread, which has no HTTP user principal. */
+    private WorkflowSlaScheduler.SlaCheckResult runScheduler() {
+        var previous = org.springframework.security.core.context.SecurityContextHolder
+                .getContext().getAuthentication();
+        try {
+            org.springframework.security.core.context.SecurityContextHolder.clearContext();
+            return scheduler.runSlaCheckInternal();
+        } finally {
+            org.springframework.security.core.context.SecurityContextHolder
+                    .getContext().setAuthentication(previous);
         }
     }
 
@@ -143,7 +157,7 @@ class WorkflowSlaSchedulerTest {
     @Test
     void noBreachCase_returnsZero() {
         // No instances / approvals → 0 breaches
-        var result = scheduler.runSlaCheckInternal();
+        var result = runScheduler();
         assertThat(result.tenantsProcessed()).isGreaterThanOrEqualTo(1); // at least tenantA, tenantB
         assertThat(result.totalBreaches()).isZero();
         assertThat(result.tenantsFailed()).isZero();
@@ -169,7 +183,7 @@ class WorkflowSlaSchedulerTest {
                 userA);
         approvalService.createApproval(approval, userA);
 
-        var result = scheduler.runSlaCheckInternal();
+        var result = runScheduler();
         assertThat(result.totalBreaches()).isEqualTo(1);
 
         // Verify NO extra audit/approval records were created (idempotent)
@@ -179,9 +193,13 @@ class WorkflowSlaSchedulerTest {
         assertThat(auditCount).isLessThanOrEqualTo(2); // START + ASSIGN
 
         // Verify approval status is still PENDING (monitoring is read-only)
-        var approvalStatus = jdbc.queryForObject(
-                "SELECT status FROM workflow_approval_requests WHERE id = ?",
-                String.class, approval.id());
+        var approvalStatus = new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
+                    return jdbc.queryForObject(
+                            "SELECT status FROM workflow_approval_requests WHERE id = ?",
+                            String.class, approval.id());
+                });
         assertThat(approvalStatus).isEqualTo("PENDING");
     }
 
@@ -211,17 +229,21 @@ class WorkflowSlaSchedulerTest {
                 null, firstStep.requiredRole());
         // Use the JDBC layer to insert an IN_PROGRESS step_instance with a past due_at
         var stepId = UUID.randomUUID();
-        jdbc.update("INSERT INTO workflow_step_instances "
-                + "(id, tenant_id, workflow_instance_id, workflow_step_id, step_key, status, "
-                + "started_at, due_at, attempt_count, version, created_at, updated_at) "
-                + "VALUES (?, ?, ?, ?, ?, 'IN_PROGRESS', ?, ?, 0, 0, ?, ?)",
-                stepId, tenantA, savedInstance.id(), firstStep.id(), firstStep.stepKey(),
-                java.sql.Timestamp.from(Instant.now().minus(3, ChronoUnit.HOURS)),
-                java.sql.Timestamp.from(Instant.now().minus(2, ChronoUnit.HOURS)),
-                java.sql.Timestamp.from(Instant.now()),
-                java.sql.Timestamp.from(Instant.now()));
+        new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .executeWithoutResult(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
+                    jdbc.update("INSERT INTO workflow_step_instances "
+                            + "(id, tenant_id, workflow_instance_id, workflow_step_id, step_key, status, "
+                            + "started_at, due_at, attempt_count, version, created_at, updated_at) "
+                            + "VALUES (?, ?, ?, ?, ?, 'IN_PROGRESS', ?, ?, 0, 0, ?, ?)",
+                            stepId, tenantA, savedInstance.id(), firstStep.id(), firstStep.stepKey(),
+                            java.sql.Timestamp.from(Instant.now().minus(3, ChronoUnit.HOURS)),
+                            java.sql.Timestamp.from(Instant.now().minus(2, ChronoUnit.HOURS)),
+                            java.sql.Timestamp.from(Instant.now()),
+                            java.sql.Timestamp.from(Instant.now()));
+                });
 
-        var result = scheduler.runSlaCheckInternal();
+        var result = runScheduler();
         assertThat(result.totalBreaches()).isGreaterThanOrEqualTo(1); // 1 step breach
     }
 
@@ -253,7 +275,7 @@ class WorkflowSlaSchedulerTest {
         assertThat(tenantABreaches).isEqualTo(1);
 
         // Scheduler aggregating both tenants → 1
-        var result = scheduler.runSlaCheckInternal();
+        var result = runScheduler();
         assertThat(result.totalBreaches()).isEqualTo(1);
         assertThat(result.tenantsProcessed()).isGreaterThanOrEqualTo(2);
     }
@@ -278,7 +300,7 @@ class WorkflowSlaSchedulerTest {
 
         // Run the scheduler 5 times — should always return 1 breach
         for (int i = 0; i < 5; i++) {
-            var result = scheduler.runSlaCheckInternal();
+            var result = runScheduler();
             assertThat(result.totalBreaches()).as("tick " + i).isEqualTo(1);
             assertThat(result.tenantsFailed()).as("tick " + i + " failures").isZero();
         }
@@ -309,7 +331,7 @@ class WorkflowSlaSchedulerTest {
                 userA);
         approvalService.createApproval(approval, userA);
 
-        scheduler.runSlaCheckInternal();
+        runScheduler();
 
         // Verify all audit rows have NULL or valid actor_user_id (no fake user IDs that violate FK)
         // The workflow_transition_audit.actor_user_id is nullable (set by the migration).
@@ -341,15 +363,19 @@ class WorkflowSlaSchedulerTest {
         approvalService.createApproval(approval, userA);
 
         // Run scheduler — should process both tenantA (with breach) and tenantB (no breach)
-        var result = scheduler.runSlaCheckInternal();
+        var result = runScheduler();
         assertThat(result.tenantsProcessed()).isGreaterThanOrEqualTo(2);
         assertThat(result.tenantsFailed()).isZero();
         assertThat(result.totalBreaches()).isEqualTo(1);
 
         // Verify tenantA still has its data intact (scheduler didn't corrupt state)
-        var tenantApprovals = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM workflow_approval_requests WHERE tenant_id = ?",
-                Integer.class, tenantA);
+        var tenantApprovals = new org.springframework.transaction.support.TransactionTemplate(txManager)
+                .execute(status -> {
+                    com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantA);
+                    return jdbc.queryForObject(
+                            "SELECT COUNT(*) FROM workflow_approval_requests WHERE tenant_id = ?",
+                            Integer.class, tenantA);
+                });
         assertThat(tenantApprovals).isEqualTo(1);
     }
 
@@ -357,7 +383,7 @@ class WorkflowSlaSchedulerTest {
 
     @Test
     void schedulerReturnsStructuredResult_withDurationAndCounts() {
-        var result = scheduler.runSlaCheckInternal();
+        var result = runScheduler();
         assertThat(result).isNotNull();
         assertThat(result.tenantsProcessed()).isGreaterThanOrEqualTo(0);
         assertThat(result.tenantsFailed()).isGreaterThanOrEqualTo(0);

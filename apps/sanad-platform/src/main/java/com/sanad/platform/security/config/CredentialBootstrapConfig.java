@@ -8,6 +8,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
 
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
+
 import java.util.UUID;
 
 /**
@@ -80,17 +82,27 @@ public class CredentialBootstrapConfig {
                 return;
             }
 
-            service.bootstrap(
-                    true,
-                    forceReset,
-                    tenantId,
-                    tenantName,
-                    tenantSubdomain,
-                    adminEmail,
-                    adminPassword,
-                    adminDisplayName,
-                    auditActor,
-                    credentialOnly);
+            // G1-i strict-gate contract: the startup bootstrap is a genuinely
+            // PRE-AUTHENTICATION server-managed flow (no actor JWT exists at
+            // CommandLineRunner time). Classify it explicitly like the other
+            // production bootstrap call sites (PerfTestBootstrapConfig,
+            // WorkflowE2eBootstrapConfig) so the strict TenantRlsConnectionHandler
+            // passes the pre-bind lookup through; CredentialBootstrapService
+            // itself completes the HMAC-signed tenant binding before any
+            // tenant-data write, and RLS remains fail-closed (no privilege is
+            // elevated and no policy is bypassed by this classification).
+            TenantRlsPreAuthScope.run(() ->
+                    service.bootstrap(
+                            true,
+                            forceReset,
+                            tenantId,
+                            tenantName,
+                            tenantSubdomain,
+                            adminEmail,
+                            adminPassword,
+                            adminDisplayName,
+                            auditActor,
+                            credentialOnly));
         };
     }
 }

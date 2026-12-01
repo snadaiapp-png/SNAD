@@ -21,10 +21,10 @@ import java.util.UUID;
  *   <li>{@link #setSecurityContext(UUID, UUID)} — sets SecurityContextHolder
  *       with tenant_id in Authentication.details so that
  *       {@code TenantRlsConnectionHandler} applies
- *       {@code SET LOCAL app.tenant_id} inside {@code @Transactional}
+ *       a signed context via {@code app_bind_tenant_ctx} inside {@code @Transactional}
  *       service boundaries.</li>
  *   <li>{@link #deleteTenantRows(NamedParameterJdbcTemplate, TransactionTemplate, UUID, List)}
- *       — runs per-tenant cleanup inside a transaction-local GUC scope so
+ *       — runs per-tenant cleanup with an authenticated tenant and signed scope so
  *       FORCE-RLS tables accept the DELETE.</li>
  * </ul>
  *
@@ -33,6 +33,30 @@ import java.util.UUID;
 public final class RlsTestSupport {
 
     private RlsTestSupport() {}
+
+    /**
+     * Scope an already-open Spring test transaction using the same signed
+     * tenant binding as production. The caller must choose a fixture-owned
+     * tenant and bind before any tenant-data SQL; this grants no RLS bypass.
+     */
+    public static void bindSignedTenant(org.springframework.jdbc.core.JdbcTemplate jdbc,
+                                        UUID fixtureTenantId) {
+        new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                .applyForCurrentTransaction(fixtureTenantId);
+    }
+
+    /**
+     * Named-parameter overload for fixture code built on
+     * {@link NamedParameterJdbcTemplate}. The underlying classic
+     * {@link org.springframework.jdbc.core.JdbcTemplate} shares the same
+     * {@link javax.sql.DataSource} as the surrounding transaction, so the
+     * signed binding applies to the transaction's own connection.
+     */
+    public static void bindSignedTenant(NamedParameterJdbcTemplate jdbc,
+                                        UUID fixtureTenantId) {
+        new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc.getJdbcTemplate())
+                .applyForCurrentTransaction(fixtureTenantId);
+    }
 
     /**
      * Set SecurityContextHolder with the given tenant/user identity.
@@ -58,7 +82,7 @@ public final class RlsTestSupport {
 
     /**
      * Delete rows from the given FORCE-RLS tables for the specified tenant,
-     * using a transaction-local GUC so the RLS WITH CHECK clause accepts
+     * using the production signed binding in a tenant-authenticated transaction so RLS accepts
      * the DELETE.
      *
      * @param jdbc         NamedParameterJdbcTemplate bound to the same DataSource
@@ -70,15 +94,19 @@ public final class RlsTestSupport {
                                          TransactionTemplate transactions,
                                          UUID tenantId,
                                          List<String> tables) {
-        transactions.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource("t", tenantId.toString()),
-                    String.class);
-            for (String table : tables) {
-                jdbc.update("DELETE FROM " + table + " WHERE tenant_id = :t",
-                        new MapSqlParameterSource("t", tenantId));
-            }
-        });
+        Authentication previous = SecurityContextHolder.getContext().getAuthentication();
+        try {
+            // Fixture-only authenticated identity. The production handler
+            // performs the HMAC-signed transaction bind before any SQL.
+            setSecurityContext(tenantId, UUID.randomUUID());
+            transactions.executeWithoutResult(status -> {
+                for (String table : tables) {
+                    jdbc.update("DELETE FROM " + table + " WHERE tenant_id = :t",
+                            new MapSqlParameterSource("t", tenantId));
+                }
+            });
+        } finally {
+            SecurityContextHolder.getContext().setAuthentication(previous);
+        }
     }
 }

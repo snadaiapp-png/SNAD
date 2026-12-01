@@ -193,6 +193,13 @@ class ContactOwnershipCanonicalizationSpringPostgresTest {
         rawJdbc = new NamedParameterJdbcTemplate(rawDataSource);
         rawTxn = new TransactionTemplate(
                 new org.springframework.jdbc.datasource.DataSourceTransactionManager(rawDataSource));
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the raw fixture path binds the HMAC-signed tenant
+        // context (the raw GUC write is untrusted and fails closed).
+        com.sanad.platform.security.rls.TenantRlsRuntimePolicy.install(new com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy(
+                new com.sanad.platform.security.rls.TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
         rawContactRepo = new JdbcContactRepository(rawJdbc);
         rawParticipantRepo = new JdbcEntityParticipantRepository(rawJdbc);
 
@@ -980,8 +987,11 @@ class ContactOwnershipCanonicalizationSpringPostgresTest {
     }
 
     private static void setRawGuc(UUID t) {
-        rawJdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                new MapSqlParameterSource().addValue("t", t.toString()), String.class);
+        // V20261124_1/_2: the raw GUC write is untrusted and fails closed; the
+        // fixture binds the HMAC-signed tenant context inside the same Spring
+        // transaction block (raw DataSource shares the tx-bound connection).
+        new com.sanad.platform.security.rls.TenantRlsTransactionContext(rawJdbc.getJdbcTemplate())
+                .applyForCurrentTransaction(t);
     }
 
     private UUID seedContact(UUID ownerId, String givenName) {

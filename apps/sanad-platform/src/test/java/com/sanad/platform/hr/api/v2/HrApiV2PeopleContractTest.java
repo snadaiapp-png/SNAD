@@ -31,7 +31,6 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -74,8 +73,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  *   <li>cross-tenant reads fail closed as 404 HRM_PERSON_NOT_FOUND</li>
  * </ul>
  *
- * <p>PostgreSQL Direct only — tenant rows are seeded over real JDBC with the
- * tenant GUC (fail-closed FORCE RLS), never mocked.
+ * <p>PostgreSQL Direct only — tenant rows are seeded over real JDBC under
+ * HMAC-signed tenant bindings (fail-closed FORCE RLS), never mocked.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -632,11 +631,9 @@ class HrApiV2PeopleContractTest {
 
     private UUID seedPlatformUser() {
         UUID userId = UUID.randomUUID();
-        // public.users is FORCE RLS (V20261011_3). executePlain opens a fresh
-        // Connection with no tenant GUC, so the RLS WITH CHECK clause rejects the
-        // INSERT. Use executeAsTenant so SET app.tenant_id fires on the SAME
-        // Connection as the INSERT (session-level GUC is fine — Connection is
-        // closed right after, no HikariCP reuse, no leak).
+        // public.users is FORCE RLS (V20261011_3). The INSERT runs inside ONE
+        // signed-bound explicit transaction (executeAsTenant) so the enforced
+        // WITH CHECK clause accepts the seeded row for TENANT.
         executeAsTenant(TENANT, "INSERT INTO users (id, tenant_id, email, display_name, status, password_hash, created_at, updated_at) " +
                         "VALUES (?, ?, ?, 'Platform User', 'ACTIVE', 'test-hash', NOW(), NOW())",
                 ps -> {
@@ -648,14 +645,29 @@ class HrApiV2PeopleContractTest {
     }
 
     private int auditRowsFor(UUID personId) {
-        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
-             Statement st = c.createStatement()) {
-            st.execute("SET app.tenant_id = '" + TENANT + "'");
-            ResultSet rs = st.executeQuery(
-                    "SELECT count(*) FROM hr_audit_ledger WHERE resource_type = 'HR_PERSON_PRIVATE' " +
-                            "AND resource_id = '" + personId + "' AND result = 'SUCCESS'");
-            rs.next();
-            return rs.getInt(1);
+        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
+            // hr_audit_ledger is FORCE RLS and tenant-scoped: the verification
+            // count runs inside ONE signed-bound explicit transaction
+            // (V20261124_1/_2 contract) instead of the rejected raw session GUC.
+            c.setAutoCommit(false);
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(c, TENANT);
+            try {
+                int rows;
+                try (PreparedStatement ps = c.prepareStatement(
+                        "SELECT count(*) FROM hr_audit_ledger WHERE resource_type = 'HR_PERSON_PRIVATE' " +
+                                "AND resource_id = ? AND result = 'SUCCESS'")) {
+                    ps.setObject(1, personId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        rs.next();
+                        rows = rs.getInt(1);
+                    }
+                }
+                c.commit();
+                return rows;
+            } catch (Exception failure) {
+                c.rollback();
+                throw failure;
+            }
         } catch (Exception e) {
             throw new IllegalStateException("Audit verification failed", e);
         }
@@ -675,14 +687,25 @@ class HrApiV2PeopleContractTest {
         void bind(PreparedStatement ps) throws Exception;
     }
 
-    /** Session GUC + autocommit insert (proven fail-closed RLS pattern). */
+    /**
+     * Signed-bound seed transaction (V20261124_1/_2 contract): the raw
+     * session GUC ({@code SET app.tenant_id}) is rejected by the enforced
+     * FORCE-RLS policies, so tenant-data statements run inside ONE explicit
+     * transaction carrying the HMAC-signed binding protocol.
+     */
     private void executeAsTenant(UUID tenantId, String sql, SqlBinder binder) {
-        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
-             Statement st = c.createStatement()) {
-            st.execute("SET app.tenant_id = '" + tenantId + "'");
-            try (PreparedStatement ps = c.prepareStatement(sql)) {
-                binder.bind(ps);
-                ps.executeUpdate();
+        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
+            c.setAutoCommit(false);
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(c, tenantId);
+            try {
+                try (PreparedStatement ps = c.prepareStatement(sql)) {
+                    binder.bind(ps);
+                    ps.executeUpdate();
+                }
+                c.commit();
+            } catch (Exception failure) {
+                c.rollback();
+                throw failure;
             }
         } catch (Exception e) {
             throw new IllegalStateException("Seed failed: " + e.getMessage(), e);

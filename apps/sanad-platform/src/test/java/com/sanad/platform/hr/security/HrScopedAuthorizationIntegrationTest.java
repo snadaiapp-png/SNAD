@@ -3,6 +3,7 @@ package com.sanad.platform.hr.security;
 import com.sanad.platform.access.AccessDecisionResponse;
 import com.sanad.platform.access.evaluation.CapabilityEvaluationService;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -88,14 +89,16 @@ class HrScopedAuthorizationIntegrationTest {
         UUID tenantId = UUID.randomUUID();
         UUID capabilityId = UUID.randomUUID();
         seedTenantAndCapability(tenantId, capabilityId, "TEST.WS4.PRINCIPAL." + capabilityId);
-        setTenant(tenantId);
-        assertThatThrownBy(() -> {
+        // The INSERT runs inside a signed-bound transaction (G1 signed-RLS
+        // contract): the row passes RLS and is rejected by the canonical
+        // principal CHECK constraint (23514), not by the tenant policy.
+        assertThatThrownBy(() -> inSignedTenantTx(tenantId, () -> {
             try (PreparedStatement ps = connection.prepareStatement(
                     "INSERT INTO access_scope_grants (tenant_id, capability_id, scope_type, status) " +
                             "VALUES (?, ?, 'TENANT', 'ACTIVE')")) {
                 ps.setObject(1, tenantId); ps.setObject(2, capabilityId); ps.executeUpdate();
             }
-        }).isInstanceOf(SQLException.class)
+        })).isInstanceOf(SQLException.class)
           .satisfies(error -> assertThat(((SQLException) error).getSQLState()).isEqualTo("23514"));
     }
 
@@ -105,15 +108,16 @@ class HrScopedAuthorizationIntegrationTest {
         UUID userId = UUID.randomUUID();
         UUID capabilityId = UUID.randomUUID();
         seedTenantAndCapability(tenantId, capabilityId, "TEST.WS4.DIRECT." + capabilityId);
-        setTenant(tenantId);
-        assertThatThrownBy(() -> {
+        // Signed-bound transaction: the row passes RLS and is rejected by the
+        // governance-metadata CHECK constraint (23514).
+        assertThatThrownBy(() -> inSignedTenantTx(tenantId, () -> {
             try (PreparedStatement ps = connection.prepareStatement(
                     "INSERT INTO access_scope_grants " +
                             "(tenant_id, user_id, capability_id, scope_type, is_direct_exception, status) " +
                             "VALUES (?, ?, ?, 'SELF', TRUE, 'ACTIVE')")) {
                 ps.setObject(1, tenantId); ps.setObject(2, userId); ps.setObject(3, capabilityId); ps.executeUpdate();
             }
-        }).isInstanceOf(SQLException.class)
+        })).isInstanceOf(SQLException.class)
           .satisfies(error -> assertThat(((SQLException) error).getSQLState()).isEqualTo("23514"));
     }
 
@@ -135,7 +139,6 @@ class HrScopedAuthorizationIntegrationTest {
         UUID organizationId = UUID.randomUUID();
         String capability = "TEST.WS4.NOSCOPE." + capabilityId;
         seedTenantAndCapability(tenantId, capabilityId, capability);
-        setTenant(tenantId);
 
         Object service = newScopedService(coarseAllow(tenantId, userId, organizationId, capability, roleId));
         Object request = newRequest(tenantId, userId, capability,
@@ -156,11 +159,12 @@ class HrScopedAuthorizationIntegrationTest {
         UUID orgB = UUID.randomUUID();
         String capability = "TEST.WS4.ORG." + capabilityId;
         seedTenantAndCapability(tenantId, capabilityId, capability);
-        setTenant(tenantId);
-        jdbc.update("INSERT INTO access_scope_grants " +
+        // Signed-bound seed transaction (access_scope_grants is FORCE RLS).
+        inSignedTenantTx(tenantId, () ->
+                jdbc.update("INSERT INTO access_scope_grants " +
                         "(tenant_id,role_id,capability_id,scope_type,organization_id,status,effective_from) " +
                         "VALUES (?,?,?,'ORGANIZATION',?,'ACTIVE',TIMESTAMPTZ '2026-01-01 00:00:00+00')",
-                tenantId, roleId, capabilityId, orgA);
+                tenantId, roleId, capabilityId, orgA));
 
         Object service = newScopedService(coarseAllow(tenantId, userId, orgA, capability, roleId));
         Instant authTime = Instant.parse("2026-09-03T00:00:00Z");
@@ -210,7 +214,23 @@ class HrScopedAuthorizationIntegrationTest {
     private Object authorize(Object service, Object request) throws Exception {
         Class<?> requestType = Class.forName("com.sanad.platform.security.scope.ScopedAuthorizationRequest");
         Method method = service.getClass().getMethod("authorize", requestType);
-        return method.invoke(service, request);
+        // Signed RLS contract (V20261124_1/_2): the scope-grant and resource
+        // context queries are tenant-scoped FORCE RLS — the whole authorize
+        // call runs inside ONE signed-bound transaction on the fixture
+        // connection (the ScopedAuthorizationService joins this transaction).
+        UUID tenantId = (UUID) requestType.getMethod("tenantId").invoke(request);
+        connection.setAutoCommit(false);
+        TenantGucDataSource.bindSignedContext(connection, tenantId);
+        try {
+            Object decision = method.invoke(service, request);
+            connection.commit();
+            return decision;
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
+        }
     }
 
     private static Object accessor(Object target, String method) throws Exception {
@@ -218,7 +238,8 @@ class HrScopedAuthorizationIntegrationTest {
     }
 
     private void seedTenantAndCapability(UUID tenantId, UUID capabilityId, String capabilityCode) throws Exception {
-        resetTenant();
+        // tenants and access_capabilities are control-plane tables (no tenant
+        // binding required — and none may be forged).
         try (PreparedStatement ps = connection.prepareStatement(
                 "INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) VALUES (?,?,?,'ACTIVE',NOW(),NOW())")) {
             ps.setObject(1, tenantId); ps.setString(2, "WS4-T2-" + tenantId);
@@ -230,13 +251,24 @@ class HrScopedAuthorizationIntegrationTest {
         }
     }
 
-    private void setTenant(UUID tenantId) throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString()); ps.execute();
+    /**
+     * Runs the work inside ONE explicit transaction carrying the HMAC-signed
+     * tenant binding (G1 signed-RLS contract V20261124_1/_2). The raw session
+     * GUC is untrusted and fails closed.
+     */
+    private void inSignedTenantTx(UUID tenantId, SqlWork work) throws Exception {
+        try {
+            connection.setAutoCommit(false);
+            TenantGucDataSource.bindSignedContext(connection, tenantId);
+            work.run();
+            connection.commit();
+        } catch (Exception e) {
+            try { if (!connection.getAutoCommit()) connection.rollback(); } catch (SQLException ignored) { }
+            throw e;
+        } finally {
+            connection.setAutoCommit(true);
         }
     }
 
-    private void resetTenant() throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', '', false)")) { ps.execute(); }
-    }
+    private interface SqlWork { void run() throws Exception; }
 }

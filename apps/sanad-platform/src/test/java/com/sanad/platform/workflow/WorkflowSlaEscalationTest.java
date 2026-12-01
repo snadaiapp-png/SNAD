@@ -51,6 +51,8 @@ class WorkflowSlaEscalationTest {
     @BeforeEach
     void setUp() {
         tenantId = UUID.randomUUID();
+        // Explicit signed scope for the test-managed transaction (no raw GUC).
+        WorkflowSignedFixtureSupport.bind(jdbc, tenantId);
         userId = UUID.randomUUID();
         var now = Timestamp.from(Instant.now());
 
@@ -61,7 +63,7 @@ class WorkflowSlaEscalationTest {
         // G0 fail-closed RLS (V20260905_5): set_config MUST be set BEFORE the
         // INSERT INTO users so that RLS sees the tenant context on the same
         // connection within this @Transactional setUp().
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
+        // Signed fixture scope was bound before any tenant-data SQL.
 
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                         + "VALUES (?, ?, ?, 'Escalation User', 'ACTIVE', 'dummy', ?, ?)",

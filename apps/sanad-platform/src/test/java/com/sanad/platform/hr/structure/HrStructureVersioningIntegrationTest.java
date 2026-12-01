@@ -7,6 +7,8 @@ import com.sanad.platform.hr.structure.domain.HrOrgUnit;
 import com.sanad.platform.hr.structure.domain.HrOrgUnitVersion;
 import com.sanad.platform.hr.structure.domain.HrPositionVersion;
 import com.sanad.platform.hr.structure.infrastructure.JdbcHrStructureRepository;
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -14,11 +16,13 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.UUID;
@@ -36,6 +40,7 @@ class HrStructureVersioningIntegrationTest {
 
     private Connection conn;
     private DriverManagerDataSource dataSource;
+    private com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private static String ISOLATED_URL;
     private static final String DB_URL = System.getenv().getOrDefault("SPRING_DATASOURCE_URL", "jdbc:postgresql://localhost:5432/sanad");
     private static final String DB_USER = System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "sanad");
@@ -66,13 +71,23 @@ class HrStructureVersioningIntegrationTest {
         flyway.migrate();
         conn = dataSource.getConnection();
         conn.setAutoCommit(true);
+        // Signed RLS contract (V20261124_2 + G1-i strict gate): no Spring context
+        // exists in this PostgreSQL-Direct fixture, so the documented disposable
+        // signing policy is installed explicitly and restored after each test.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(
+                new JdbcTemplate(new SingleConnectionDataSource(conn, true)));
         repository = new JdbcHrStructureRepository(dataSource);
         structureService = new HrStructureService(repository);
     }
 
     @AfterEach
     void cleanup() throws Exception {
-        if (conn != null && !conn.isClosed()) conn.close();
+        try {
+            if (conn != null && !conn.isClosed()) conn.close();
+        } finally {
+            TenantSignedConnectionBinder.clearThreadBinding();
+            PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== FIXTURE HELPERS ====================
@@ -86,33 +101,66 @@ class HrStructureVersioningIntegrationTest {
         }
     }
 
+    /** Tenant-data seed: signed short transaction (the repository commits in its own signed transactions). */
     private UUID seedOrganization(UUID tenantId) throws Exception {
         UUID orgId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) VALUES (?, ?, 'Test Org', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, orgId);
-            ps.setObject(2, tenantId);
-            ps.executeUpdate();
-        }
+        inSignedTenantUpdate(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) VALUES (?, ?, 'Test Org', 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, orgId);
+                ps.setObject(2, tenantId);
+                ps.executeUpdate();
+            }
+        });
         return orgId;
     }
 
+    /** Tenant-data seed: signed short transaction (see seedOrganization). */
     private UUID seedLegacyPosition(UUID tenantId) throws Exception {
         UUID posId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_positions (id, tenant_id, title, code, status, created_at, updated_at) VALUES (?, ?, 'Legacy Pos', ?, 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, posId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, "POS-" + posId.toString().substring(0, 8));
-            ps.executeUpdate();
-        }
+        inSignedTenantUpdate(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_positions (id, tenant_id, title, code, status, created_at, updated_at) VALUES (?, ?, 'Legacy Pos', ?, 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, posId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, "POS-" + posId.toString().substring(0, 8));
+                ps.executeUpdate();
+            }
+        });
         return posId;
     }
 
-    private void setTenant(UUID tenantId) throws Exception {
-        try (Statement s = conn.createStatement()) {
-            s.execute("SET app.tenant_id = '" + tenantId + "'");
+    /**
+     * Signed RLS contract: the raw {@code SET app.tenant_id} fixture GUC is
+     * untrusted after V20261124_2; tenant-data statements authenticate the
+     * fixture tenant through the production HMAC binding protocol
+     * (app_bind_tenant_ctx) in a short explicit transaction instead.
+     */
+    private void inSignedTenantUpdate(UUID tenantId, SqlWork work) throws Exception {
+        try {
+            conn.setAutoCommit(false);
+            TenantSignedConnectionBinder.bind(conn, tenantId);
+            work.run();
+            conn.commit();
+        } catch (Exception | AssertionError e) {
+            try { conn.rollback(); } catch (SQLException rb) { e.addSuppressed(rb); }
+            throw e;
+        } finally {
+            try {
+                conn.setAutoCommit(true);
+            } finally {
+                TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
+    }
+
+    @FunctionalInterface
+    private interface SqlWork {
+        void run() throws Exception;
+    }
+
+    private void inSignedTenantQuery(UUID tenantId, SqlWork work) throws Exception {
+        inSignedTenantUpdate(tenantId, work);
     }
 
     private static final LocalDate D1 = LocalDate.of(2026, 1, 1);
@@ -125,7 +173,6 @@ class HrStructureVersioningIntegrationTest {
     void orgUnitStableIdentity_persisted() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
 
         HrOrgUnit unit = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "OU-001");
@@ -140,7 +187,6 @@ class HrStructureVersioningIntegrationTest {
     void orgUnitStableCode_uniquePerTenantOrg() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
 
         HrOrgUnit u1 = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "DUP-CODE");
@@ -157,7 +203,6 @@ class HrStructureVersioningIntegrationTest {
     void orgUnitVersion_persisted() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrOrgUnit unit = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "OU-V");
         repository.saveOrgUnit(unit);
@@ -178,7 +223,6 @@ class HrStructureVersioningIntegrationTest {
     void orgUnitVersionsCannotOverlap() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrOrgUnit unit = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "OU-OVL");
         repository.saveOrgUnit(unit);
@@ -203,7 +247,6 @@ class HrStructureVersioningIntegrationTest {
     void orgUnitAdjacentPeriodsAllowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrOrgUnit unit = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "OU-ADJ");
         repository.saveOrgUnit(unit);
@@ -228,7 +271,6 @@ class HrStructureVersioningIntegrationTest {
     void orgHierarchy_parentVersioningSupported() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrOrgUnit parent = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "PARENT");
         HrOrgUnit child = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "CHILD");
@@ -251,7 +293,6 @@ class HrStructureVersioningIntegrationTest {
     void orgHierarchyRejectsCycleForOverlappingEffectivePeriod() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrOrgUnit a = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "A");
         HrOrgUnit b = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "B");
@@ -272,7 +313,6 @@ class HrStructureVersioningIntegrationTest {
     void nonOverlappingHistoricalHierarchyDoesNotFalseCycle() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrOrgUnit a = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "A2");
         HrOrgUnit b = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "B2");
@@ -306,7 +346,6 @@ class HrStructureVersioningIntegrationTest {
     void rejectedHierarchyCycleDoesNotMutateExistingVersion() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrOrgUnit a = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "A-ATM");
         HrOrgUnit b = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "B-ATM");
@@ -362,7 +401,6 @@ class HrStructureVersioningIntegrationTest {
     void jobStableIdentity_persisted() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
 
         HrJob job = new HrJob(UUID.randomUUID(), tenantId, orgId, "JOB-001");
@@ -376,7 +414,6 @@ class HrStructureVersioningIntegrationTest {
     void jobVersion_persisted() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrJob job = new HrJob(UUID.randomUUID(), tenantId, orgId, "JOB-V");
         repository.saveJob(job);
@@ -397,7 +434,6 @@ class HrStructureVersioningIntegrationTest {
     void jobVersionsCannotOverlap() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrJob job = new HrJob(UUID.randomUUID(), tenantId, orgId, "JOB-OVL");
         repository.saveJob(job);
@@ -419,7 +455,6 @@ class HrStructureVersioningIntegrationTest {
     void jobAdjacentPeriodsAllowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         HrJob job = new HrJob(UUID.randomUUID(), tenantId, orgId, "JOB-ADJ");
         repository.saveJob(job);
@@ -440,18 +475,21 @@ class HrStructureVersioningIntegrationTest {
     void positionStableIdentity_reusesHrPositions() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID posId = seedLegacyPosition(tenantId);
 
-        // Verify hr_positions row exists (legacy table preserved)
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT id FROM hr_positions WHERE id = ? AND tenant_id = ?")) {
-            ps.setObject(1, posId);
-            ps.setObject(2, tenantId);
-            try (ResultSet rs = ps.executeQuery()) {
-                assertThat(rs.next()).isTrue();
+        // Verify hr_positions row exists (legacy table preserved).
+        // Signed RLS contract: the read authenticates the fixture tenant through
+        // the production HMAC binding protocol (raw session GUC is untrusted).
+        inSignedTenantQuery(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT id FROM hr_positions WHERE id = ? AND tenant_id = ?")) {
+                ps.setObject(1, posId);
+                ps.setObject(2, tenantId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                }
             }
-        }
+        });
     }
 
     // ==================== N. LEGACY POSITION COMPATIBILITY ====================
@@ -477,7 +515,6 @@ class HrStructureVersioningIntegrationTest {
     void positionVersion_persisted() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID posId = seedLegacyPosition(tenantId);
 
@@ -497,7 +534,6 @@ class HrStructureVersioningIntegrationTest {
     void positionVersionsCannotOverlap() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID posId = seedLegacyPosition(tenantId);
 
@@ -519,7 +555,6 @@ class HrStructureVersioningIntegrationTest {
     void positionAdjacentPeriodsAllowed() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
         UUID posId = seedLegacyPosition(tenantId);
 
@@ -566,17 +601,16 @@ class HrStructureVersioningIntegrationTest {
     void newTask3Tables_failClosedWithoutTenantContext() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID orgId = seedOrganization(tenantId);
 
         // Insert a row with tenant context
         HrOrgUnit unit = new HrOrgUnit(UUID.randomUUID(), tenantId, orgId, "OU-FC");
         repository.saveOrgUnit(unit);
 
-        // Reset tenant context — SELECT must return 0 rows
-        try (Statement s = conn.createStatement()) {
-            s.execute("RESET app.tenant_id");
-        }
+        // No signed tenant binding on this fresh autocommit statement — the
+        // V20261124_2 contract replaces the deprecated RESET app.tenant_id raw
+        // GUC manipulation: with no HMAC-validated context the policy validator
+        // returns NULL and the SELECT must fail closed (0 rows).
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT COUNT(*) FROM hr_org_units")) {
             try (ResultSet rs = ps.executeQuery()) {

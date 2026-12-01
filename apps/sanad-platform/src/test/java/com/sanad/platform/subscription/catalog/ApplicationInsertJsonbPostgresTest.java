@@ -1,6 +1,7 @@
 package com.sanad.platform.subscription.catalog;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -58,7 +59,14 @@ class ApplicationInsertJsonbPostgresTest {
     @Test
     void insertWithNonNullSupportedCountriesAndDependenciesPersists() {
         String code = "JSONB_PROBE_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-        ApplicationEntity created = catalogService.create(entity(code, List.of("SA", "AE"), List.of("CRM")));
+        // applications is a PLATFORM-scoped catalog (V20260829_1: intentionally
+        // NOT tenant-scoped, no RLS and no tenant identity). The repository
+        // methods are @Transactional, so the fixture explicitly classifies the
+        // catalog write path as the documented pre-authentication scope — this
+        // only suppresses the connection handler's context-missing rejection;
+        // it neither bypasses RLS nor weakens any security expectation.
+        ApplicationEntity created = TenantRlsPreAuthScope.call(
+                () -> catalogService.create(entity(code, List.of("SA", "AE"), List.of("CRM"))));
 
         var row = jdbc.queryForMap(
                 "SELECT code, supported_countries::text AS sc, dependencies::text AS deps "
@@ -72,7 +80,8 @@ class ApplicationInsertJsonbPostgresTest {
     @Test
     void insertWithNullListsStillPersists() {
         String code = "JSONB_NULL_" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-        ApplicationEntity created = catalogService.create(entity(code, null, null));
+        ApplicationEntity created = TenantRlsPreAuthScope.call(
+                () -> catalogService.create(entity(code, null, null)));
         Integer count = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM applications WHERE id = ?", Integer.class, created.getId());
         assertThat(count).isEqualTo(1);

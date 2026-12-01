@@ -1,5 +1,8 @@
 package com.sanad.platform.platformiam;
 
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
@@ -14,6 +17,11 @@ class PlatformOwnerExecutiveAdminPostgresAcceptanceTest {
     private static final UUID CONTROL_TENANT_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
     private static final UUID OWNER_USER_ID = UUID.fromString("00000000-0000-0000-0000-000000000010");
     private static final String OWNER_EMAIL = "snad.ai.app@gmail.com";
+
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     private DataSource dataSource;
 
     @BeforeAll void setupDatabase() {
@@ -27,9 +35,33 @@ class PlatformOwnerExecutiveAdminPostgresAcceptanceTest {
         dataSource = new DriverManagerDataSource(isolatedUrl, username, password);
     }
 
+    @AfterEach
+    void clearSignedTenantBindingMarker() {
+        // TenantSignedConnectionBinder contract: manually managed unwrapped
+        // connections must clear the thread-scoped binding marker after the
+        // transaction ends (including the implicit rollback on close).
+        TenantSignedConnectionBinder.clearThreadBinding();
+    }
+
+    /**
+     * Get a connection bound to the control tenant with the HMAC-SIGNED
+     * tenant context.
+     *
+     * <p>G1 signed-context contract (V20261124_1/_2): the legacy raw
+     * {@code SET app.tenant_id = ...} session GUC is untrusted — the enforced
+     * RLS policies read {@code public.app_tenant_ctx_text()} (HMAC-validated)
+     * and fail closed on the raw write, which silently returned zero rows for
+     * every control-tenant verification read. The read-only probes below
+     * therefore run inside one explicit caller-managed transaction bound with
+     * the signed protocol (slot → mint → SECURITY DEFINER bind → validate).
+     */
     private Connection controlTenantConnection() throws Exception {
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                true));
         Connection conn = dataSource.getConnection();
-        try (Statement stmt = conn.createStatement()) { stmt.execute("SET app.tenant_id = '" + CONTROL_TENANT_ID + "'"); }
+        conn.setAutoCommit(false);
+        TenantSignedConnectionBinder.bind(conn, CONTROL_TENANT_ID);
         return conn;
     }
 
@@ -65,12 +97,18 @@ class PlatformOwnerExecutiveAdminPostgresAcceptanceTest {
     }
 
     @Test void platformOwnerNeverExistsOutsideTheControlTenant() throws Exception {
+        // Control-plane read without any tenant context — since V20261124_2 the
+        // tenant-scoped tables fail closed here (0 visible rows), which keeps
+        // this negative assertion's expectation intact.
         try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM user_role_assignments ura JOIN roles r ON r.id=ura.role_id AND r.tenant_id=ura.tenant_id WHERE r.code='PLATFORM_OWNER' AND ura.tenant_id<>?")) {
             ps.setObject(1, CONTROL_TENANT_ID); try (ResultSet rs = ps.executeQuery()) { rs.next(); assertThat(rs.getInt(1)).isZero(); }
         }
     }
 
     @Test void platformMembershipRlsDoesNotLeakOwnerIntoAnotherTenantContext() throws Exception {
+        // Negative fail-closed surface: the raw app.tenant_id write carries no
+        // HMAC mac, so app_tenant_ctx_text() returns NULL and the enforced
+        // policies expose zero rows — the owner membership must not leak.
         UUID otherTenant = UUID.fromString("ffffffff-ffff-ffff-ffff-ffffffffffff");
         try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
             stmt.execute("SET app.tenant_id = '" + otherTenant + "'");

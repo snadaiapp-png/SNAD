@@ -1,6 +1,9 @@
 package com.sanad.platform.access.evaluation;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -34,6 +37,10 @@ class ProtectedRoleRegistrySchemaPostgresTest {
             "SPRING_DATASOURCE_USERNAME", "sanad");
     private static final String PASSWORD = System.getenv().getOrDefault(
             "SPRING_DATASOURCE_PASSWORD", "");
+
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     @BeforeAll
     static void requirePostgreSqlDirect() {
@@ -76,25 +83,41 @@ class ProtectedRoleRegistrySchemaPostgresTest {
             });
             assertThat(customAdmin.getSQLState()).isEqualTo("23514");
 
-            for (UUID tenantId : tenantIds(connection)) {
-                setTenant(connection, tenantId);
-                try (PreparedStatement ps = connection.prepareStatement("""
-                        SELECT role_origin, template_key, status
-                          FROM roles
-                         WHERE tenant_id = ?
-                           AND code = 'TENANT_ADMIN'
-                        """)) {
-                    ps.setObject(1, tenantId);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        assertThat(rs.next())
-                                .as("TENANT_ADMIN must exist for tenant %s", tenantId)
-                                .isTrue();
-                        assertThat(rs.getString("role_origin")).isEqualTo("SNAD_TEMPLATE");
-                        assertThat(rs.getString("template_key")).isEqualTo("TENANT_ADMIN");
-                        assertThat(rs.getString("status")).isEqualTo("ACTIVE");
-                        assertThat(rs.next()).isFalse();
+            // G1 REV3 — install the documented fixture signer: the enforced
+            // V20261124_2 policies validate the HMAC-signed context, so the
+            // migrated TENANT_ADMIN seed rows are only visible to a signed-bound
+            // transaction (the legacy raw set_config('app.tenant_id', ...)
+            // session GUC fails closed and hid them).
+            TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                    new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                    true));
+            // The signed binding is transaction-local — one caller-managed
+            // transaction re-binds per tenant (last call wins).
+            connection.setAutoCommit(false);
+            try {
+                for (UUID tenantId : tenantIds(connection)) {
+                    TenantSignedConnectionBinder.bind(connection, tenantId);
+                    try (PreparedStatement ps = connection.prepareStatement("""
+                            SELECT role_origin, template_key, status
+                              FROM roles
+                             WHERE tenant_id = ?
+                               AND code = 'TENANT_ADMIN'
+                            """)) {
+                        ps.setObject(1, tenantId);
+                        try (ResultSet rs = ps.executeQuery()) {
+                            assertThat(rs.next())
+                                    .as("TENANT_ADMIN must exist for tenant %s", tenantId)
+                                    .isTrue();
+                            assertThat(rs.getString("role_origin")).isEqualTo("SNAD_TEMPLATE");
+                            assertThat(rs.getString("template_key")).isEqualTo("TENANT_ADMIN");
+                            assertThat(rs.getString("status")).isEqualTo("ACTIVE");
+                            assertThat(rs.next()).isFalse();
+                        }
                     }
                 }
+            } finally {
+                connection.rollback();
+                TenantSignedConnectionBinder.clearThreadBinding();
             }
         }
     }
@@ -105,14 +128,6 @@ class ProtectedRoleRegistrySchemaPostgresTest {
 
     private static String isolatedUrl() {
         return MigrationTestSchemaSupport.getIsolatedJdbcUrl(SOURCE_URL);
-    }
-
-    private static void setTenant(Connection connection, UUID tenantId) throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString());
-            ps.executeQuery();
-        }
     }
 
     private static List<String> readProtectedCodes(Connection connection) throws SQLException {

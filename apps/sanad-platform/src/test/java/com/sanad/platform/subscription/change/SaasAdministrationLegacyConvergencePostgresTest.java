@@ -6,6 +6,9 @@ import com.sanad.platform.admin.service.PlatformAuditService;
 import com.sanad.platform.admin.service.SaasAdministrationService;
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 import com.sanad.platform.module.entitlement.SubscriptionEntitlementListener;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.subscription.item.SubscriptionItemRepository;
 import com.sanad.platform.subscription.pricing.PriceRepository;
 import com.sanad.platform.subscription.pricing.PriceResolver;
@@ -98,6 +101,16 @@ class SaasAdministrationLegacyConvergencePostgresTest {
                 System.getenv().getOrDefault("SPRING_DATASOURCE_URL", "jdbc:postgresql://localhost:5432/sanad"),
                 System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "sanad"),
                 System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", ""));
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so fixture transactions bind the HMAC-signed tenant
+        // context — the raw app.tenant_id GUC write is untrusted and fails
+        // closed since V20261124_2. Disposable topology only (fixture key
+        // provisioned DB-side by the same migration chain); never production
+        // evidence.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
     }
 
     @BeforeEach
@@ -193,7 +206,11 @@ class SaasAdministrationLegacyConvergencePostgresTest {
 
     private UUID createSubscription(UUID tenantId, UUID planId, Integer trialDays) {
         return transactions.execute(status -> {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantId + "', true)");
+            // Signed binding (V20261124_1/_2): the production service call runs
+            // under the HMAC-signed context of the acting tenant (slot -> mint
+            // -> SECURITY DEFINER bind) — the raw GUC write is rejected by the
+            // enforced policies and never forged here.
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return legacy.createSubscription(
                     new CreateSubscriptionRequest(tenantId, planId, "MONTHLY", 2, trialDays), null).id();
         });
@@ -212,24 +229,27 @@ class SaasAdministrationLegacyConvergencePostgresTest {
     //
     // V20261029_1/V20261029_2 protect tenant_subscriptions, subscription_items,
     // subscription_commands, subscription_change_events and billing_invoices
-    // with ENABLE+FORCE RLS and an empty-GUC fail-closed predicate. This test
-    // wires the production services against a raw JdbcTemplate (no tenant
-    // connection layer), so every transaction and verification read must bind
-    // app.tenant_id itself — mirroring what TenantRlsConnectionHandler does
-    // for real request traffic in production.
+    // with ENABLE+FORCE RLS and an empty-context fail-closed predicate; the
+    // enforced policies read the HMAC-validated app_tenant_ctx_text()
+    // (V20261124_1/_2). This test wires the production services against a raw
+    // JdbcTemplate (no tenant connection layer), so every transaction and
+    // verification read must bind the SIGNED tenant context itself — the same
+    // HMAC protocol TenantRlsConnectionHandler executes for real request
+    // traffic in production. Raw set_config writes are not a substitute: the
+    // context validator returns NULL for them and every write fails closed.
     // ---------------------------------------------------------------
 
-    /** Runs {@code body} inside a transaction with app.tenant_id bound (transaction-local). */
+    /** Runs {@code body} inside a transaction with the signed tenant context bound (transaction-local). */
     private <T> T inTenantScope(UUID tenantScope, java.util.function.Supplier<T> body) {
         return transactions.execute(status -> {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantScope + "', true)");
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantScope);
             return body.get();
         });
     }
 
     private void inTenantScope(UUID tenantScope, Runnable body) {
         transactions.executeWithoutResult(status -> {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenantScope + "', true)");
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantScope);
             body.run();
         });
     }
@@ -394,7 +414,7 @@ class SaasAdministrationLegacyConvergencePostgresTest {
         UUID subscriptionId = createSubscription(tenant, planA, 14);
 
         transactions.executeWithoutResult(status -> {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenant + "', true)");
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             legacy.changePlan(subscriptionId,
                     new ChangeSubscriptionPlanRequest(planB, "MONTHLY", "NEXT_CYCLE", "scheduled"), null);
         });
@@ -404,7 +424,7 @@ class SaasAdministrationLegacyConvergencePostgresTest {
         assertThat(anchors(tenant, subscriptionId).get("pending_plan_id")).isEqualTo(planB);
 
         transactions.executeWithoutResult(status -> {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenant + "', true)");
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             legacy.renewSubscription(subscriptionId, null);
         });
 

@@ -1,5 +1,6 @@
 package com.sanad.platform.subscription.billing;
 
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.subscription.billing.application.BillingWebhookService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -267,11 +268,22 @@ class R0C13G05WebhookPostgresTest {
 
     @Test
     void verifiedProviderResolutionPolicyIsSelectOnlyAndFailClosedWithoutWebhookContext() {
+        // Deliberate fail-closed probe: this read intentionally runs with NO
+        // tenant and NO webhook context inside a transaction, so the fixture
+        // explicitly classifies it as pre-authentication (TenantRlsPreAuthScope
+        // — the documented opt-in for genuinely context-less in-transaction
+        // statements). The scope ONLY suppresses the connection handler's
+        // context-missing rejection; it does NOT bypass Row-Level Security and
+        // must NOT bind a signed tenant context here: the permissive
+        // tenant_isolation policy would then make the stored row visible and
+        // defeat the very fail-closed behavior this assertion pins. The
+        // provider_webhook_resolution policy still hides the row — assertion
+        // and security semantics unchanged.
         long hidden = new TransactionTemplate(transactionManager).execute(status ->
-                jdbc.queryForObject(
+                TenantRlsPreAuthScope.call(() -> jdbc.queryForObject(
                         "SELECT COUNT(*) FROM subscription_billing_payment_attempts "
                                 + "WHERE provider = 'TEST' AND provider_payment_ref = ?",
-                        Long.class, providerPaymentRef));
+                        Long.class, providerPaymentRef)));
         assertThat(hidden).isZero();
 
         var policy = jdbc.queryForMap(
@@ -509,9 +521,8 @@ class R0C13G05WebhookPostgresTest {
     private <T> T inTenant(UUID tenant, Supplier<T> action) {
         TransactionTemplate template = new TransactionTemplate(transactionManager);
         return template.execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenant.toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc)
+                    .applyForCurrentTransaction(tenant);
             return action.get();
         });
     }

@@ -19,6 +19,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import com.sanad.platform.crm.test.RlsTestSupport;
+
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -27,17 +29,25 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * to prove the common root cause of the 10 remaining failing test classes
  * at SHA 203970b3 (Task Y2-G4-CALLER-FORENSIC-FOLLOWUP-003).
  *
+ * <p>Since migrations V20261124_1/V20261124_2 the enforced FORCE-RLS policies
+ * read {@code public.app_tenant_ctx_text()} (HMAC-validated) and the raw
+ * {@code set_config('app.tenant_id', ...)} write fails closed; the fixture
+ * mechanics proven here are therefore the SIGNED equivalents (the full
+ * slot → HMAC-mint → SECURITY DEFINER bind protocol on the tx-bound
+ * Connection), with the same transactional shape as the original probes.
+ *
  * <p>Runs against the same PostgreSQL Direct + actual app role + same RLS policies
  * (V20261011_3 public.users FORCE RLS, V20260823_1 crm_contacts FORCE RLS)
  * used by the failing test classes.
  *
  * <h3>Proven scenarios</h3>
  * <ol>
- *   <li>{@code tenantCreationAndInsertSucceedsWithGucOnSameConnection} — Pattern A2
- *       mechanics work: <em>set_config + INSERT on same tx-bound Connection</em>.
- *   <li>{@code dataIsVisibleWithinSameTenantContext} — RLS permits when GUC matches
- *       row.tenant_id.
- *   <li>{@code crossTenantAccessIsDeniedByRls} — RLS denies when GUC != row.tenant_id.
+ *   <li>{@code tenantCreationAndInsertSucceedsWithSignedBindingOnSameConnection} — Pattern A2
+ *       mechanics work: <em>HMAC-signed tenant binding + INSERT on same tx-bound Connection</em>.
+ *   <li>{@code dataIsVisibleWithinSameTenantContext} — RLS permits when the signed
+ *       scope matches row.tenant_id.
+ *   <li>{@code crossTenantAccessIsDeniedByRls} — RLS denies when the signed scope
+ *       != row.tenant_id.
  *   <li>{@code tenantIdentityChangeInsideActiveTxIsRejected} — TenantRlsConnectionHandler
  *       throws "Tenant identity changed inside an active RLS transaction" when
  *       SecurityContextHolder is rebound mid-tx.
@@ -105,40 +115,46 @@ class TenantLifecycleRlsContractTest {
     }
 
     /**
-     * Scenario 1 — Tenant data creation succeeds when GUC is set on the same
-     * tx-bound Connection (Pattern A2 mechanics).
+     * Scenario 1 — Tenant data creation succeeds when the HMAC-signed tenant
+     * context is bound on the same tx-bound Connection (Pattern A2 signed
+     * mechanics, V20261124_1/V20261124_2).
      *
-     * <p>Proves: set_config('app.tenant_id', tenantA, true) + INSERT INTO users
-     * wrapped in tx.executeWithoutResult → both share the tx-bound physical
-     * Connection → RLS WITH CHECK accepts the row.
+     * <p>Proves: HMAC-signed tenant binding + INSERT INTO users wrapped in
+     * tx.executeWithoutResult → both share the tx-bound physical Connection →
+     * the HMAC-validated context ({@code public.app_tenant_ctx_text()}) backs
+     * RLS WITH CHECK, which accepts the row.
      *
      * <p>Note: this test method is @Transactional so the same Connection is
-     * used for set_config + INSERT + the verification SELECT. The test class
-     * itself is NOT @Transactional (to allow {@link #auditLogWriteFailsInReadOnlyTx}
+     * used for the signed bind + INSERT + the verification SELECT. The test
+     * class itself is NOT @Transactional (to allow {@link #auditLogWriteFailsInReadOnlyTx}
      * to create a fresh read-only tx and verify the SQL state 25006 regression).
      */
     @Test
     @org.springframework.transaction.annotation.Transactional
-    @DisplayName("1: tenantCreationAndInsertSucceedsWithGucOnSameConnection")
-    void tenantCreationAndInsertSucceedsWithGucOnSameConnection() {
+    @DisplayName("1: tenantCreationAndInsertSucceedsWithSignedBindingOnSameConnection")
+    void tenantCreationAndInsertSucceedsWithSignedBindingOnSameConnection() {
         TransactionTemplate tx = tx();
         UUID tenantId = UUID.randomUUID();
         UUID userId = UUID.randomUUID();
         Instant now = Instant.now();
         try {
-            // Seed tenant (no RLS on tenants)
-            jdbc.update(
-                    "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
-                            + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
-                    tenantId, "Lifecycle Test Tenant",
-                    "lifecycle-" + tenantId.toString().substring(0, 8),
-                    Timestamp.from(now), Timestamp.from(now));
+            // Seed tenant (no RLS on tenants) — pre-authentication control-plane
+            // bootstrap (Idiom 1): the explicit classification keeps the driver
+            // transparent; no signed binding is established and no RLS policy
+            // is bypassed.
+            TenantRlsPreAuthScope.run(() ->
+                    jdbc.update(
+                            "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
+                                    + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
+                            tenantId, "Lifecycle Test Tenant",
+                            "lifecycle-" + tenantId.toString().substring(0, 8),
+                            Timestamp.from(now), Timestamp.from(now)));
 
-            // Pattern A2: wrap set_config + INSERT INTO users in same tx
+            // Pattern A2 (signed): wrap the HMAC-signed tenant binding + INSERT
+            // INTO users in the same tx — the binding protocol (slot → HMAC mint
+            // → SECURITY DEFINER bind) runs on the tx-bound Connection.
             tx.executeWithoutResult(txStatus -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
@@ -153,11 +169,10 @@ class TenantLifecycleRlsContractTest {
                     "SELECT COUNT(*) FROM users WHERE id = ?", Integer.class, userId);
             assertThat(rawCount).as("row must be physically persisted").isEqualTo(1);
         } finally {
-            // Cleanup (delete with GUC + same tx pattern)
+            // Cleanup (signed bind + same tx pattern; the transaction-local
+            // signed binding still scopes this tx when the tenants row goes)
             tx.executeWithoutResult(txStatus -> {
-                jdbc.queryForObject(
-                        "SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update("DELETE FROM users WHERE id = ?", userId);
             });
             jdbc.update("DELETE FROM tenants WHERE id = ?", tenantId);
@@ -186,10 +201,10 @@ class TenantLifecycleRlsContractTest {
                         "t-" + tid.toString().substring(0, 8),
                         Timestamp.from(now), Timestamp.from(now));
             }
-            // Seed userA in tenantA
+            // Seed userA in tenantA — HMAC-signed binding + INSERT in the same
+            // tx-bound Connection (signed Pattern A2 mechanics)
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantA.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantA);
                 jdbc.update(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
@@ -199,13 +214,14 @@ class TenantLifecycleRlsContractTest {
                         Timestamp.from(now), Timestamp.from(now));
             });
 
-            // Within-tenant: bind tenantA, query for userA → 1 row
+            // Within-tenant: bind tenantA (authenticated-principal signed bind),
+            // query for userA → 1 row
             Integer sameTenantCount = tx.execute(s -> {
                 bindTenantContext(tenantA);
                 return jdbc.queryForObject(
                         "SELECT COUNT(*) FROM users WHERE id = ?", Integer.class, userA);
             });
-            assertThat(sameTenantCount).as("RLS permits when GUC = row.tenant_id").isEqualTo(1);
+            assertThat(sameTenantCount).as("RLS permits when the signed scope = row.tenant_id").isEqualTo(1);
 
             // Cross-tenant: bind tenantB, query for userA → 0 rows (RLS denies)
             Integer crossTenantCount = tx.execute(s -> {
@@ -213,11 +229,10 @@ class TenantLifecycleRlsContractTest {
                 return jdbc.queryForObject(
                         "SELECT COUNT(*) FROM users WHERE id = ?", Integer.class, userA);
             });
-            assertThat(crossTenantCount).as("RLS denies when GUC != row.tenant_id").isEqualTo(0);
+            assertThat(crossTenantCount).as("RLS denies when the signed scope != row.tenant_id").isEqualTo(0);
         } finally {
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantA.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantA);
                 jdbc.update("DELETE FROM users WHERE id = ?", userA);
             });
             jdbc.update("DELETE FROM tenants WHERE id IN (?, ?)", tenantA, tenantB);
@@ -245,14 +260,17 @@ class TenantLifecycleRlsContractTest {
         UUID tenantB = UUID.randomUUID();
         try {
             assertThatThrownBy(() -> tx.executeWithoutResult(s -> {
-                // First query: handler fires, sets tenantAppliedFor=tenantA
+                // First query: handler fires, runs the HMAC-signed binding
+                // protocol for tenantA (tenantAppliedFor=tenantA). The read
+                // returns the HMAC-VALIDATED context (public.app_tenant_ctx_text()),
+                // not the raw GUC.
                 bindTenantContext(tenantA);
                 jdbc.queryForObject(
-                        "SELECT current_setting('app.tenant_id', true)", String.class);
+                        "SELECT public.app_tenant_ctx_text()", String.class);
                 // Re-bind to tenantB mid-tx — next prepareStatement must throw
                 bindTenantContext(tenantB);
                 jdbc.queryForObject(
-                        "SELECT current_setting('app.tenant_id', true)", String.class);
+                        "SELECT public.app_tenant_ctx_text()", String.class);
             })).hasMessageContaining("Tenant identity changed inside an active RLS transaction");
         } finally {
             SecurityContextHolder.clearContext();
@@ -275,7 +293,7 @@ class TenantLifecycleRlsContractTest {
         UUID auditId = UUID.randomUUID();
         Instant now = Instant.now();
         try {
-            // Seed tenant + user with right GUC
+            // Seed tenant + user under the HMAC-signed tenant context
             jdbc.update(
                     "INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
                             + "VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
@@ -283,8 +301,7 @@ class TenantLifecycleRlsContractTest {
                     "audit-" + tenantId.toString().substring(0, 8),
                     Timestamp.from(now), Timestamp.from(now));
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update(
                         "INSERT INTO users (id, tenant_id, email, display_name, status, "
                                 + "password_hash, created_at, updated_at) "
@@ -294,21 +311,25 @@ class TenantLifecycleRlsContractTest {
                         Timestamp.from(now), Timestamp.from(now));
             });
 
-            // Insert audit log row (no RLS on platform_audit_logs, but goes through
-            // the proxied Connection; handler fires but returns early because
-            // SecurityContextHolder is NULL)
-            tx.executeWithoutResult(s -> {
-                jdbc.update(
-                        "INSERT INTO platform_audit_logs (id, actor_tenant_id, actor_user_id, "
-                                + "target_tenant_id, action, resource_type, resource_id, reason, "
-                                + "before_state, after_state, result, failure_reason, correlation_id, "
-                                + "created_at) "
-                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        auditId, tenantId, userId, tenantId, "TEST_AUDIT",
-                        "TEST_RESOURCE", userId.toString(), "test", null,
-                        "{\"test\":true}", "SUCCESS", null, "test-correlation",
-                        Timestamp.from(now));
-            });
+            // Insert audit log row (no RLS on platform_audit_logs, but the INSERT
+            // goes through the proxied Connection in a read-write tx). The
+            // audit-before-auth path is explicitly classified pre-auth
+            // (TenantRlsPreAuthScope — Idiom 1) so the driver stays transparent;
+            // the classification establishes no signed binding and bypasses no
+            // RLS policy — the read-write tx itself is what this scenario proves.
+            TenantRlsPreAuthScope.run(() ->
+                    tx.executeWithoutResult(s -> {
+                        jdbc.update(
+                                "INSERT INTO platform_audit_logs (id, actor_tenant_id, actor_user_id, "
+                                        + "target_tenant_id, action, resource_type, resource_id, reason, "
+                                        + "before_state, after_state, result, failure_reason, correlation_id, "
+                                        + "created_at) "
+                                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                auditId, tenantId, userId, tenantId, "TEST_AUDIT",
+                                "TEST_RESOURCE", userId.toString(), "test", null,
+                                "{\"test\":true}", "SUCCESS", null, "test-correlation",
+                                Timestamp.from(now));
+                    }));
 
             Integer count = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM platform_audit_logs WHERE id = ?",
@@ -317,8 +338,7 @@ class TenantLifecycleRlsContractTest {
         } finally {
             jdbc.update("DELETE FROM platform_audit_logs WHERE id = ?", auditId);
             tx.executeWithoutResult(s -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tenantId.toString());
+                RlsTestSupport.bindSignedTenant(jdbc, tenantId);
                 jdbc.update("DELETE FROM users WHERE id = ?", userId);
             });
             jdbc.update("DELETE FROM tenants WHERE id = ?", tenantId);
@@ -334,6 +354,12 @@ class TenantLifecycleRlsContractTest {
      * regression that was introduced by commit ee8c88ce and fixed by
      * commit 77e06d4c (changing @Transactional(readOnly = true) to
      * @Transactional on CallerIdentificationService.lookup()).
+     *
+     * <p>The probe is explicitly classified pre-auth (TenantRlsPreAuthScope —
+     * Idiom 1) so the INSERT actually REACHES the engine: the classification
+     * only keeps the driver transparent for this audit-before-auth statement;
+     * it establishes no signed binding and bypasses no RLS (platform_audit_logs
+     * has no RLS policy, and the read-only tx itself rejects the write).
      */
     @Test
     @DisplayName("6: auditLogWriteFailsInReadOnlyTx")
@@ -344,18 +370,19 @@ class TenantLifecycleRlsContractTest {
         UUID auditId = UUID.randomUUID();
         Instant now = Instant.now();
         try {
-            assertThatThrownBy(() -> readOnlyTx.executeWithoutResult(s -> {
-                jdbc.update(
-                        "INSERT INTO platform_audit_logs (id, actor_tenant_id, actor_user_id, "
-                                + "target_tenant_id, action, resource_type, resource_id, reason, "
-                                + "before_state, after_state, result, failure_reason, correlation_id, "
-                                + "created_at) "
-                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        auditId, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
-                        "TEST_AUDIT_RO", "TEST_RESOURCE", "test", "test",
-                        null, "{\"test\":true}", "SUCCESS", null, "test-ro",
-                        Timestamp.from(now));
-            }))
+            assertThatThrownBy(() -> TenantRlsPreAuthScope.run(() ->
+                    readOnlyTx.executeWithoutResult(s -> {
+                        jdbc.update(
+                                "INSERT INTO platform_audit_logs (id, actor_tenant_id, actor_user_id, "
+                                        + "target_tenant_id, action, resource_type, resource_id, reason, "
+                                        + "before_state, after_state, result, failure_reason, correlation_id, "
+                                        + "created_at) "
+                                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                auditId, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                                "TEST_AUDIT_RO", "TEST_RESOURCE", "test", "test",
+                                null, "{\"test\":true}", "SUCCESS", null, "test-ro",
+                                Timestamp.from(now));
+                    })))
                     .hasMessageContaining("read-only transaction")
                     .hasMessageContaining("INSERT");
         } finally {
@@ -375,7 +402,8 @@ class TenantLifecycleRlsContractTest {
 
     /**
      * Bind tenant_id into SecurityContextHolder so TenantRlsConnectionHandler
-     * applies SET LOCAL app.tenant_id inside a tx.executeWithoutResult block.
+     * completes the HMAC-signed binding protocol inside a
+     * tx.executeWithoutResult block.
      */
     private void bindTenantContext(UUID tenantId) {
         var token = new UsernamePasswordAuthenticationToken(

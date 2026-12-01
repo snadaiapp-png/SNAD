@@ -192,9 +192,7 @@ class IntegratedBusinessProcessesE2ETest {
         // transaction-locally (a raw autocommit read would see zero rows).
         // Not a bypass: the fail-closed predicate is unchanged.
         return tx.execute(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, TENANT_A.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             Long value = jdbc.queryForObject(sql, Long.class, arguments);
             return value == null ? 0L : value;
         });
@@ -207,9 +205,7 @@ class IntegratedBusinessProcessesE2ETest {
         // transaction-local GUC scope or they silently match zero rows and
         // leave idempotency-blocking residue. Not a bypass.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("DELETE FROM bp_analytics_snapshots WHERE tenant_id=?", tenantId);
             jdbc.update("DELETE FROM bp_workflow_approvals WHERE tenant_id=?", tenantId);
             jdbc.update("DELETE FROM bp_payment_events WHERE tenant_id=?", tenantId);
@@ -229,9 +225,7 @@ class IntegratedBusinessProcessesE2ETest {
         // this transaction only — no session-level leak when the connection is returned
         // to HikariCP.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("DELETE FROM users WHERE tenant_id=?", tenantId);
         });
         jdbc.update("DELETE FROM tenants WHERE id=?", tenantId);
@@ -252,9 +246,7 @@ class IntegratedBusinessProcessesE2ETest {
         // this transaction only — no session-level leak when the connection is returned
         // to HikariCP.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,created_at,updated_at) VALUES (?,?,?,?,'ACTIVE',?,?)",
                     id, tenantId, email, "Business Process E2E User", ts, ts);
         });
@@ -265,9 +257,7 @@ class IntegratedBusinessProcessesE2ETest {
         // roles is FORCE RLS (V20261029_1): bind the tenant GUC in the SAME
         // transaction as the identity-plane insert.
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO roles (id,tenant_id,code,name,description,status,created_at,updated_at) VALUES (?,?,'BP_ADMIN','Business Process Administrator','REM-P1-007 final closure role','ACTIVE',?,?)",
                     id, tenantId, ts, ts);
         });
@@ -277,9 +267,7 @@ class IntegratedBusinessProcessesE2ETest {
         java.sql.Timestamp ts = java.sql.Timestamp.from(now);
         // user_role_assignments is FORCE RLS (V20261029_1): same-transaction GUC.
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO user_role_assignments (id,tenant_id,user_id,role_id,organization_id,status,created_at,updated_at) VALUES (?,?,?,?,NULL,'ACTIVE',?,?)",
                     UUID.randomUUID(), tenantId, userId, roleId, ts, ts);
         });
@@ -289,9 +277,7 @@ class IntegratedBusinessProcessesE2ETest {
         java.sql.Timestamp ts = java.sql.Timestamp.from(now);
         // role_capabilities is FORCE RLS (V20261029_1): same-transaction GUC.
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             List<UUID> capabilityIds = jdbc.queryForList(
                     "SELECT id FROM access_capabilities WHERE code LIKE 'BUSINESS_PROCESS.%'", UUID.class);
             assertThat(capabilityIds).hasSize(2);

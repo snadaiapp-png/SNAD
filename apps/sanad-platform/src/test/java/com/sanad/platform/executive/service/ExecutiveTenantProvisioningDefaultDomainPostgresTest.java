@@ -2,6 +2,8 @@ package com.sanad.platform.executive.service;
 
 import com.sanad.platform.admin.api.AdminDtos.CreateTenantRequest;
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.crm.test.RlsTestSupport;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -45,11 +47,15 @@ class ExecutiveTenantProvisioningDefaultDomainPostgresTest {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private org.springframework.transaction.PlatformTransactionManager transactionManager;
 
-    /** tenant_domains is fail-closed FORCE RLS: bind the tenant GUC before asserting. */
+    /** tenant_domains is fail-closed FORCE RLS: bind the signed tenant context before asserting. */
     private <T> T inTenant(UUID tenantId, java.util.function.Supplier<T> action) {
         return new org.springframework.transaction.support.TransactionTemplate(transactionManager).execute(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            // Signed binding (V20261124_1/_2): the raw set_config write is
+            // untrusted (the enforced policies read the HMAC-validated
+            // app_tenant_ctx_text() and the validator returns NULL for a raw
+            // GUC). Bind the signed context for the provisioned tenant instead
+            // — same protocol the production handler runs; no bypass.
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenantId);
             return action.get();
         });
     }
@@ -87,7 +93,21 @@ class ExecutiveTenantProvisioningDefaultDomainPostgresTest {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
         String subdomain = "ws6-dom-" + suffix;
 
-        var result = provisioning.provision(request(subdomain, "ws6-" + suffix + "@example.test"), null);
+        // Establish the environment the production caller provides: executive
+        // provisioning runs under an authenticated control-plane operator
+        // request — the JWT filter places the operator identity into the
+        // SecurityContextHolder and TenantRlsConnectionHandler binds the
+        // HMAC-signed tenant context from it at the first in-transaction
+        // statement (ensureSubdomainAvailable's tenants lookup). Fixture-only
+        // identity, cleared before the tenant-scoped verification reads (which
+        // bind the provisioned tenant's signed context themselves).
+        RlsTestSupport.setSecurityContext(UUID.randomUUID(), UUID.randomUUID());
+        ExecutiveTenantProvisioningService.ProvisionedExecutiveTenant result;
+        try {
+            result = provisioning.provision(request(subdomain, "ws6-" + suffix + "@example.test"), null);
+        } finally {
+            RlsTestSupport.clearSecurityContext();
+        }
 
         var domain = inTenant(result.tenant().id(), () -> jdbc.queryForMap(
                 "SELECT hostname, domain_type, origin, status, is_primary FROM tenant_domains "
@@ -102,7 +122,18 @@ class ExecutiveTenantProvisioningDefaultDomainPostgresTest {
     @Test
     void provisioningIsIdempotentOnTheDefaultDomainRow() {
         String suffix = UUID.randomUUID().toString().substring(0, 8);
-        var result = provisioning.provision(request("ws6-idem-" + suffix, "ws6-idem-" + suffix + "@example.test"), null);
+
+        // Same documented operator environment as above (see the companion
+        // test): the signed operator context covers the provisioning
+        // transaction; the tenant-scoped verification reads bind the
+        // provisioned tenant themselves via inTenant(...).
+        RlsTestSupport.setSecurityContext(UUID.randomUUID(), UUID.randomUUID());
+        ExecutiveTenantProvisioningService.ProvisionedExecutiveTenant result;
+        try {
+            result = provisioning.provision(request("ws6-idem-" + suffix, "ws6-idem-" + suffix + "@example.test"), null);
+        } finally {
+            RlsTestSupport.clearSecurityContext();
+        }
 
         Integer rows = inTenant(result.tenant().id(), () -> jdbc.queryForObject(
                 "SELECT COUNT(*) FROM tenant_domains WHERE tenant_id = ? AND origin = 'DEFAULT_GENERATED' "

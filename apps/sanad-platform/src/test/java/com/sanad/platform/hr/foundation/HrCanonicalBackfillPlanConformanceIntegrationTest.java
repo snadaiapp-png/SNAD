@@ -1,5 +1,8 @@
 package com.sanad.platform.hr.foundation;
 
+import com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -41,6 +44,7 @@ class HrCanonicalBackfillPlanConformanceIntegrationTest {
     private static final String DB_URL = System.getenv().getOrDefault("SPRING_DATASOURCE_URL", "jdbc:postgresql://localhost:5432/sanad");
     private static final String DB_USER = System.getenv().getOrDefault("SPRING_DATASOURCE_USERNAME", "sanad");
     private static final String DB_PASSWORD = System.getenv().getOrDefault("SPRING_DATASOURCE_PASSWORD", "");
+    private TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -64,11 +68,70 @@ class HrCanonicalBackfillPlanConformanceIntegrationTest {
         flyway.migrate();
         conn = dataSource.getConnection();
         conn.setAutoCommit(true);
+        // Signed RLS contract (V20261124_2 + G1 strict gate): PostgreSQL-Direct
+        // tests run without a Spring container, so the disposable signed
+        // fixture policy is installed here (P6) — every tenant-data statement
+        // below is bound through the production HMAC protocol.
+        previousRlsPolicy = PostgresDirectSignedRlsFixture.install(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
     }
 
     @AfterEach
     void cleanup() throws Exception {
-        if (conn != null && !conn.isClosed()) conn.close();
+        try {
+            if (conn != null && !conn.isClosed()) conn.close();
+        } finally {
+            // Signed RLS contract: manually managed connections MUST clear the
+            // thread-scoped marker; restore the prior runtime policy.
+            TenantSignedConnectionBinder.clearThreadBinding();
+            PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
+    }
+
+    // ==================== signed tenant-scope plumbing ====================
+
+    /** One tenant-scoped block (signed RLS contract — V20261124_2). */
+    private interface ScopeBlock {
+        void run() throws Exception;
+    }
+
+    /** One tenant-scoped query returning a value. */
+    private interface ScopeQuery<T> {
+        T run() throws Exception;
+    }
+
+    /**
+     * Execute the block inside ONE signed-bound explicit transaction on the
+     * fixture connection. The V20261124_2 policies consume the HMAC-validated
+     * context (app_bind_tenant_ctx / app_tenant_ctx_text); a raw session GUC
+     * is no longer trusted. The connection stays unbound between scopes.
+     */
+    private <T> T inTenantScopeQuery(UUID tenantId, ScopeQuery<T> action) throws Exception {
+        boolean previousAutoCommit = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try {
+            TenantSignedConnectionBinder.bind(conn, tenantId);
+            T result = action.run();
+            conn.commit();
+            return result;
+        } catch (Throwable failure) {
+            try {
+                conn.rollback();
+            } catch (Exception suppressed) {
+                failure.addSuppressed(suppressed);
+            }
+            throw failure;
+        } finally {
+            conn.setAutoCommit(previousAutoCommit);
+            TenantSignedConnectionBinder.clearThreadBinding();
+        }
+    }
+
+    private void inTenantScope(UUID tenantId, ScopeBlock block) throws Exception {
+        inTenantScopeQuery(tenantId, () -> {
+            block.run();
+            return null;
+        });
     }
 
     // ==================== 1. LEGAL ENTITY ASSIGNMENT ====================
@@ -248,16 +311,23 @@ class HrCanonicalBackfillPlanConformanceIntegrationTest {
         invokeBackfill(tenantId);
 
         // Contract: hr_reconcile_tenant_report function must exist and return rows
-        setTenant(tenantId);
+        // (Signed RLS contract: the SECURITY DEFINER report runs inside the
+        // tenant's signed-bound transaction.)
         int rowCount = 0;
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT * FROM hr_reconcile_tenant_report(?)")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) {
-                    rowCount++;
+        try {
+            rowCount = inTenantScopeQuery(tenantId, () -> {
+                int n = 0;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT * FROM hr_reconcile_tenant_report(?)")) {
+                    ps.setObject(1, tenantId);
+                    try (ResultSet rs = ps.executeQuery()) {
+                        while (rs.next()) {
+                            n++;
+                        }
+                    }
                 }
-            }
+                return n;
+            });
         } catch (SQLException e) {
             // Function doesn't exist in RED
             if (isUndefinedFunction(e)) {
@@ -279,7 +349,7 @@ class HrCanonicalBackfillPlanConformanceIntegrationTest {
      */
     @Test
     void publicExecuteRevoked_onBackfillFunctions() throws Exception {
-        setTenant(UUID.randomUUID());
+        // information_schema is not tenant-scoped; no signed binding required.
         int publicCanExecute = 0;
         try (PreparedStatement ps = conn.prepareStatement(
                 "SELECT COUNT(*) FROM information_schema.role_routine_grants " +
@@ -320,81 +390,85 @@ class HrCanonicalBackfillPlanConformanceIntegrationTest {
     }
 
     private void seedUser(UUID tenantId, UUID userId) throws Exception {
-        // users is FORCE RLS (V20261011_3): bind the tenant GUC before the insert
-        // instead of relying on leftover session context from a previous seed call.
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO users (id, tenant_id, email, display_name, status, created_at, updated_at, " +
-                "must_change_password, session_version, platform_admin) " +
-                "VALUES (?, ?, ?, ?, 'ACTIVE', NOW(), NOW(), false, 0, false)")) {
-            ps.setObject(1, userId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, "user-" + userId.toString().substring(0, 8) + "@test.example");
-            ps.setString(4, "Test User " + userId.toString().substring(0, 8));
-            ps.executeUpdate();
-        }
+        // Signed RLS contract: users is FORCE RLS (V20261011_3) — the INSERT
+        // runs inside the tenant's signed-bound transaction.
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO users (id, tenant_id, email, display_name, status, created_at, updated_at, " +
+                    "must_change_password, session_version, platform_admin) " +
+                    "VALUES (?, ?, ?, ?, 'ACTIVE', NOW(), NOW(), false, 0, false)")) {
+                ps.setObject(1, userId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, "user-" + userId.toString().substring(0, 8) + "@test.example");
+                ps.setString(4, "Test User " + userId.toString().substring(0, 8));
+                ps.executeUpdate();
+            }
+        });
     }
 
     private UUID seedOrganization(UUID tenantId, String name) throws Exception {
         UUID orgId = UUID.randomUUID();
-        // organizations is FORCE RLS (V20261029_1): bind the tenant GUC BEFORE
-        // the insert, not after.
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) " +
-                "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, orgId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, name + " " + tenantId.toString().substring(0, 8));
-            ps.executeUpdate();
-        }
+        // Signed RLS contract: organizations is FORCE RLS (V20261029_1) — bind first.
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organizations (id, tenant_id, name, status, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, orgId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, name + " " + tenantId.toString().substring(0, 8));
+                ps.executeUpdate();
+            }
+        });
         return orgId;
     }
 
     private UUID seedLegalEntity(UUID tenantId, String code) throws Exception {
         UUID leId = UUID.randomUUID();
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, leId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, code);
-            ps.setString(4, "Test LE " + code);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO legal_entities (id, tenant_id, code, name, registered_country_code, statutory_country_code, status, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, 'SA', 'SA', 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, leId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, code);
+                ps.setString(4, "Test LE " + code);
+                ps.executeUpdate();
+            }
+        });
         return leId;
     }
 
     private void seedOrgLegalEntity(UUID tenantId, UUID orgId, UUID leId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, " +
-                "effective_from, effective_to, status, created_at) " +
-                "VALUES (?, ?, ?, ?, ?::date, NULL, 'ACTIVE', NOW())")) {
-            ps.setObject(1, UUID.randomUUID());
-            ps.setObject(2, tenantId);
-            ps.setObject(3, orgId);
-            ps.setObject(4, leId);
-            ps.setString(5, "2026-01-01");
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, " +
+                    "effective_from, effective_to, status, created_at) " +
+                    "VALUES (?, ?, ?, ?, ?::date, NULL, 'ACTIVE', NOW())")) {
+                ps.setObject(1, UUID.randomUUID());
+                ps.setObject(2, tenantId);
+                ps.setObject(3, orgId);
+                ps.setObject(4, leId);
+                ps.setString(5, "2026-01-01");
+                ps.executeUpdate();
+            }
+        });
     }
 
     private void seedOrgLegalEntityWithDates(UUID tenantId, UUID orgId, UUID leId, String effFrom, String effTo) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, " +
-                "effective_from, effective_to, status, created_at) " +
-                "VALUES (?, ?, ?, ?, ?::date, ?::date, 'ACTIVE', NOW())")) {
-            ps.setObject(1, UUID.randomUUID());
-            ps.setObject(2, tenantId);
-            ps.setObject(3, orgId);
-            ps.setObject(4, leId);
-            ps.setString(5, effFrom);
-            ps.setString(6, effTo);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO organization_legal_entities (id, tenant_id, organization_id, legal_entity_id, " +
+                    "effective_from, effective_to, status, created_at) " +
+                    "VALUES (?, ?, ?, ?, ?::date, ?::date, 'ACTIVE', NOW())")) {
+                ps.setObject(1, UUID.randomUUID());
+                ps.setObject(2, tenantId);
+                ps.setObject(3, orgId);
+                ps.setObject(4, leId);
+                ps.setString(5, effFrom);
+                ps.setString(6, effTo);
+                ps.executeUpdate();
+            }
+        });
     }
 
     private UUID seedEligibleEmploymentContext(UUID tenantId, String leCode, String orgName) throws Exception {
@@ -406,124 +480,135 @@ class HrCanonicalBackfillPlanConformanceIntegrationTest {
 
     private UUID seedLegacyEmployee(UUID tenantId, UUID userId, String empNum, String first, String last) throws Exception {
         UUID empId = UUID.randomUUID();
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employees (id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
-                "employment_type, status, hire_date, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, 0, NOW(), NOW())")) {
-            ps.setObject(1, empId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, userId);
-            ps.setString(4, empNum);
-            ps.setString(5, first);
-            ps.setString(6, last);
-            ps.setString(7, first + " " + last);
-            ps.setString(8, "2026-01-01");
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employees (id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
+                    "employment_type, status, hire_date, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, 0, NOW(), NOW())")) {
+                ps.setObject(1, empId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, userId);
+                ps.setString(4, empNum);
+                ps.setString(5, first);
+                ps.setString(6, last);
+                ps.setString(7, first + " " + last);
+                ps.setString(8, "2026-01-01");
+                ps.executeUpdate();
+            }
+        });
         return empId;
     }
 
     private UUID seedLegacyEmployeeWithDept(UUID tenantId, UUID userId, String empNum, String first, String last, UUID deptId) throws Exception {
         UUID empId = UUID.randomUUID();
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employees (id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
-                "employment_type, status, hire_date, department_id, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, empId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, userId);
-            ps.setString(4, empNum);
-            ps.setString(5, first);
-            ps.setString(6, last);
-            ps.setString(7, first + " " + last);
-            ps.setString(8, "2026-01-01");
-            ps.setObject(9, deptId);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employees (id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
+                    "employment_type, status, hire_date, department_id, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, empId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, userId);
+                ps.setString(4, empNum);
+                ps.setString(5, first);
+                ps.setString(6, last);
+                ps.setString(7, first + " " + last);
+                ps.setString(8, "2026-01-01");
+                ps.setObject(9, deptId);
+                ps.executeUpdate();
+            }
+        });
         return empId;
     }
 
     private UUID seedLegacyEmployeeWithPosition(UUID tenantId, UUID userId, String empNum, String first, String last, UUID posId) throws Exception {
         UUID empId = UUID.randomUUID();
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employees (id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
-                "employment_type, status, hire_date, position_id, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, empId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, userId);
-            ps.setString(4, empNum);
-            ps.setString(5, first);
-            ps.setString(6, last);
-            ps.setString(7, first + " " + last);
-            ps.setString(8, "2026-01-01");
-            ps.setObject(9, posId);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employees (id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
+                    "employment_type, status, hire_date, position_id, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, empId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, userId);
+                ps.setString(4, empNum);
+                ps.setString(5, first);
+                ps.setString(6, last);
+                ps.setString(7, first + " " + last);
+                ps.setString(8, "2026-01-01");
+                ps.setObject(9, posId);
+                ps.executeUpdate();
+            }
+        });
         return empId;
     }
 
     private UUID seedLegacyEmployeeWithManager(UUID tenantId, UUID userId, String empNum, String first, String last, UUID managerId) throws Exception {
         UUID empId = UUID.randomUUID();
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_employees (id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
-                "employment_type, status, hire_date, manager_id, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, empId);
-            ps.setObject(2, tenantId);
-            ps.setObject(3, userId);
-            ps.setString(4, empNum);
-            ps.setString(5, first);
-            ps.setString(6, last);
-            ps.setString(7, first + " " + last);
-            ps.setString(8, "2026-01-01");
-            ps.setObject(9, managerId);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_employees (id, tenant_id, user_id, employee_number, first_name, last_name, display_name, " +
+                    "employment_type, status, hire_date, manager_id, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 'FULL_TIME', 'ACTIVE', ?::date, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, empId);
+                ps.setObject(2, tenantId);
+                ps.setObject(3, userId);
+                ps.setString(4, empNum);
+                ps.setString(5, first);
+                ps.setString(6, last);
+                ps.setString(7, first + " " + last);
+                ps.setString(8, "2026-01-01");
+                ps.setObject(9, managerId);
+                ps.executeUpdate();
+            }
+        });
         return empId;
     }
 
     private UUID seedLegacyDepartment(UUID tenantId, String name, String code) throws Exception {
         UUID deptId = UUID.randomUUID();
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_departments (id, tenant_id, name, code, status, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, deptId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, name);
-            ps.setString(4, code);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_departments (id, tenant_id, name, code, status, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, deptId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, name);
+                ps.setString(4, code);
+                ps.executeUpdate();
+            }
+        });
         return deptId;
     }
 
     private UUID seedLegacyPosition(UUID tenantId, String title, String code) throws Exception {
         UUID posId = UUID.randomUUID();
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_positions (id, tenant_id, title, code, status, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, posId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, title);
-            ps.setString(4, code);
-            ps.executeUpdate();
-        }
+        inTenantScope(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_positions (id, tenant_id, title, code, status, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, posId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, title);
+                ps.setString(4, code);
+                ps.executeUpdate();
+            }
+        });
         return posId;
     }
 
     // ==================== BACKFILL INVOCATION ====================
 
     private void invokeBackfill(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement("SELECT hr_backfill_tenant(?)")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) { rs.next(); }
+        // Signed RLS contract: the SECURITY DEFINER backfill runs inside the
+        // tenant's signed-bound transaction (bind BEFORE the function call).
+        try {
+            inTenantScope(tenantId, () -> {
+                try (PreparedStatement ps = conn.prepareStatement("SELECT hr_backfill_tenant(?)")) {
+                    ps.setObject(1, tenantId);
+                    try (ResultSet rs = ps.executeQuery()) { rs.next(); }
+                }
+            });
         } catch (SQLException e) {
             if (isUndefinedFunction(e)) return;
             throw e;
@@ -538,59 +623,67 @@ class HrCanonicalBackfillPlanConformanceIntegrationTest {
     // ==================== QUERY HELPERS ====================
 
     private String getMigrationState(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT state FROM hr_migration_tenant_state WHERE tenant_id = ?")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) return rs.getString("state");
-                return "LEGACY";
+        return inTenantScopeQuery(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT state FROM hr_migration_tenant_state WHERE tenant_id = ?")) {
+                ps.setObject(1, tenantId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) return rs.getString("state");
+                    return "LEGACY";
+                }
             }
-        }
+        });
     }
 
     private int countEmployeesWithLegalEntity(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT COUNT(*) FROM hr_employees WHERE tenant_id = ? AND legal_entity_id IS NOT NULL")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
-        }
+        return inTenantScopeQuery(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM hr_employees WHERE tenant_id = ? AND legal_entity_id IS NOT NULL")) {
+                ps.setObject(1, tenantId);
+                try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
+            }
+        });
     }
 
     private int countOrgUnits(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT COUNT(*) FROM hr_org_units WHERE tenant_id = ?")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
-        }
+        return inTenantScopeQuery(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM hr_org_units WHERE tenant_id = ?")) {
+                ps.setObject(1, tenantId);
+                try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
+            }
+        });
     }
 
     private int countPositionVersionForLegacyPositions(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT COUNT(*) FROM hr_position_versions WHERE tenant_id = ?")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
-        }
+        return inTenantScopeQuery(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM hr_position_versions WHERE tenant_id = ?")) {
+                ps.setObject(1, tenantId);
+                try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
+            }
+        });
     }
 
     private int countAssignmentsWithReportsTo(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT COUNT(*) FROM hr_employee_assignments WHERE tenant_id = ? AND reports_to_assignment_id IS NOT NULL")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
-        }
+        return inTenantScopeQuery(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT COUNT(*) FROM hr_employee_assignments WHERE tenant_id = ? AND reports_to_assignment_id IS NOT NULL")) {
+                ps.setObject(1, tenantId);
+                try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
+            }
+        });
     }
 
     private int countOpenReviewItems(UUID tenantId) throws Exception {
-        setTenant(tenantId);
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT COUNT(*) FROM hr_migration_review_items WHERE tenant_id = ? AND resolution_state = 'OPEN'")) {
-            ps.setObject(1, tenantId);
-            try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
+        try {
+            return inTenantScopeQuery(tenantId, () -> {
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT COUNT(*) FROM hr_migration_review_items WHERE tenant_id = ? AND resolution_state = 'OPEN'")) {
+                    ps.setObject(1, tenantId);
+                    try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getInt(1); }
+                }
+            });
         } catch (SQLException e) {
             if (isUndefinedTable(e)) return 0;
             throw e;
@@ -600,11 +693,5 @@ class HrCanonicalBackfillPlanConformanceIntegrationTest {
     private boolean isUndefinedTable(SQLException e) {
         return "42P01".equals(e.getSQLState()) ||
                (e.getMessage() != null && e.getMessage().contains("does not exist"));
-    }
-
-    private void setTenant(UUID tenantId) throws Exception {
-        try (Statement s = conn.createStatement()) {
-            s.execute("SET app.tenant_id = '" + tenantId + "'");
-        }
     }
 }

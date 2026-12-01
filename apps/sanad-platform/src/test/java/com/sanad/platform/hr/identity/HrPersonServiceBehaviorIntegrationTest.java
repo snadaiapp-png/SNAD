@@ -1,7 +1,10 @@
 package com.sanad.platform.hr.identity;
 
 import com.sanad.platform.security.crypto.PlatformCryptographyService;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
@@ -12,7 +15,6 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.Optional;
 import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,6 +52,18 @@ class HrPersonServiceBehaviorIntegrationTest {
         Assumptions.assumeTrue(ok, "PostgreSQL Direct is not available");
         MigrationTestSchemaSupport.ensureDatabase(DB_URL, DB_USER, DB_PASSWORD);
         ISOLATED_URL = MigrationTestSchemaSupport.getIsolatedJdbcUrl(DB_URL);
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so BOTH the fixture's signed seed transactions and the
+        // production repository's self-binding (TenantSignedConnectionBinder)
+        // mint macs the enforced policies accept. Mirrors TenantRlsSecurityConfig
+        // on a fixture topology — the documented fixture key that V20261124_2
+        // provisions DB-side (or the env operator key). NEVER production evidence.
+        String keyHex = TenantGucDataSource.signingKeyHex();
+        boolean fixtureFallback =
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".equals(keyHex);
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(keyHex), fixtureFallback),
+                true));
     }
 
     @BeforeEach
@@ -89,35 +103,63 @@ class HrPersonServiceBehaviorIntegrationTest {
 
     private UUID seedUser(UUID tenantId, String email) throws Exception {
         UUID userId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO users (id, tenant_id, email, display_name, status, created_at, updated_at) VALUES (?, ?, ?, 'Test User', 'ACTIVE', NOW(), NOW())")) {
-            ps.setObject(1, userId);
-            ps.setObject(2, tenantId);
-            ps.setString(3, email);
-            ps.executeUpdate();
-        }
+        // Signed-bound seed transaction (V20261124_1/_2 contract): users is
+        // tenant-scoped under enforced FORCE RLS.
+        inTenantTx(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO users (id, tenant_id, email, display_name, status, created_at, updated_at) VALUES (?, ?, ?, 'Test User', 'ACTIVE', NOW(), NOW())")) {
+                ps.setObject(1, userId);
+                ps.setObject(2, tenantId);
+                ps.setString(3, email);
+                ps.executeUpdate();
+            }
+        });
         return userId;
     }
 
-    private void setTenant(UUID tenantId) throws Exception {
-        try (Statement s = conn.createStatement()) {
-            s.execute("SET app.tenant_id = '" + tenantId + "'");
+    @FunctionalInterface
+    private interface TenantBoundWork {
+        void execute() throws Exception;
+    }
+
+    /**
+     * Runs ONE fixture statement inside its own HMAC-signed-bound explicit
+     * transaction (V20261124_1/_2 contract). The binding is transaction-local,
+     * and committing keeps the seeded rows visible to the service under test
+     * (which persists through its own self-binding connections).
+     */
+    private void inTenantTx(UUID tenantId, TenantBoundWork work) throws Exception {
+        boolean previousAutoCommit = conn.getAutoCommit();
+        conn.setAutoCommit(false);
+        try {
+            TenantGucDataSource.bindSignedContext(conn, tenantId);
+            work.execute();
+            conn.commit();
+        } catch (Exception failure) {
+            conn.rollback();
+            throw failure;
+        } finally {
+            conn.setAutoCommit(previousAutoCommit);
         }
     }
 
     private UUID seedPerson(UUID tenantId, UUID userId, String first, String last) throws Exception {
         UUID personId = UUID.randomUUID();
-        try (PreparedStatement ps = conn.prepareStatement(
-                "INSERT INTO hr_people (id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, 0, NOW(), NOW())")) {
-            ps.setObject(1, personId);
-            ps.setObject(2, tenantId);
-            if (userId != null) ps.setObject(3, userId); else ps.setNull(3, java.sql.Types.OTHER);
-            ps.setString(4, first);
-            ps.setString(5, last);
-            ps.setString(6, first + " " + last);
-            ps.executeUpdate();
-        }
+        // Signed-bound seed transaction (V20261124_1/_2 contract): hr_people
+        // is tenant-scoped under enforced FORCE RLS.
+        inTenantTx(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO hr_people (id, tenant_id, user_id, first_name, last_name, display_name, version, created_at, updated_at) " +
+                    "VALUES (?, ?, ?, ?, ?, ?, 0, NOW(), NOW())")) {
+                ps.setObject(1, personId);
+                ps.setObject(2, tenantId);
+                if (userId != null) ps.setObject(3, userId); else ps.setNull(3, java.sql.Types.OTHER);
+                ps.setString(4, first);
+                ps.setString(5, last);
+                ps.setString(6, first + " " + last);
+                ps.executeUpdate();
+            }
+        });
         return personId;
     }
 
@@ -149,7 +191,6 @@ class HrPersonServiceBehaviorIntegrationTest {
     void createPerson_returnsPersistedPersonWithCorrectFields() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
 
         HrPerson person = hrPersonService.createPerson(tenantId, "Alice", null, "Smith");
 
@@ -162,49 +203,54 @@ class HrPersonServiceBehaviorIntegrationTest {
         assertThat(person.userId()).isNull();
         assertThat(person.version()).isZero();
 
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT tenant_id, user_id, first_name, middle_name, last_name, display_name, version " +
-                "FROM hr_people WHERE id = ?")) {
-            ps.setObject(1, person.id());
-            try (ResultSet rs = ps.executeQuery()) {
-                assertThat(rs.next()).isTrue();
-                assertThat(rs.getObject("tenant_id")).isEqualTo(tenantId);
-                assertThat(rs.getObject("user_id")).isNull();
-                assertThat(rs.getString("first_name")).isEqualTo("Alice");
-                assertThat(rs.getString("middle_name")).isNull();
-                assertThat(rs.getString("last_name")).isEqualTo("Smith");
-                assertThat(rs.getString("display_name")).isEqualTo("Alice Smith");
-                assertThat(rs.getLong("version")).isZero();
+        // Signed-bound read (V20261124_1/_2): hr_people is FORCE RLS, so the
+        // verification read runs inside ONE signed-bound explicit transaction.
+        inTenantTx(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT tenant_id, user_id, first_name, middle_name, last_name, display_name, version " +
+                    "FROM hr_people WHERE id = ?")) {
+                ps.setObject(1, person.id());
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                    assertThat(rs.getObject("tenant_id")).isEqualTo(tenantId);
+                    assertThat(rs.getObject("user_id")).isNull();
+                    assertThat(rs.getString("first_name")).isEqualTo("Alice");
+                    assertThat(rs.getString("middle_name")).isNull();
+                    assertThat(rs.getString("last_name")).isEqualTo("Smith");
+                    assertThat(rs.getString("display_name")).isEqualTo("Alice Smith");
+                    assertThat(rs.getLong("version")).isZero();
+                }
             }
-        }
+        });
     }
 
     @Test
     void linkUser_setsUserIdOnExistingPerson() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID userId = seedUser(tenantId, "link@snad.test");
         UUID personId = seedPerson(tenantId, null, "Link", "Test");
 
         hrPersonService.linkUser(tenantId, personId, userId);
 
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT user_id FROM hr_people WHERE id = ? AND tenant_id = ?")) {
-            ps.setObject(1, personId);
-            ps.setObject(2, tenantId);
-            try (ResultSet rs = ps.executeQuery()) {
-                assertThat(rs.next()).isTrue();
-                assertThat(rs.getObject("user_id")).isEqualTo(userId);
+        // Signed-bound read (V20261124_1/_2): hr_people is FORCE RLS.
+        inTenantTx(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT user_id FROM hr_people WHERE id = ? AND tenant_id = ?")) {
+                ps.setObject(1, personId);
+                ps.setObject(2, tenantId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                    assertThat(rs.getObject("user_id")).isEqualTo(userId);
+                }
             }
-        }
+        });
     }
 
     @Test
     void addIdentifier_persistsEncryptedIdentifierWithCanonicalColumns() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, null, "Add", "Ident");
 
         PersonIdentifier identifier = hrPersonService.addIdentifier(
@@ -229,40 +275,42 @@ class HrPersonServiceBehaviorIntegrationTest {
                 .as("blind_index must NOT equal plaintext (HMAC applied)")
                 .isNotEqualTo("1234567890");
 
-        try (PreparedStatement ps = conn.prepareStatement(
-                "SELECT identifier_ciphertext, blind_index, encryption_key_version, " +
-                "blind_index_key_version, status, identifier_type, issuing_country_code " +
-                "FROM hr_person_identifiers WHERE id = ?")) {
-            ps.setObject(1, identifier.id());
-            try (ResultSet rs = ps.executeQuery()) {
-                assertThat(rs.next()).isTrue();
-                assertThat(rs.getString("identifier_ciphertext"))
-                        .isEqualTo(identifier.identifierCiphertext());
-                assertThat(rs.getString("blind_index"))
-                        .isEqualTo(identifier.blindIndex());
-                assertThat(rs.getString("encryption_key_version"))
-                        .isEqualTo(identifier.encryptionKeyVersion());
-                assertThat(rs.getString("blind_index_key_version"))
-                        .isEqualTo(identifier.blindIndexKeyVersion());
-                assertThat(rs.getString("status")).isEqualTo("ACTIVE");
-                assertThat(rs.getString("identifier_type")).isEqualTo("NATIONAL_ID");
-                assertThat(rs.getString("issuing_country_code")).isEqualTo("SA");
+        // Signed-bound read (V20261124_1/_2): hr_person_identifiers is FORCE RLS.
+        inTenantTx(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT identifier_ciphertext, blind_index, encryption_key_version, " +
+                    "blind_index_key_version, status, identifier_type, issuing_country_code " +
+                    "FROM hr_person_identifiers WHERE id = ?")) {
+                ps.setObject(1, identifier.id());
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                    assertThat(rs.getString("identifier_ciphertext"))
+                            .isEqualTo(identifier.identifierCiphertext());
+                    assertThat(rs.getString("blind_index"))
+                            .isEqualTo(identifier.blindIndex());
+                    assertThat(rs.getString("encryption_key_version"))
+                            .isEqualTo(identifier.encryptionKeyVersion());
+                    assertThat(rs.getString("blind_index_key_version"))
+                            .isEqualTo(identifier.blindIndexKeyVersion());
+                    assertThat(rs.getString("status")).isEqualTo("ACTIVE");
+                    assertThat(rs.getString("identifier_type")).isEqualTo("NATIONAL_ID");
+                    assertThat(rs.getString("issuing_country_code")).isEqualTo("SA");
 
-                assertThat(rs.getString("identifier_ciphertext"))
-                        .as("DB-stored ciphertext must NOT equal plaintext")
-                        .isNotEqualTo("1234567890");
-                assertThat(rs.getString("blind_index"))
-                        .as("DB-stored blind_index must NOT equal plaintext")
-                        .isNotEqualTo("1234567890");
+                    assertThat(rs.getString("identifier_ciphertext"))
+                            .as("DB-stored ciphertext must NOT equal plaintext")
+                            .isNotEqualTo("1234567890");
+                    assertThat(rs.getString("blind_index"))
+                            .as("DB-stored blind_index must NOT equal plaintext")
+                            .isNotEqualTo("1234567890");
+                }
             }
-        }
+        });
     }
 
     @Test
     void addIdentifier_rejectsDuplicateActive() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personA = seedPerson(tenantId, null, "Dup", "A");
         UUID personB = seedPerson(tenantId, null, "Dup", "B");
 
@@ -277,7 +325,6 @@ class HrPersonServiceBehaviorIntegrationTest {
     void addIdentifier_normalizesInputBeforeUniquenessCheck() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personA = seedPerson(tenantId, null, "Norm", "A");
         UUID personB = seedPerson(tenantId, null, "Norm", "B");
 
@@ -294,7 +341,6 @@ class HrPersonServiceBehaviorIntegrationTest {
     void findExactIdentifierMatch_returnsActiveMatch() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, null, "Find", "Match");
 
         hrPersonService.addIdentifier(tenantId, personId, "NATIONAL_ID", "SA", "1234567890");
@@ -313,7 +359,6 @@ class HrPersonServiceBehaviorIntegrationTest {
     void findExactIdentifierMatch_returnsEmptyForNonExistentValue() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, null, "Find", "Empty");
 
         hrPersonService.addIdentifier(tenantId, personId, "NATIONAL_ID", "SA", "1234567890");
@@ -330,7 +375,6 @@ class HrPersonServiceBehaviorIntegrationTest {
         UUID tenantB = UUID.randomUUID();
         seedTenant(tenantA);
         seedTenant(tenantB);
-        setTenant(tenantA);
         UUID personInA = seedPerson(tenantA, null, "Find", "TenantA");
 
         hrPersonService.addIdentifier(tenantA, personInA, "NATIONAL_ID", "SA", "1234567890");
@@ -345,7 +389,6 @@ class HrPersonServiceBehaviorIntegrationTest {
     void findExactIdentifierMatch_returnsEmptyForWrongType() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, null, "Find", "Type");
 
         hrPersonService.addIdentifier(tenantId, personId, "NATIONAL_ID", "SA", "1234567890");
@@ -360,7 +403,6 @@ class HrPersonServiceBehaviorIntegrationTest {
     void findExactIdentifierMatch_returnsEmptyForWrongIssuer() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, null, "Find", "Issuer");
 
         hrPersonService.addIdentifier(tenantId, personId, "NATIONAL_ID", "SA", "1234567890");
@@ -375,17 +417,21 @@ class HrPersonServiceBehaviorIntegrationTest {
     void findExactIdentifierMatch_excludesExpiredIdentifier() throws Exception {
         UUID tenantId = UUID.randomUUID();
         seedTenant(tenantId);
-        setTenant(tenantId);
         UUID personId = seedPerson(tenantId, null, "Find", "Expired");
 
         PersonIdentifier added = hrPersonService.addIdentifier(
                 tenantId, personId, "NATIONAL_ID", "SA", "1234567890");
 
-        try (PreparedStatement ps = conn.prepareStatement(
-                "UPDATE hr_person_identifiers SET status = 'EXPIRED' WHERE id = ?")) {
-            ps.setObject(1, added.id());
-            ps.executeUpdate();
-        }
+        // Signed-bound fixture mutation (V20261124_1/_2): the status flip is a
+        // tenant-scoped statement on a FORCE-RLS table, so it runs inside ONE
+        // signed-bound explicit transaction.
+        inTenantTx(tenantId, () -> {
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "UPDATE hr_person_identifiers SET status = 'EXPIRED' WHERE id = ?")) {
+                ps.setObject(1, added.id());
+                ps.executeUpdate();
+            }
+        });
 
         Optional<PersonIdentifier> found = hrPersonService.findExactIdentifierMatch(
                 tenantId, "NATIONAL_ID", "SA", "1234567890");

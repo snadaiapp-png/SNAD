@@ -62,6 +62,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class WorkflowR2NotificationFoundationTest {
 
     private static JdbcTemplate jdbc;
+    private static com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
     private static TransactionTemplate tx;
     private static PlatformTransactionManager transactionManager;
     private static WorkflowNotificationService notifications;
@@ -77,6 +78,11 @@ class WorkflowR2NotificationFoundationTest {
         for (UUID tenantId : createdTenants) {
             WorkflowTenantFixtureSweeper.sweepTenant(jdbc, transactionManager, tenantId);
         }
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreRlsPolicy() {
+        com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
     }
 
     @BeforeAll
@@ -103,6 +109,7 @@ class WorkflowR2NotificationFoundationTest {
 
         DataSource dataSource = new DriverManagerDataSource(url, user, pass);
         jdbc = new JdbcTemplate(dataSource);
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(jdbc);
         transactionManager = new DataSourceTransactionManager(dataSource);
         tx = new TransactionTemplate(transactionManager);
         notifications = new WorkflowNotificationService(jdbc,
@@ -163,7 +170,7 @@ class WorkflowR2NotificationFoundationTest {
         // block so they share the tx-bound connection. is_local=true (not false)
         // scopes the GUC to this transaction only — no session-level leak.
         tx.executeWithoutResult(status -> {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenant + "', true)");
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,"
                             + "created_at,updated_at) VALUES (?, ?, ?, 'R2 User', 'ACTIVE', 'dummy', ?, ?)",
                     user, tenant, "r2-notif-" + user.toString().substring(0, 8) + "@test", now, now);
@@ -172,7 +179,7 @@ class WorkflowR2NotificationFoundationTest {
         // the definition and instance writes run inside the same transaction-local
         // app.tenant_id context as the users insert above — fail-closed otherwise.
         UUID definitionId = tx.execute(status -> {
-            jdbc.execute("SELECT set_config('app.tenant_id', '" + tenant + "', true)");
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             UUID definition = y2Definition(tenant, user);
             jdbc.update("""
                 INSERT INTO workflow_instances (
@@ -209,9 +216,7 @@ class WorkflowR2NotificationFoundationTest {
     void policyCreateResolveAndFailClosedValidation() {
         Fixture fx = fixture("policy");
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, fx.tenant().toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(fx.tenant());
         var policy = policies.create(fx.tenant(), "critical-email",
                 "EMAIL", "TASK_ASSIGNED", "USER", "task-assigned", "en",
                 "IMMEDIATE", null, "STANDARD", "PER_EVENT", "NONE", "IN_APP", "HIGH");
@@ -257,9 +262,7 @@ class WorkflowR2NotificationFoundationTest {
         // unknown channel at dispatch -> intent fails closed (CONFIG_ERROR terminal)
         Fixture fx = fixture("unknown-channel");
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, fx.tenant().toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(fx.tenant());
         UUID intentId = tx.execute(s -> notifications.enqueue(fx.tenant(),
                 new WorkflowNotificationService.NotificationIntentRequest(
                         "TASK_ASSIGNED", fx.instance(), null, null, fx.user(),
@@ -284,9 +287,7 @@ class WorkflowR2NotificationFoundationTest {
     void richEnqueueDedupIdentityAndLifecycle() {
         Fixture fx = fixture("lifecycle");
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, fx.tenant().toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(fx.tenant());
         String dedupKey = "r2-lifecycle-" + fx.instance();
         UUID first = tx.execute(s -> notifications.enqueue(fx.tenant(),
                 new WorkflowNotificationService.NotificationIntentRequest(
@@ -335,9 +336,7 @@ class WorkflowR2NotificationFoundationTest {
     void dispatcherRetryableAndTerminalFailureClassification() {
         Fixture fx = fixture("retry");
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, fx.tenant().toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(fx.tenant());
         // EMAIL intent without a recipient address -> INVALID_RECIPIENT terminal
         UUID terminal = tx.execute(s -> notifications.enqueue(fx.tenant(),
                 new WorkflowNotificationService.NotificationIntentRequest(
@@ -420,9 +419,7 @@ class WorkflowR2NotificationFoundationTest {
     void workflowStateCommitSurvivesProviderFailure() {
         Fixture fx = fixture("decouple");
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, fx.tenant().toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(fx.tenant());
         UUID intentId = tx.execute(s -> {
             UUID id = notifications.enqueue(fx.tenant(),
                     new WorkflowNotificationService.NotificationIntentRequest(
@@ -478,9 +475,7 @@ class WorkflowR2NotificationFoundationTest {
     void emailPushWhatsappFailClosedWithoutCredentials() {
         Fixture fx = fixture("reality");
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, fx.tenant().toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(fx.tenant());
         // PUSH without enabled provider -> CHANNEL_DISABLED terminal (never fake LIVE)
         WorkflowDeliveryResult pushResult = disabledPushProvider().deliver(
                 new WorkflowDeliveryRequest(fx.tenant(), UUID.randomUUID(), "E",
@@ -580,9 +575,7 @@ class WorkflowR2NotificationFoundationTest {
         // endpoint secret stored ONLY as SHA-256 hash
         Fixture fx = fixture("webhook");
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, fx.tenant().toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(fx.tenant());
         var created = webhookService.create(fx.tenant(), "primary",
                 "https://hooks.example.test/sanad", "desc",
                 List.of("TASK_ASSIGNED"), fx.user());
@@ -620,9 +613,7 @@ class WorkflowR2NotificationFoundationTest {
     void inAppFeedDedupAndReadSemantics() {
         Fixture fx = fixture("feed");
         tx.executeWithoutResult(status -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, fx.tenant().toString());
+            new com.sanad.platform.security.rls.TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(fx.tenant());
         String dedupKey = "feed-dedup-" + fx.instance();
         WorkflowDeliveryRequest request = new WorkflowDeliveryRequest(
                 fx.tenant(), UUID.randomUUID(), "TASK_ASSIGNED",

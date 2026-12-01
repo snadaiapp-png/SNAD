@@ -16,6 +16,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.transaction.annotation.Transactional;
@@ -45,20 +46,37 @@ class CredentialBootstrapServiceTest {
         User result = service.bootstrap(
                 false, false, tenantId, null, null, email(), value(), "Admin", "test-actor");
         assertThat(result).isNull();
-        assertThat(userRepository.findByTenantId(tenantId)).isEmpty();
+        // The no-write verification read is tenant-scoped: bind the fixture
+        // tenant's signed context (via the principal — Idiom 2b) so the
+        // fail-closed users RLS policy scopes the read to THIS tenant instead
+        // of the statement being rejected as context-less (V20261124_1/_2).
+        // The assertion is unchanged and stays meaningful: a user row written
+        // for this tenant WOULD be visible to this read.
+        bindTenantContext(tenantId);
+        try {
+            assertThat(userRepository.findByTenantId(tenantId)).isEmpty();
+        } finally {
+            clearTenantContext();
+        }
     }
 
     @Test
     void requiresExistingActiveTenant() {
-        assertThatThrownBy(() -> service.bootstrap(
-                true, false, UUID.randomUUID(), null, null, email(), value(), "Admin", "test-actor"))
+        // Credential bootstrap is a pre-authentication control-plane flow: the
+        // service's tenant lookup runs without any principal, so the calls are
+        // explicitly classified via TenantRlsPreAuthScope (same classification
+        // the production bootstrap configs apply). Assertions are unchanged.
+        assertThatThrownBy(() -> TenantRlsPreAuthScope.run(() -> service.bootstrap(
+                true, false, UUID.randomUUID(), null, null, email(), value(), "Admin", "test-actor")))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("does not exist");
 
-        Tenant tenant = tenantRepository.save(new Tenant(
-                "Suspended", "suspended-" + UUID.randomUUID(), TenantStatus.SUSPENDED));
-        assertThatThrownBy(() -> service.bootstrap(
-                true, false, tenant.getId(), null, null, email(), value(), "Admin", "test-actor"))
+        UUID[] suspendedBox = new UUID[1];
+        TenantRlsPreAuthScope.run(() -> suspendedBox[0] = tenantRepository.save(new Tenant(
+                "Suspended", "suspended-" + UUID.randomUUID(), TenantStatus.SUSPENDED)).getId());
+        UUID suspendedTenantId = suspendedBox[0];
+        assertThatThrownBy(() -> TenantRlsPreAuthScope.run(() -> service.bootstrap(
+                true, false, suspendedTenantId, null, null, email(), value(), "Admin", "test-actor")))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("must be ACTIVE");
     }
@@ -194,8 +212,23 @@ class CredentialBootstrapServiceTest {
     }
 
     private Tenant activeTenant(String prefix) {
-        return tenantRepository.save(new Tenant(
-                "Active", prefix + "-" + UUID.randomUUID(), TenantStatus.ACTIVE));
+        // Tenant creation is a pre-authentication control-plane bootstrap: the
+        // save is explicitly classified via TenantRlsPreAuthScope so the strict
+        // signed-binding contract (V20261124_1/_2) passes it through.
+        Tenant[] box = new Tenant[1];
+        TenantRlsPreAuthScope.run(() -> box[0] = tenantRepository.save(new Tenant(
+                "Active", prefix + "-" + UUID.randomUUID(), TenantStatus.ACTIVE)));
+        return box[0];
+    }
+
+    /** Tenant-row creation classified as pre-authentication control-plane
+     *  bootstrap (Idiom 1) — the strict signed-binding contract passes it
+     *  through; used by the auto-create tests which need the entity object. */
+    private Tenant saveTenantPreAuth(String name, String subdomain) {
+        Tenant[] box = new Tenant[1];
+        TenantRlsPreAuthScope.run(() ->
+                box[0] = tenantRepository.save(new Tenant(name, subdomain, TenantStatus.ACTIVE)));
+        return box[0];
     }
 
     private String email() {
@@ -237,8 +270,7 @@ class CredentialBootstrapServiceTest {
         // user save has a pre-bound tenant context. All assertions below still
         // hold: the tenant exists with name="Auto Tenant", status=ACTIVE, and
         // the user is bound to that tenant.
-        Tenant pre = tenantRepository.save(new Tenant(
-                "Auto Tenant", subdomain, TenantStatus.ACTIVE));
+        Tenant pre = saveTenantPreAuth("Auto Tenant", subdomain);
         bindTenantContext(pre.getId());
         try {
             User user = service.bootstrap(
@@ -259,8 +291,7 @@ class CredentialBootstrapServiceTest {
     @Test
     void autoCreateModeReusesExistingActiveTenantWithSameSubdomain() {
         String subdomain = "reuse-" + UUID.randomUUID();
-        Tenant first = tenantRepository.save(new Tenant(
-                "First", subdomain, TenantStatus.ACTIVE));
+        Tenant first = saveTenantPreAuth("First", subdomain);
         bindTenantContext(first.getId());
         try {
             String email = email();

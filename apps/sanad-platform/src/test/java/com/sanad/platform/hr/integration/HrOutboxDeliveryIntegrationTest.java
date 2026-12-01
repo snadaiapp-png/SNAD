@@ -7,6 +7,7 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -66,6 +67,7 @@ class HrOutboxDeliveryIntegrationTest {
     private Object auditWorker;
     private RecordingSink sink;
     private UUID tenantId;
+    private com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy previousRlsPolicy;
 
     @BeforeAll
     static void requirePostgreSql() {
@@ -97,6 +99,10 @@ class HrOutboxDeliveryIntegrationTest {
         connection = ds.getConnection();
         connection.setAutoCommit(true);
         dataSource = ds;
+        // No Spring container in this PostgreSQL-Direct test: install the
+        // disposable signed fixture explicitly and restore it after each test.
+        previousRlsPolicy = com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.install(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
 
         tenantId = UUID.randomUUID();
         try (PreparedStatement ps = connection.prepareStatement(
@@ -106,7 +112,8 @@ class HrOutboxDeliveryIntegrationTest {
             ps.setString(3, "ws4t6-" + tenantId.toString().substring(0, 8));
             ps.executeUpdate();
         }
-        setTenant(tenantId);
+        // Every tenant-data operation below opens its own signed transaction;
+        // a raw session GUC is never trusted as tenant authorization.
 
         workerClass = Class.forName(OUTBOX_WORKER);
         consumerClass = Class.forName(OUTBOX_CONSUMER);
@@ -115,6 +122,18 @@ class HrOutboxDeliveryIntegrationTest {
         sink = new RecordingSink();
         outboxWorker = newOutboxWorker("worker-A", List.of(newConsumerProxy(new ArrayList<>(), new AtomicReference<>(), null)));
         auditWorker = newAuditWorker("audit-worker-A");
+    }
+
+    @AfterEach
+    void restoreSignedRlsFixture() throws Exception {
+        try {
+            if (connection != null) {
+                connection.close();
+            }
+        } finally {
+            com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            com.sanad.platform.security.rls.PostgresDirectSignedRlsFixture.restore(previousRlsPolicy);
+        }
     }
 
     // ==================== RED: discovery ====================
@@ -172,12 +191,10 @@ class HrOutboxDeliveryIntegrationTest {
         AtomicReference<Boolean> springTxActiveDuringDispatch = new AtomicReference<>();
         Consumer<Connection> inspector = second -> {
             try {
-                // The inspector connection is a plain RLS-subject session — set the
-                // tenant GUC so its SELECT can observe the claimed row.
-                try (PreparedStatement g = second.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-                    g.setString(1, tenantId.toString());
-                    g.execute();
-                }
+                // Independent inspector binds its own signed tenant context — set the
+                // so its query proves committed claim visibility.
+                second.setAutoCommit(false);
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(second, tenantId);
                 ResultSet rs = second.createStatement().executeQuery(
                         "SELECT status, claimed_by FROM hr_domain_event_outbox WHERE event_id = '" + eventId + "'");
                 rs.next();
@@ -378,15 +395,23 @@ class HrOutboxDeliveryIntegrationTest {
     // ==================== reflection plumbing ====================
 
     private Object newOutboxWorker(String workerId, List<Object> consumers) throws Exception {
-        Constructor<?> ctor = workerClass.getConstructor(DataSource.class, List.class, String.class, int.class);
-        return ctor.newInstance(dataSource, consumers, workerId, 60);
+        // Production uses signed, transaction-bound tenant context (not raw GUC).
+        var signedScope = new com.sanad.platform.security.rls.TenantRlsTransactionContext(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
+        Constructor<?> ctor = workerClass.getConstructor(DataSource.class, List.class,
+                com.sanad.platform.security.rls.TenantRlsTransactionContext.class, String.class, int.class);
+        return ctor.newInstance(dataSource, consumers, signedScope, workerId, 60);
     }
 
     private Object newAuditWorker(String workerId) throws Exception {
         Class<?> auditClass = Class.forName(AUDIT_WORKER);
+        // Match the production signed tenant-scoping constructor (fail-closed).
+        var signedScope = new com.sanad.platform.security.rls.TenantRlsTransactionContext(
+                new org.springframework.jdbc.core.JdbcTemplate(dataSource));
         Constructor<?> ctor = auditClass.getConstructor(
-                DataSource.class, ObjectMapper.class, PlatformAuditSink.class, String.class, int.class);
-        return ctor.newInstance(dataSource, new ObjectMapper(), sink, workerId, 60);
+                DataSource.class, ObjectMapper.class, PlatformAuditSink.class,
+                com.sanad.platform.security.rls.TenantRlsTransactionContext.class, String.class, int.class);
+        return ctor.newInstance(dataSource, new ObjectMapper(), sink, signedScope, workerId, 60);
     }
 
     private Object newConsumerProxy(List<Object> received,
@@ -498,24 +523,57 @@ class HrOutboxDeliveryIntegrationTest {
         return auditId;
     }
 
-    private void setTenant(UUID tenant) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement("SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenant.toString());
-            ps.execute();
+    private void beginSignedTenantTransaction(Connection c) throws Exception {
+        if (!c.getAutoCommit()) {
+            throw new IllegalStateException("Fixture operations require a fresh JDBC transaction");
         }
+        c.setAutoCommit(false);
+        com.sanad.platform.security.rls.TenantSignedConnectionBinder.bind(c, tenantId);
     }
 
     private String queryScalar(String sql) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-            rs.next();
-            return rs.getString(1);
+        try {
+            beginSignedTenantTransaction(connection);
+            String value;
+            try (PreparedStatement ps = connection.prepareStatement(sql);
+                 ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    throw new AssertionError("Signed tenant query returned no result: " + sql);
+                }
+                value = rs.getString(1);
+            }
+            connection.commit();
+            return value;
+        } catch (Exception | AssertionError e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            try {
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 
     private void executeUpdate(String sql, SqlBinder binder) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(sql)) {
-            if (binder != null) binder.bind(ps);
-            ps.executeUpdate();
+        try {
+            beginSignedTenantTransaction(connection);
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                if (binder != null) binder.bind(ps);
+                ps.executeUpdate();
+            }
+            // The worker uses another connection: fixture data must be committed.
+            connection.commit();
+        } catch (Exception e) {
+            connection.rollback();
+            throw e;
+        } finally {
+            try {
+                connection.setAutoCommit(true);
+            } finally {
+                com.sanad.platform.security.rls.TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
     }
 

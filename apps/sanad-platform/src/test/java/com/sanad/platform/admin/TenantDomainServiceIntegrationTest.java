@@ -93,8 +93,7 @@ class TenantDomainServiceIntegrationTest {
         var sweepTx = new TransactionTemplate(transactionManager);
         for (UUID tid : createdTenants) {
             sweepTx.executeWithoutResult(txStatus -> {
-                jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)",
-                        String.class, tid.toString());
+                com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tid);
                 jdbc.update("DELETE FROM tenant_domains WHERE tenant_id = ?", tid);
                 jdbc.update("DELETE FROM tenants WHERE id = ?", tid);
             });

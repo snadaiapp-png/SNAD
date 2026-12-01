@@ -1,6 +1,8 @@
 package com.sanad.platform.crm.integration;
 
 import com.sanad.platform.crm.integration.security.CallbackReplayStore;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
 import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -79,6 +81,15 @@ class CallbackReplayRlsPostgresTest {
         txManager = new DataSourceTransactionManager(ds);
         txTemplate = new TransactionTemplate(txManager);
         store = new CallbackReplayStore(jdbc, txTemplate, new TenantRlsTransactionContext(jdbc));
+        // G1 signed-context contract (V20261124_1/_2): no Spring context runs
+        // here, so install the documented fixture signer (disposable fixture
+        // topology only). The raw set_config('app.tenant_id', ...) write is
+        // untrusted and fails closed, so the trusted scoped path (asTenant)
+        // and CallbackReplayStore.consume bind the HMAC-signed context instead.
+        TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                new TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
     }
 
     @BeforeEach
@@ -98,11 +109,17 @@ class CallbackReplayRlsPostgresTest {
     // helpers
     // ------------------------------------------------------------------
 
-    /** Run a block inside a transaction with app.tenant_id bound (trusted scoped path). */
+    /**
+     * Run a block inside a transaction with the HMAC-SIGNED tenant context
+     * bound (slot → mint → SECURITY DEFINER verify — the trusted scoped
+     * path). The raw GUC write is untrusted and fails closed since
+     * V20261124_2, so the enforced tenant_isolation_* policies consume the
+     * DB-validated app_tenant_ctx_text() value this protocol produces.
+     */
     private <T> T asTenant(UUID tenant, TenantBlock<T> block) {
         AtomicReference<T> result = new AtomicReference<>();
         txTemplate.executeWithoutResult(status -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', ?, true)", String.class, tenant.toString());
+            new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(tenant);
             result.set(block.run());
         });
         return result.get();
@@ -237,10 +254,17 @@ class CallbackReplayRlsPostgresTest {
                 Integer.class);
         assertThat(expiredBounded).isEqualTo(2);
 
+        // V20261124_2 rewrote the enforced tenant policies from the raw untrusted
+        // GUC read (NULLIF(current_setting('app.tenant_id'...))) to the
+        // HMAC-validated signed-context validator (public.app_tenant_ctx_text()).
+        // The fail-closed contract is unchanged (no signed context -> NULL ->
+        // predicate false); accept both shapes so this catalog assertion tracks
+        // the fail-closed binding source rather than the pre-signed SQL text.
         Integer tenantBounded = jdbc.queryForObject(
                 "SELECT count(*) FROM pg_policies WHERE schemaname='public' AND tablename='service_callback_replay' " +
                         "AND policyname IN ('tenant_isolation_select','tenant_isolation_insert','tenant_isolation_delete') " +
-                        "AND (COALESCE(qual,'') || COALESCE(with_check,'')) LIKE '%NULLIF(current_setting%app.tenant_id%'",
+                        "AND ( (COALESCE(qual,'') || COALESCE(with_check,'')) LIKE '%app_tenant_ctx_text%' " +
+                        "   OR (COALESCE(qual,'') || COALESCE(with_check,'')) LIKE '%NULLIF(current_setting%app.tenant_id%' )",
                 Integer.class);
         assertThat(tenantBounded).isEqualTo(3);
     }

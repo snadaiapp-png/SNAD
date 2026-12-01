@@ -29,7 +29,6 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
-import java.sql.Statement;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -262,13 +261,25 @@ class HrApiV2SensitiveContractTest {
         return employmentId;
     }
 
+    /**
+     * Signed-bound seed transaction (V20261124_1/_2 contract): the raw
+     * session GUC ({@code SET app.tenant_id}) is rejected by the enforced
+     * FORCE-RLS policies, so tenant-data statements run inside ONE explicit
+     * transaction carrying the HMAC-signed binding protocol.
+     */
     private void executeAsTenant(String sql, SqlBinder binder) {
-        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD);
-             java.sql.Statement st = c.createStatement()) {
-            st.execute("SET app.tenant_id = '" + TENANT + "'");
-            try (PreparedStatement ps = c.prepareStatement(sql)) {
-                binder.bind(ps);
-                ps.executeUpdate();
+        try (Connection c = DriverManager.getConnection(DB_URL, DB_USER, DB_PASSWORD)) {
+            c.setAutoCommit(false);
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(c, TENANT);
+            try {
+                try (PreparedStatement ps = c.prepareStatement(sql)) {
+                    binder.bind(ps);
+                    ps.executeUpdate();
+                }
+                c.commit();
+            } catch (Exception failure) {
+                c.rollback();
+                throw failure;
             }
         } catch (Exception e) {
             throw new IllegalStateException("Seed failed: " + e.getMessage(), e);

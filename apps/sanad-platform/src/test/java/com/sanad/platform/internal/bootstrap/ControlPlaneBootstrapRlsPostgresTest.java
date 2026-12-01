@@ -3,6 +3,8 @@ package com.sanad.platform.internal.bootstrap;
 import com.sanad.platform.internal.bootstrap.service.ControlPlaneBootstrapResult;
 import com.sanad.platform.internal.bootstrap.service.ControlPlaneBootstrapService;
 import com.sanad.platform.security.config.CredentialBootstrapService;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
+import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -150,7 +152,7 @@ class ControlPlaneBootstrapRlsPostgresTest {
     }
 
     @Test
-    @DisplayName("Driver layer: proxied pre-auth users write without classification fails closed (RLS_PRE_AUTH_UNCLASSIFIED)")
+    @DisplayName("Driver layer: proxied pre-auth users write without classification fails closed (strict gate)")
     void proxiedPreAuthUsersWriteWithoutClassificationFailsClosed() {
         assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
         UUID absentTenantId = UUID.randomUUID();
@@ -160,7 +162,11 @@ class ControlPlaneBootstrapRlsPostgresTest {
                 absentTenantId))
                 .as("unclassified pre-auth writes to FORCE-RLS tables must fail closed at the driver")
                 .isInstanceOf(DataAccessException.class)
-                .hasMessageContaining("RLS_PRE_AUTH_UNCLASSIFIED");
+                // G1-i strict gate (TenantRlsConnectionHandler): an in-transaction
+                // statement with no authenticated tenant and no explicit
+                // TenantRlsPreAuthScope classification is rejected loudly with
+                // the documented marker — the fail-closed surface this probe proves.
+                .hasMessageContaining("Tenant RLS context missing");
     }
 
     // ── F-BOOT-01 — GREEN: the real service writes inside the trusted GUC ─
@@ -172,9 +178,16 @@ class ControlPlaneBootstrapRlsPostgresTest {
                 .as("the probe must run pre-auth (no actor tenant context)")
                 .isNull();
 
-        Tenant tenant = tenantRepository.save(new Tenant(
-                "CP RLS Green Probe", "cp-rls-green-" + UUID.randomUUID().toString().substring(0, 8),
-                TenantStatus.ACTIVE));
+        // Idiom 1 (V20261124_1/_2): tenant creation is a pre-authentication
+        // control-plane bootstrap — wrap the save in the explicit pre-auth
+        // classification. The scope stays tight (only the save) and does NOT
+        // bypass Row-Level Security; no actor context is forged.
+        java.util.concurrent.atomic.AtomicReference<Tenant> saved = new java.util.concurrent.atomic.AtomicReference<>();
+        TenantRlsPreAuthScope.run(() ->
+                saved.set(tenantRepository.save(new Tenant(
+                        "CP RLS Green Probe", "cp-rls-green-" + UUID.randomUUID().toString().substring(0, 8),
+                        TenantStatus.ACTIVE))));
+        Tenant tenant = saved.get();
 
         String email = "cp-admin-" + UUID.randomUUID() + "@sanad.test";
         String password = "Probe-" + UUID.randomUUID() + "!aA1";
@@ -207,20 +220,33 @@ class ControlPlaneBootstrapRlsPostgresTest {
     @Test
     @DisplayName("F-BOOT-02: control-plane bootstrap admin is ACTIVE, hash-armed, rotation cleared, tenant-scoped")
     void controlPlaneBootstrapAdminIsLoginCapableAndTenantScoped() {
-        jdbc.update("INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
-                        + "VALUES (?, 'Control Plane RLS Probe', 'cp-rls-probe-tenant', 'ACTIVE', now(), now()) "
-                        + "ON CONFLICT (id) DO NOTHING",
-                CONTROL_PLANE_TENANT_ID);
+        // Control-plane tenant bootstrap is a pre-authentication server-managed
+        // flow (empty SecurityContextHolder on purpose). Idiom 1: classify the
+        // tenants INSERT explicitly with TenantRlsPreAuthScope — code-visible,
+        // tightly scoped, RLS untouched (tenants is the RLS-off control-plane
+        // table).
+        TenantRlsPreAuthScope.run(() ->
+                jdbc.update("INSERT INTO tenants (id, name, subdomain, status, created_at, updated_at) "
+                                + "VALUES (?, 'Control Plane RLS Probe', 'cp-rls-probe-tenant', 'ACTIVE', now(), now()) "
+                                + "ON CONFLICT (id) DO NOTHING",
+                        CONTROL_PLANE_TENANT_ID));
 
-        ControlPlaneBootstrapResult result = controlPlaneBootstrapService.bootstrapControlPlaneAdmin();
+        // Production contract (ControlPlaneBootstrapController): the bootstrap
+        // invocation is a pre-authentication flow — classify it exactly like the
+        // wrapped production call site; the service completes the HMAC-signed
+        // tenant binding internally before any tenant-data write.
+        ControlPlaneBootstrapResult result = TenantRlsPreAuthScope.call(
+                controlPlaneBootstrapService::bootstrapControlPlaneAdmin);
 
         assertThat(result.tenantId()).isEqualTo(CONTROL_PLANE_TENANT_ID);
         assertThat(result.userId()).isNotNull();
 
         // Re-scope to the control-plane tenant (the service already applied it;
         // re-applying is idempotent) and assert the persisted login-capability
-        // contract of the bootstrapped admin row.
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + CONTROL_PLANE_TENANT_ID + "', true)");
+        // contract of the bootstrapped admin row. Signed binding replaces the
+        // raw set_config write — the enforced policies read the HMAC-validated
+        // app_tenant_ctx_text() and fail closed on a raw GUC (V20261124_1/_2).
+        new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(CONTROL_PLANE_TENANT_ID);
         User admin = userRepository.findByTenantIdAndEmail(CONTROL_PLANE_TENANT_ID, "cp-rls-probe@sanad.test")
                 .orElseThrow(() -> new AssertionError(
                         "control-plane admin row must be visible under the trusted tenant GUC"));
@@ -239,7 +265,9 @@ class ControlPlaneBootstrapRlsPostgresTest {
                 .isTrue();
 
         // Tenant scoping: from a different tenant the admin row is invisible.
-        jdbc.execute("SELECT set_config('app.tenant_id', '" + UUID.randomUUID() + "', true)");
+        // Signed "last call wins" re-bind (documented trusted protocol) —
+        // replaces the raw set_config write.
+        new TenantRlsTransactionContext(jdbc).applyForCurrentTransaction(UUID.randomUUID());
         assertThat(userRepository.findByTenantIdAndEmail(CONTROL_PLANE_TENANT_ID, "cp-rls-probe@sanad.test"))
                 .as("the control-plane admin must not leak across tenants")
                 .isEmpty();

@@ -53,10 +53,11 @@ class WorkflowActionabilityRlsTransactionBoundaryTest {
         var now = Timestamp.from(Instant.now());
 
         new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) VALUES (?, ?, ?, 'ACTIVE', ?, ?)",
                     tenantId, "Workflow RLS Boundary", "wf-rls-" + tenantId.toString().substring(0, 8), now, now);
             String applied = jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)", String.class, tenantId.toString());
+                    "SELECT public.app_tenant_ctx_text()", String.class);
             assertThat(applied).isEqualTo(tenantId.toString());
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) VALUES (?, ?, ?, ?, 'ACTIVE', 'fixture-hash', ?, ?)",
                     userId, tenantId, "rls-" + userId.toString().substring(0, 8) + "@test", "Workflow RLS User", now, now);

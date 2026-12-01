@@ -102,9 +102,7 @@ class CommerceOrderConcurrencyTest {
         // this transaction only — no session-level leak when the connection is returned
         // to HikariCP.
         tx.executeWithoutResult(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) " +
                             "VALUES (?, ?, ?, 'Test Owner', 'ACTIVE', 'dummy', ?, ?)",
                     userId, tenantId, "owner-" + userId.toString().substring(0, 8) + "@test.example", now, now);
@@ -350,9 +348,7 @@ class CommerceOrderConcurrencyTest {
         // commerce_order_status_history are FORCE RLS (V20261029_1), so a raw
         // autocommit read fails closed to 0. Not a bypass.
         Integer[] counts = tx.execute(txStatus -> {
-            jdbc.queryForObject(
-                    "SELECT set_config('app.tenant_id', ?, true)",
-                    String.class, tenantId.toString());
+            com.sanad.platform.crm.test.RlsTestSupport.bindSignedTenant(jdbc, tenantId);
             return new Integer[]{
                     jdbc.queryForObject(
                             "SELECT COUNT(*) FROM commerce_orders WHERE tenant_id = ? AND store_id = ? AND idempotency_key = ?",

@@ -1,5 +1,6 @@
 package com.sanad.platform.crm.party;
 
+import com.sanad.platform.test.TenantGucDataSource;
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
@@ -211,9 +212,9 @@ class ContactRlsPostgresTest {
         seedContact(tenantAId(), "Alice A");
         seedContact(tenantBId(), "Bob B");
 
-        try (Connection conn = rlsConnection()) {
+        try (Connection conn = ownerConnection()) {
             conn.setAutoCommit(false);
-            conn.createStatement().execute("SET LOCAL app.tenant_id = '" + tenantAId() + "'");
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(conn, tenantAId());
             Long visible = countContactsByName(conn, "Alice A");
             assertThat(visible)
                     .as("Tenant A should see its own contact")
@@ -227,9 +228,9 @@ class ContactRlsPostgresTest {
         seedContact(tenantAId(), "Alice A");
         seedContact(tenantBId(), "Bob B");
 
-        try (Connection conn = rlsConnection()) {
+        try (Connection conn = ownerConnection()) {
             conn.setAutoCommit(false);
-            conn.createStatement().execute("SET LOCAL app.tenant_id = '" + tenantAId() + "'");
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(conn, tenantAId());
             Long cross = countContactsByName(conn, "Bob B");
             assertThat(cross)
                     .as("Tenant A must NOT see Tenant B's contact")
@@ -256,9 +257,9 @@ class ContactRlsPostgresTest {
 
     @Test
     void f_correctTenantInsertSucceeds() throws SQLException {
-        try (Connection conn = rlsConnection()) {
+        try (Connection conn = ownerConnection()) {
             conn.setAutoCommit(false);
-            conn.createStatement().execute("SET LOCAL app.tenant_id = '" + tenantAId() + "'");
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(conn, tenantAId());
             insertContact(conn, tenantAId(), "New Alice");
             conn.commit();
         }
@@ -268,7 +269,7 @@ class ContactRlsPostgresTest {
         long count;
         try (Connection conn = ownerConnection()) {
             conn.setAutoCommit(false);
-            conn.createStatement().execute("SET LOCAL app.tenant_id = '" + tenantAId() + "'");
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(conn, tenantAId());
             count = countContactsByName(conn, "New Alice");
             conn.commit();
         }
@@ -279,9 +280,9 @@ class ContactRlsPostgresTest {
 
     @Test
     void g_crossTenantInsertIsBlockedByWithCheck() throws SQLException {
-        try (Connection conn = rlsConnection()) {
+        try (Connection conn = ownerConnection()) {
             conn.setAutoCommit(false);
-            conn.createStatement().execute("SET LOCAL app.tenant_id = '" + tenantAId() + "'");
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(conn, tenantAId());
             assertThatThrownBy(() -> insertContact(conn, tenantBId(), "Stolen Bob"))
                     .isInstanceOf(SQLException.class);
             conn.rollback();
@@ -304,9 +305,9 @@ class ContactRlsPostgresTest {
         seedContact(tenantAId(), "Alice A");
         seedContact(tenantBId(), "Bob B");
 
-        try (Connection conn = rlsConnection()) {
+        try (Connection conn = ownerConnection()) {
             conn.setAutoCommit(false);
-            conn.createStatement().execute("SET LOCAL app.tenant_id = '" + tenantAId() + "'");
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(conn, tenantAId());
             assertThat(countContacts(conn)).isEqualTo(1L);
             conn.commit();
         }
@@ -401,7 +402,7 @@ class ContactRlsPostgresTest {
         // WITH CHECK predicate once V20260823_1 is in effect.
         try (Connection conn = ownerConnection()) {
             conn.setAutoCommit(false);
-            conn.createStatement().execute("SET LOCAL app.tenant_id = '" + tenantId + "'");
+            com.sanad.platform.test.TenantGucDataSource.bindSignedContext(conn, tenantId);
             insertContact(conn, tenantId, displayName);
             conn.commit();
         } catch (SQLException e) {

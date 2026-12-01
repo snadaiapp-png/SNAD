@@ -1,6 +1,7 @@
 package com.sanad.platform.crm.collaboration.infrastructure;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.test.TenantGucDataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.*;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -98,7 +99,11 @@ class CrmEntityParticipantConcurrencyIntegrityPostgresTest {
 
     // HELPERS
     private Connection openConnection() throws SQLException { return DriverManager.getConnection(jdbcUrl, jdbcUser, jdbcPass); }
-    private void setGuc(Connection c, UUID t) throws SQLException { try (var ps = c.prepareStatement("SELECT set_config('app.tenant_id', ?, true)")) { ps.setString(1, t.toString()); ps.executeQuery(); } }
+    // V20261124_1/V20261124_2: the raw GUC write is untrusted and fails closed.
+    // Bind the HMAC SIGNED tenant context to the CALLER-MANAGED transaction's own
+    // connection instead. Every call site has already executed setAutoCommit(false);
+    // the binding is transaction-local and dies with the following commit/rollback.
+    private void setGuc(Connection c, UUID t) throws SQLException { TenantGucDataSource.bindSignedContext(c, t); }
     private void insertParticipant(Connection c, UUID id, UUID tenant, String type, UUID entity, UUID user) throws SQLException { try (var ps = c.prepareStatement("INSERT INTO crm_entity_participants (id,tenant_id,version,entity_type,entity_id,user_id,role,added_at,added_by) VALUES (?,?,?,?,?,?,'COLLABORATOR',NOW(),?)")) { ps.setObject(1, id); ps.setObject(2, tenant); ps.setLong(3, 0); ps.setString(4, type); ps.setObject(5, entity); ps.setObject(6, user); ps.setObject(7, user); ps.executeUpdate(); } }
     private UUID seedContact() throws Exception { try (Connection c = openConnection()) { c.setAutoCommit(false); setGuc(c, TENANT); UUID id = UUID.randomUUID(); try (var ps = c.prepareStatement("INSERT INTO crm_contacts (id,tenant_id,given_name,display_name,normalized_name,lifecycle_status,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,'Test','test','ACTIVE',?,?,NOW(),NOW())")) { ps.setObject(1, id); ps.setObject(2, TENANT); ps.setString(3, "Test"); ps.setObject(4, USER_ID); ps.setObject(5, USER_ID); ps.executeUpdate(); } c.commit(); return id; } }
     private int countRows(Connection c, String table, UUID id) throws SQLException { setGuc(c, TENANT); try (var ps = c.prepareStatement("SELECT COUNT(*) FROM " + table + " WHERE id = ?")) { ps.setObject(1, id); var rs = ps.executeQuery(); return rs.next() ? rs.getInt(1) : 0; } }

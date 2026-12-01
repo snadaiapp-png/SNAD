@@ -5,7 +5,9 @@ import com.sanad.platform.test.TestIsolation;
 import com.sanad.platform.finance.application.FinanceInvoiceService;
 import com.sanad.platform.finance.application.FinancePaymentService;
 import com.sanad.platform.finance.domain.*;
+import com.sanad.platform.crm.test.RlsTestSupport;
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -52,16 +54,21 @@ class FinanceModuleIntegrationTest {
         userId = UUID.randomUUID();
         var now = java.sql.Timestamp.from(java.time.Instant.now());
 
-        jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
-                + "VALUES (?, 'Test', ?, 'ACTIVE', ?, ?)",
-                tenantId, "fin-" + tenantId.toString().substring(0, 8), now, now);
+        // The tenants row is control-plane data created before any tenant scope
+        // exists. Inside this @Transactional test the INSERT would otherwise be
+        // rejected as a context-less in-transaction statement (V20261124_1/_2),
+        // so it is explicitly classified via TenantRlsPreAuthScope — the same
+        // pre-authentication bootstrap classification the login flow uses.
+        TenantRlsPreAuthScope.run(() ->
+                jdbc.update("INSERT INTO tenants (id,name,subdomain,status,created_at,updated_at) "
+                        + "VALUES (?, 'Test', ?, 'ACTIVE', ?, ?)",
+                        tenantId, "fin-" + tenantId.toString().substring(0, 8), now, now));
         // public.users is FORCE RLS (V20261011_3). This test class is @Transactional,
-        // so all jdbc.update() calls share the tx-bound physical Connection. Calling
-        // set_config('app.tenant_id', ..., true) once before the INSERT INTO users
-        // makes the GUC active for the rest of this transaction.
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, true)",
-                String.class, tenantId.toString());
+        // so all jdbc.update() calls share the tx-bound physical Connection. Applying
+        // the HMAC-SIGNED binding once before the INSERT INTO users scopes the rest
+        // of this transaction to the fixture tenant (the raw GUC no longer
+        // authorizes anything under V20261124_2).
+        RlsTestSupport.bindSignedTenant(jdbc, tenantId);
         jdbc.update("INSERT INTO users (id,tenant_id,email,display_name,status,password_hash,created_at,updated_at) "
                 + "VALUES (?, ?, ?, 'User', 'ACTIVE', 'dummy', ?, ?)",
                 userId, tenantId, "fin-" + userId.toString().substring(0, 8) + "@test", now, now);

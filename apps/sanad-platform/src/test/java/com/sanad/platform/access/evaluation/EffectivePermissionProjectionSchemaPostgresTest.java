@@ -1,6 +1,9 @@
 package com.sanad.platform.access.evaluation;
 
 import com.sanad.platform.crm.integration.Crm009TestEnvironment;
+import com.sanad.platform.security.rls.TenantContextSigner;
+import com.sanad.platform.security.rls.TenantRlsRuntimePolicy;
+import com.sanad.platform.security.rls.TenantSignedConnectionBinder;
 import com.sanad.platform.test.MigrationTestSchemaSupport;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Assumptions;
@@ -26,6 +29,10 @@ class EffectivePermissionProjectionSchemaPostgresTest {
             "SPRING_DATASOURCE_USERNAME", "sanad");
     private static final String PASSWORD = System.getenv().getOrDefault(
             "SPRING_DATASOURCE_PASSWORD", "");
+
+    /** Documented fixture signing key — disposable migration-fixture topology only (F-INT-05). */
+    private static final String FIXTURE_KEY_HEX =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     @BeforeAll
     static void requirePostgreSqlDirect() {
@@ -73,37 +80,71 @@ class EffectivePermissionProjectionSchemaPostgresTest {
             assertUniqueNullsNotDistinctIndex(connection);
             assertProjectionChecks(connection);
 
-            setTenant(connection, tenantA);
-            insertProjection(connection, tenantA, userA, capability, "ALLOW", "ROLE", "ROLE_CAPABILITY_MATCH");
-            assertThat(countProjectionRows(connection, tenantA)).isEqualTo(1L);
+            // G1 REV3 — the raw app.tenant_id session GUC is untrusted after
+            // V20261124_2: every tenant-scoped statement below runs inside a
+            // caller-managed transaction bound with the HMAC-signed protocol.
+            // The signed binding is transaction-local, so each tenant switch
+            // gets its own segment (committing the seeded rows, as the legacy
+            // autocommit session did).
+            TenantRlsRuntimePolicy.install(new TenantRlsRuntimePolicy.Policy(
+                    new TenantContextSigner(java.util.HexFormat.of().parseHex(FIXTURE_KEY_HEX), true),
+                    true));
 
-            // Phase 7: the projection is a two-effect explanation model. An
-            // active DENY override row is representable with the canonical
-            // direct-deny reason (deny dominance is enforced by the projection
-            // service, not by this schema-level insert probe).
-            insertProjection(connection, tenantA, UUID.randomUUID(), capability, "DENY", "ROLE",
-                    "EXPLICIT_DIRECT_DENY");
-            assertThat(countProjectionRows(connection, tenantA)).isEqualTo(2L);
-            assertThat(reasonOfLastRow(connection, tenantA)).isEqualTo("EXPLICIT_DIRECT_DENY");
+            bindTenant(connection, tenantA);
+            try {
+                insertProjection(connection, tenantA, userA, capability, "ALLOW", "ROLE", "ROLE_CAPABILITY_MATCH");
+                assertThat(countProjectionRows(connection, tenantA)).isEqualTo(1L);
 
-            SQLException invalidSource = assertThrows(SQLException.class, () -> insertProjection(
-                    connection, tenantA, UUID.randomUUID(), capability, "ALLOW", "DELEGATION",
-                    "ROLE_CAPABILITY_MATCH"));
+                // Phase 7: the projection is a two-effect explanation model. An
+                // active DENY override row is representable with the canonical
+                // direct-deny reason (deny dominance is enforced by the projection
+                // service, not by this schema-level insert probe).
+                insertProjection(connection, tenantA, UUID.randomUUID(), capability, "DENY", "ROLE",
+                        "EXPLICIT_DIRECT_DENY");
+                assertThat(countProjectionRows(connection, tenantA)).isEqualTo(2L);
+                assertThat(reasonOfLastRow(connection, tenantA)).isEqualTo("EXPLICIT_DIRECT_DENY");
+                connection.commit();
+            } catch (Throwable failure) {
+                connection.rollback();
+                throw failure;
+            } finally {
+                TenantSignedConnectionBinder.clearThreadBinding();
+            }
+
+            // Negative probes: a failed statement aborts its surrounding
+            // PostgreSQL transaction, so each expected rejection runs in its own
+            // signed segment — the exact per-statement isolation the legacy
+            // autocommit session provided.
+            SQLException invalidSource = rejectedInsert(connection, tenantA, UUID.randomUUID(), capability,
+                    "ALLOW", "DELEGATION", "ROLE_CAPABILITY_MATCH");
             assertThat(invalidSource.getSQLState()).isEqualTo("23514");
 
-            SQLException missingReason = assertThrows(SQLException.class, () -> insertProjection(
-                    connection, tenantA, UUID.randomUUID(), capability, "ALLOW", "ROLE", null));
+            SQLException missingReason = rejectedInsert(connection, tenantA, UUID.randomUUID(), capability,
+                    "ALLOW", "ROLE", null);
             assertThat(missingReason.getSQLState()).isEqualTo("23502");
 
-            setTenant(connection, tenantB);
-            insertProjection(connection, tenantB, userB, capability, "ALLOW", "OVERRIDE", "EXPLICIT_ALLOW_MATCH");
+            bindTenant(connection, tenantB);
+            try {
+                insertProjection(connection, tenantB, userB, capability, "ALLOW", "OVERRIDE", "EXPLICIT_ALLOW_MATCH");
+                connection.commit();
+            } catch (Throwable failure) {
+                connection.rollback();
+                throw failure;
+            } finally {
+                TenantSignedConnectionBinder.clearThreadBinding();
+            }
 
-            setTenant(connection, tenantA);
-            assertThat(countProjectionRows(connection, tenantB)).isZero();
-            SQLException crossTenant = assertThrows(SQLException.class, () -> insertProjection(
-                    connection, tenantB, UUID.randomUUID(), capability, "ALLOW", "BREAK_GLASS",
-                    "EXPLICIT_ALLOW_MATCH"));
-            assertThat(crossTenant.getSQLState()).isEqualTo("42501");
+            bindTenant(connection, tenantA);
+            try {
+                assertThat(countProjectionRows(connection, tenantB)).isZero();
+                SQLException crossTenant = assertThrows(SQLException.class, () -> insertProjection(
+                        connection, tenantB, UUID.randomUUID(), capability, "ALLOW", "BREAK_GLASS",
+                        "EXPLICIT_ALLOW_MATCH"));
+                assertThat(crossTenant.getSQLState()).isEqualTo("42501");
+            } finally {
+                connection.rollback();
+                TenantSignedConnectionBinder.clearThreadBinding();
+            }
         }
 
         try (Connection noContext = connect()) {
@@ -119,11 +160,32 @@ class EffectivePermissionProjectionSchemaPostgresTest {
         return MigrationTestSchemaSupport.getIsolatedJdbcUrl(SOURCE_URL);
     }
 
-    private static void setTenant(Connection connection, UUID tenantId) throws SQLException {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT set_config('app.tenant_id', ?, false)")) {
-            ps.setString(1, tenantId.toString());
-            ps.executeQuery();
+    /**
+     * G1 REV3 — bind the HMAC-signed tenant context for one caller-managed
+     * transaction (V20261124_2: the raw session GUC is untrusted and fails
+     * closed). The caller commits/rolls back and clears the thread-scoped
+     * binding marker when the segment ends.
+     */
+    private static void bindTenant(Connection connection, UUID tenantId) throws SQLException {
+        connection.setAutoCommit(false);
+        TenantSignedConnectionBinder.bind(connection, tenantId);
+    }
+
+    /**
+     * Runs ONE tenant-scoped INSERT that the enforced policy/CHECK must reject,
+     * inside its own signed transaction (a failed statement aborts its
+     * surrounding PostgreSQL transaction, so the probe must not share a
+     * segment with successful statements). The segment is always rolled back.
+     */
+    private static SQLException rejectedInsert(Connection connection, UUID tenantId, UUID userId,
+            UUID capabilityId, String effect, String source, String reason) throws SQLException {
+        bindTenant(connection, tenantId);
+        try {
+            return assertThrows(SQLException.class,
+                    () -> insertProjection(connection, tenantId, userId, capabilityId, effect, source, reason));
+        } finally {
+            connection.rollback();
+            TenantSignedConnectionBinder.clearThreadBinding();
         }
     }
 
@@ -153,11 +215,17 @@ class EffectivePermissionProjectionSchemaPostgresTest {
         }
     }
 
-    /** Reads the reason of the most recently computed row for a tenant (order by computed_at). */
+    /**
+     * Reads the reason of the most recently computed row for a tenant (order by
+     * computed_at). Inside one signed transaction both seed rows share the same
+     * transaction timestamp, so the physical tuple order (ctid DESC) breaks the
+     * tie toward the row written LAST — the same "most recent" semantics the
+     * legacy autocommit session provided via distinct commit timestamps.
+     */
     private static String reasonOfLastRow(Connection connection, UUID tenantId) throws SQLException {
         try (PreparedStatement ps = connection.prepareStatement(
                 "SELECT reason FROM effective_permission_projection WHERE tenant_id = ? "
-                + "ORDER BY computed_at DESC, id LIMIT 1")) {
+                + "ORDER BY computed_at DESC, ctid DESC LIMIT 1")) {
             ps.setObject(1, tenantId);
             try (ResultSet rs = ps.executeQuery()) {
                 rs.next();

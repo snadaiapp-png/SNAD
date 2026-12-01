@@ -5,6 +5,8 @@ import com.sanad.platform.organization.domain.OrganizationStatus;
 import com.sanad.platform.organization.membership.domain.MembershipStatus;
 import com.sanad.platform.organization.membership.domain.OrganizationMembership;
 import com.sanad.platform.organization.repository.OrganizationRepository;
+import com.sanad.platform.crm.test.RlsTestSupport;
+import com.sanad.platform.security.rls.TenantRlsPreAuthScope;
 import com.sanad.platform.tenant.domain.Tenant;
 import com.sanad.platform.tenant.domain.TenantStatus;
 import com.sanad.platform.tenant.repository.TenantRepository;
@@ -60,49 +62,55 @@ class OrganizationMembershipUserLinkRepositoryTest {
     void setUp() {
         // saveAndFlush: the raw users INSERT below runs BEFORE any auto-flush
         // point, so the tenant rows must physically exist first or fk_users_tenant
-        // would reject the fixture users.
-        Tenant tenantA = tenantRepository.saveAndFlush(
-                new Tenant("Tenant A", "link-a-" + UUID.randomUUID(), TenantStatus.ACTIVE));
-        Tenant tenantB = tenantRepository.saveAndFlush(
-                new Tenant("Tenant B", "link-b-" + UUID.randomUUID(), TenantStatus.ACTIVE));
-        tenantAId = tenantA.getId();
-        tenantBId = tenantB.getId();
+        // would reject the fixture users. Tenant creation is a pre-authentication
+        // control-plane bootstrap: the saves are explicitly classified via
+        // TenantRlsPreAuthScope so the strict signed-binding contract
+        // (V20261124_1/_2) passes them through.
+        Tenant[] box = new Tenant[2];
+        TenantRlsPreAuthScope.run(() -> {
+            box[0] = tenantRepository.saveAndFlush(
+                    new Tenant("Tenant A", "link-a-" + UUID.randomUUID(), TenantStatus.ACTIVE));
+            box[1] = tenantRepository.saveAndFlush(
+                    new Tenant("Tenant B", "link-b-" + UUID.randomUUID(), TenantStatus.ACTIVE));
+        });
+        tenantAId = box[0].getId();
+        tenantBId = box[1].getId();
 
+        // organizations is FORCE RLS (V20261029_1): seed under tenant A's signed
+        // binding — the deferred INSERTs flush while the tenant A binding is
+        // still applied.
+        RlsTestSupport.bindSignedTenant(jdbc, tenantAId);
         orgA1Id = organizationRepository.save(new Organization(
-                tenantA, "Org A1", "desc", OrganizationStatus.ACTIVE)).getId();
+                box[0], "Org A1", "desc", OrganizationStatus.ACTIVE)).getId();
         orgA2Id = organizationRepository.save(new Organization(
-                tenantA, "Org A2", "desc", OrganizationStatus.ACTIVE)).getId();
+                box[0], "Org A2", "desc", OrganizationStatus.ACTIVE)).getId();
 
         // public.users is FORCE RLS (V20261011_3). Both fixture users are seeded
-        // with an explicit transaction-local set_config per INSERT (the same
-        // contract as AccessPersistenceIntegrationTest#seedUserRaw). The
-        // SecurityContextHolder is deliberately NOT bound: JPA save() defers the
-        // INSERT until flush, by which time a bound context may already have been
-        // switched for the second tenant, and TenantRlsConnectionHandler would
-        // reject the mid-transaction identity change. The explicit GUC keeps each
-        // INSERT fail-closed-scoped to its own tenant without guard state.
+        // with an explicit HMAC-signed binding per INSERT (the same contract as
+        // AccessPersistenceIntegrationTest#seedUserRaw). SecurityContextHolder is
+        // deliberately NOT bound: JPA save() defers the INSERT until flush, by
+        // which time the binding may already have been re-scoped for the second
+        // tenant. The signed binding keeps each INSERT fail-closed-scoped to its
+        // own tenant without guard state.
         userAId = seedUserRaw(tenantAId, "alice@example.com", "Alice");
         userBId = seedUserRaw(tenantBId, "alice@example.com", "Alice B");
 
         // The test bodies operate on tenant A (orgA1/orgA2 memberships); restore
-        // the transaction's GUC to tenant A after seeding the foreign tenant.
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, true)", String.class,
-                tenantAId.toString());
+        // the transaction's signed binding to tenant A after seeding the foreign
+        // tenant ("last call wins" re-binds are legal mid-transaction).
+        RlsTestSupport.bindSignedTenant(jdbc, tenantAId);
     }
 
     /**
-     * Insert a user under an explicit transaction-local app.tenant_id GUC.
+     * Insert a user under an explicit HMAC-signed tenant binding.
      * Runs on the shared @Transactional test connection, so the row participates
-     * in the test's rollback. SecurityContextHolder stays unbound: the
-     * TenantRlsConnectionHandler remains passive (no guard state) while the
-     * fail-closed users_tenant_isolation policy still scopes the INSERT.
+     * in the test's rollback. SecurityContextHolder stays unbound: the signed
+     * binding (not a guard state) scopes the fail-closed users_tenant_isolation
+     * policy to the INSERT's own tenant.
      */
     private UUID seedUserRaw(UUID scopedTenantId, String email, String displayName) {
         UUID userId = UUID.randomUUID();
-        jdbc.queryForObject(
-                "SELECT set_config('app.tenant_id', ?, true)", String.class,
-                scopedTenantId.toString());
+        RlsTestSupport.bindSignedTenant(jdbc, scopedTenantId);
         jdbc.update(
                 "INSERT INTO users (id, tenant_id, email, display_name, status, "
                         + "password_hash, must_change_password, platform_admin, session_version, "

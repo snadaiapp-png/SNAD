@@ -7,6 +7,7 @@ import com.sanad.platform.crm.legacy.infrastructure.LegacyContactService;
 import com.sanad.platform.security.SecurityPermitAllTestConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
+import com.sanad.platform.crm.test.RlsTestSupport;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -83,6 +84,13 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
 
     @BeforeAll
     static void requirePostgres() {
+        // G1 signed-context contract (V20261124_1/_2): install the documented
+        // fixture signer so the fixtures bind the HMAC-signed tenant context
+        // (the raw GUC write is untrusted and fails closed since V20261124_2).
+        com.sanad.platform.security.rls.TenantRlsRuntimePolicy.install(new com.sanad.platform.security.rls.TenantRlsRuntimePolicy.Policy(
+                new com.sanad.platform.security.rls.TenantContextSigner(java.util.HexFormat.of().parseHex(
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), true),
+                true));
         boolean ok;
         try {
             ok = Crm009TestEnvironment.requirePostgreSqlDirectOrSkip("LegacyContactPatchCanonicalizationHttpPostgresTest");
@@ -108,8 +116,7 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
     private void seedIdentityAndCapabilities() {
         rawTxn.executeWithoutResult(s -> {
             // Set GUC for RLS on shared sanad DB
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", TENANT_A.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             // Clean up previous test data
             jdbc.update("DELETE FROM crm_entity_participants WHERE tenant_id = :t",
                     new MapSqlParameterSource().addValue("t", TENANT_A));
@@ -200,8 +207,7 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
 
     private UUID seedContact(UUID ownerUserId, String givenName) {
         return rawTxn.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", TENANT_A.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             UUID contactId = UUID.randomUUID();
             jdbc.update("""
                     INSERT INTO crm_contacts (id, tenant_id, version, given_name, family_name, display_name,
@@ -223,8 +229,7 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
 
     private long contactVersion(UUID contactId) {
         return rawTxn.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", TENANT_A.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             Long v = jdbc.queryForObject("SELECT version FROM crm_contacts WHERE id = :id",
                     new MapSqlParameterSource().addValue("id", contactId), Long.class);
             return v != null ? v : 0L;
@@ -233,8 +238,7 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
 
     private String contactOwner(UUID contactId) {
         return rawTxn.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", TENANT_A.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             return jdbc.queryForObject("SELECT owner_user_id::text FROM crm_contacts WHERE id = :id",
                     new MapSqlParameterSource().addValue("id", contactId), String.class);
         });
@@ -242,8 +246,7 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
 
     private String contactGivenName(UUID contactId) {
         return rawTxn.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", TENANT_A.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             return jdbc.queryForObject("SELECT given_name FROM crm_contacts WHERE id = :id",
                     new MapSqlParameterSource().addValue("id", contactId), String.class);
         });
@@ -251,8 +254,7 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
 
     private long activeParticipantCount(UUID contactId, UUID userId) {
         return rawTxn.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", TENANT_A.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             Long c = jdbc.queryForObject("""
                     SELECT COUNT(*) FROM crm_entity_participants
                     WHERE tenant_id = :t AND entity_type = 'CONTACT' AND entity_id = :c
@@ -267,8 +269,7 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
 
     private long timelineCount(UUID contactId, String eventType) {
         return rawTxn.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", TENANT_A.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             Long c = jdbc.queryForObject("""
                     SELECT COUNT(*) FROM crm_timeline_events
                     WHERE tenant_id = :t AND subject_type = 'CONTACT' AND subject_id = :c
@@ -283,8 +284,7 @@ class LegacyContactPatchCanonicalizationHttpPostgresTest {
 
     private String activeParticipantRole(UUID contactId, UUID userId) {
         return rawTxn.execute(s -> {
-            jdbc.queryForObject("SELECT set_config('app.tenant_id', :t, true)",
-                    new MapSqlParameterSource().addValue("t", TENANT_A.toString()), String.class);
+            RlsTestSupport.bindSignedTenant(jdbc, TENANT_A);
             return jdbc.queryForObject("""
                     SELECT role FROM crm_entity_participants
                     WHERE tenant_id = :t AND entity_type = 'CONTACT' AND entity_id = :c

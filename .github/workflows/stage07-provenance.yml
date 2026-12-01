@@ -23,7 +23,30 @@ jobs:
           cache: maven
       - name: Build release artifact
         working-directory: apps/sanad-platform
-        run: mvn -B -ntp clean package -DskipTests -Dgit.commit="$GITHUB_SHA"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Retry only Maven Central throttling (HTTP 429); preserve all other failures.
+          for attempt in 1 2 3 4; do
+            log="$(mktemp)"
+            if mvn -B -ntp clean package -DskipTests -Dgit.commit="$GITHUB_SHA" 2>&1 | tee "$log"; then
+              rm -f "$log"
+              exit 0
+            fi
+            if ! grep -Eq 'status code: 429|Too Many Requests \(429\)' "$log"; then
+              echo "::error::Build failed for a reason other than Maven Central throttling"
+              rm -f "$log"
+              exit 1
+            fi
+            rm -f "$log"
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::Maven Central throttling persisted after 4 attempts"
+              exit 1
+            fi
+            delay=$((15 * (2 ** (attempt - 1))))
+            echo "::warning::Maven Central rate limited (429); retrying after ${delay}s"
+            sleep "$delay"
+          done
       - name: Create provenance manifest
         run: |
           mkdir -p release-provenance
