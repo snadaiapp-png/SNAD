@@ -393,20 +393,26 @@ jobs:
           [ "$noguc" = "0" ] || { echo "::error::no-GUC returned=$noguc"; exit 1; }
           record "A3_NO_GUC_FAIL_CLOSED" "0" "$noguc"
           # bound session (hmac via protocol \bind; key never in argv/query)
+          # The psql script is written indented (YAML block scalar) and then
+          # de-indented to column 0 so the \getenv/\bind meta-commands are
+          # parsed reliably; the key travels only via the protocol bind
+          # parameter, never in argv, query text, or evidence.
+          cat > /tmp/bind.sql <<'SQL'
+          \getenv ctx_key SANAD_TENANT_CTX_HMAC_KEY
+          BEGIN;
+          SELECT public.app_bind_tenant_ctx('22222222-2222-2222-2222-222222222222'::uuid, encode(hmac(
+            convert_to('22222222-2222-2222-2222-222222222222' || ':' || txid_current()::text || ':' || pg_backend_pid()::text, 'UTF8'),
+            decode($1, 'hex'), 'sha256'), 'hex')) AS bound
+          \bind :ctx_key
+          \gset
+          SELECT 'own=' || (SELECT count(*) FROM public.users WHERE id='44444444-4444-4444-4444-444444444444')
+               || '|cross=' || (SELECT count(*) FROM public.users WHERE id='55555555-5555-5555-5555-555555555555');
+          COMMIT;
+          SQL
+          sed -i 's/^          //' /tmp/bind.sql
           bound_out=$(env -u PGOPTIONS SANAD_TENANT_CTX_HMAC_KEY="$SEP_CTX_KEY" PGPASSWORD="$SEP_RUN_PW" \
-            psql -X -h "$SEP_PGHOST" -p "$SEP_PGPORT" -U sanad -d "$SEP_DB" -v ON_ERROR_STOP=1 -At <<'SQL'
-\getenv ctx_key SANAD_TENANT_CTX_HMAC_KEY
-BEGIN;
-SELECT public.app_bind_tenant_ctx('22222222-2222-2222-2222-222222222222'::uuid, encode(hmac(
-  convert_to('22222222-2222-2222-2222-222222222222' || ':' || txid_current()::text || ':' || pg_backend_pid()::text, 'UTF8'),
-  decode($1, 'hex'), 'sha256'), 'hex')) AS bound
-\bind :ctx_key
-\gset
-SELECT 'own=' || (SELECT count(*) FROM public.users WHERE id='44444444-4444-4444-4444-444444444444')
-     || '|cross=' || (SELECT count(*) FROM public.users WHERE id='55555555-5555-5555-5555-555555555555');
-COMMIT;
-SQL
-          )
+            psql -X -h "$SEP_PGHOST" -p "$SEP_PGPORT" -U sanad -d "$SEP_DB" -v ON_ERROR_STOP=1 -At \
+            -f /tmp/bind.sql)
           bound_line=$(printf '%s\n' "$bound_out" | grep -E '^own=' | tail -1)
           [ "$bound_line" = "own=1|cross=0" ] || { echo "::error::bound result='$bound_line'"; exit 1; }
           record "A3_BOUND_TENANT_ISOLATION" "own=1|cross=0" "$bound_line"
