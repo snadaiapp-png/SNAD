@@ -341,12 +341,12 @@ jobs:
           [ "$owner" != "sanad" ] || { echo "::error::runtime owns audit ledger"; exit 1; }
           record "A2_LEDGER_OWNER_NOT_RUNTIME" "!sanad" "$owner"
           matrix=$(run_pw "$SEP_DB" "SELECT has_table_privilege('sanad','public.platform_audit_logs','SELECT')||'|'||has_table_privilege('sanad','public.platform_audit_logs','INSERT')||'|'||has_table_privilege('sanad','public.platform_audit_logs','UPDATE')||'|'||has_table_privilege('sanad','public.platform_audit_logs','DELETE')||'|'||has_table_privilege('sanad','public.platform_audit_logs','TRUNCATE')")
-          [ "$matrix" = "t|t|f|f|f" ] || { echo "::error::ACL matrix=$matrix (expected t|t|f|f|f)"; exit 1; }
-          record "A2_EFFECTIVE_ACL_MATRIX" "t|t|f|f|f" "$matrix"
+          [ "$matrix" = "true|true|false|false|false" ] || { echo "::error::ACL matrix=$matrix (expected true|true|false|false|false)"; exit 1; }
+          record "A2_EFFECTIVE_ACL_MATRIX" "true|true|false|false|false" "$matrix"
           # effective-privilege view also through the runtime's own eyes
           matrix_self=$(run_pw "$SEP_DB" "SELECT has_table_privilege('public.platform_audit_logs','SELECT')||'|'||has_table_privilege('public.platform_audit_logs','INSERT')||'|'||has_table_privilege('public.platform_audit_logs','UPDATE')||'|'||has_table_privilege('public.platform_audit_logs','DELETE')||'|'||has_table_privilege('public.platform_audit_logs','TRUNCATE')")
-          [ "$matrix_self" = "t|t|f|f|f" ] || { echo "::error::self ACL matrix=$matrix_self"; exit 1; }
-          record "A2_SELF_VIEW_ACL_MATRIX" "t|t|f|f|f" "$matrix_self"
+          [ "$matrix_self" = "true|true|false|false|false" ] || { echo "::error::self ACL matrix=$matrix_self"; exit 1; }
+          record "A2_SELF_VIEW_ACL_MATRIX" "true|true|false|false|false" "$matrix_self"
           # live DML: INSERT allowed
           run_pw "$SEP_DB" "INSERT INTO public.platform_audit_logs (id, actor_tenant_id, actor_user_id, action, resource_type, result, created_at) VALUES ('22222222-2222-2222-2222-222222222222','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','PENDING_PATH_TEST_INSERT','MIGRATION_TEST','SUCCESS',now())" >/dev/null 2>/tmp/e.txt \
             || { echo "::error::live INSERT failed"; cat /tmp/e.txt; exit 1; }
