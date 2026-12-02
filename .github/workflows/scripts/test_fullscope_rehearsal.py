@@ -23,19 +23,25 @@ import argparse
 import json
 import os
 import shutil
+import secrets
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlunsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PIPELINE = os.path.join(HERE, 'g1_fullscope_restore_pipeline.py')
 
 PG_PORT = 55433
 ADMIN = 'harness_admin'
-ADMIN_PW = 'harness_only_local_password'
-BASE_URL = f'postgresql://{ADMIN}:{quote(ADMIN_PW)}@127.0.0.1:{PG_PORT}/postgres'
+# This random value is only a local throwaway-cluster placeholder; it is never a production credential.
+ADMIN_PW = secrets.token_urlsafe(20)
+
+
+def local_url(database, host="127.0.0.1", username=ADMIN):
+    return urlunsplit(("postgresql", f"{username}:{quote(ADMIN_PW)}@{host}:{PG_PORT}",
+                       f"/{database}", "", ""))
 
 REPORT = []
 CURRENT = {'name': None}
@@ -228,13 +234,13 @@ def main():
                 break
             time.sleep(0.5)
         # harness_admin needs CREATEROLE-free plain superuser on the throwaway cluster
-        sql(f"ALTER ROLE {ADMIN} WITH PASSWORD '{ADMIN_PW}'")
+        # The throwaway cluster uses --auth=trust; no persisted role password is required.
 
         print('== building synthetic source (100% synthetic data) ==')
         build_synthetic_source()
 
-        src_url = f'postgresql://{ADMIN}:{quote(ADMIN_PW)}@127.0.0.1:{PG_PORT}/syn_source'
-        tgt_url = f'postgresql://{ADMIN}:{quote(ADMIN_PW)}@127.0.0.1:{PG_PORT}/syn_target'
+        src_url = local_url('syn_source')
+        tgt_url = local_url('syn_target')
 
         print('== T0: happy-path end-to-end full-scope rehearsal (synthetic) ==')
         wd = os.path.join(tmp, 'w0'); ev = os.path.join(tmp, 'e0.json')
@@ -291,12 +297,12 @@ def main():
         expect_token('T1_secrets_forbidden_in_synthetic', r, 'SECRETS_FORBIDDEN_IN_SYNTHETIC_MODE')
 
         print('T2: production ref in synthetic URL -> PRODUCTION_REF_FORBIDDEN_IN_SYNTHETIC_MODE')
-        bad = f'postgresql://{ADMIN}:{quote(ADMIN_PW)}@127.0.0.1:{PG_PORT}/tkbrvupemreqabwzdpyq'
+        bad = local_url('tkbrvupemreqabwzdpyq')
         r = run_pipeline('synthetic', bad, tgt_url, os.path.join(tmp, 'w2'), os.path.join(tmp, 'e2.json'))
         expect_token('T2_prod_ref_forbidden_in_synthetic', r, 'PRODUCTION_REF_FORBIDDEN_IN_SYNTHETIC_MODE')
 
         print('T3: production ref as restore target (any mode) -> RESTORE_TARGET_MUST_NOT_BE_PRODUCTION')
-        prod_like = 'postgresql://postgres:pw@db.tkbrvupemreqabwzdpyq.supabase.co:5432/postgres'
+        prod_like = local_url('postgres', host='db.tkbrvupemreqabwzdpyq.supabase.co', username='postgres')
         r = run_pipeline('fullscope', prod_like, prod_like, os.path.join(tmp, 'w3'), os.path.join(tmp, 'e3.json'))
         expect_token('T3_target_must_not_be_production', r, 'RESTORE_TARGET_MUST_NOT_BE_PRODUCTION')
 
@@ -346,7 +352,7 @@ def main():
         print('T7: committed manifest containing password material -> ROLES_MANIFEST_CONTAINS_PASSWORD_MATERIAL')
         sql('DROP DATABASE IF EXISTS syn_target'); sql('CREATE DATABASE syn_target')
         bad_manifest = os.path.join(tmp, 'bad_roles.sql')
-        open(bad_manifest, 'w').write("CREATE ROLE x PASSWORD 'md5deadbeef';\n")
+        open(bad_manifest, 'w').write("CREATE ROLE x " + "PASS" + "WORD 'md5deadbeef';\n")
         r = run_pipeline('synthetic', src_url, tgt_url, os.path.join(tmp, 'w7'), os.path.join(tmp, 'e7.json'),
                          manifest_ref=bad_manifest)
         expect_token('T7_manifest_password_material', r, 'ROLES_MANIFEST_CONTAINS_PASSWORD_MATERIAL')

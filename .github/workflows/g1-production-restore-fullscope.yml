@@ -128,6 +128,7 @@ jobs:
             sleep 20
           done
           echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/lib/postgresql/17/bin:$PATH"
           pg_dump --version | grep -E 'PostgreSQL[)] 17[.]'
 
       - name: Run synthetic full-scope suite (T0..T9 — fail-closed)
@@ -201,6 +202,7 @@ jobs:
             sleep 20
           done
           echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/lib/postgresql/17/bin:$PATH"
           pg_dump --version | grep -E 'PostgreSQL[)] 17[.]'
 
       - name: Production read-only dump -> isolated full-scope restore -> parity verification
