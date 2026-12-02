@@ -23,7 +23,7 @@ The production database is a **managed Supabase PostgreSQL 17** project. Managed
 4. **The isolated target must be a separate, empty database** (separate project/cluster from production). The pipeline refuses any pre-existing user relation in the target (`TARGET_NOT_EMPTY`) and refuses any target URL containing the production project ref (`RESTORE_TARGET_MUST_NOT_BE_PRODUCTION`).
 5. **RPO/RTO measured, not promised.** `RPO anchor = backup_utc` (completion of the read-only dump); RTO = dump → restore → verify wall clock, recorded in the redacted evidence artifact. Windows are measured in rehearsal first; approval of a production execution window is a separate owner decision.
 
-**Reviewer decisions required before first fullscope run:** final platform-exclusion list; extension allowlist; isolated target provisioning (`ISOLATED_RESTORE_DATABASE_URL` secret on the `Production` environment — name only is documented here); roles-manifest fallback if source catalog role reads are denied.
+**Reviewer decisions required before first fullscope run:** final platform-exclusion list; extension allowlist; isolated target provisioning (`ISOLATED_RESTORE_DATABASE_URL` protected secret and `G1_APPROVED_TARGET_SYSTEM_ID` protected environment variable), independently approved target cluster ID and read permission for `pg_control_system()` on both sides (otherwise fail closed); roles-manifest fallback if source catalog role reads are denied.
 
 ## 3. Security audit of the DRAFT (findings → remediation)
 
@@ -35,13 +35,13 @@ The production database is a **managed Supabase PostgreSQL 17** project. Managed
 | S-4 | `counts_source.txt` written but never used — no count parity | Medium | Planner-estimate count parity implemented (`count_parity`, tolerance 10%, ESTIMATED semantics) |
 | S-5 | RTO timings computed but never recorded — no RPO/RTO evidence | Medium | Full timing capture: backup/catalog/restore/verify + `rto_total_measured`, RPO anchor documented |
 | S-6 | FK validation hardcoded `'public'` as schema — breaks beyond public | Medium | `format('%I.%I', n.nspname, ...)` over `pg_constraint` for **all** kept schemas |
-| S-7 | No RLS/ownership/grants parity — "full-scope" claim unproven | **High** | Fail-closed parity: RLS flags+policy counts, grants tuple sets (owner-intrinsic grants normalized), ownership, plus index validity and FK validation |
+| S-7 | No RLS/ownership/grants parity — "full-scope" claim unproven | **High** | Fail-closed parity: RLS flags + full policy definitions (USING/WITH CHECK/roles/commands), symmetric grants (source ∪ target), default ACL grants, ownership, index validity, FK validation; negative mutation tests T10–T12 |
 | S-8 | `pg_dumpall --roles-only` output breaks `ON_ERROR_STOP` on roles existing on the target (draft flags this unresolved) | **High** | Manifest generated from source catalog; existing target roles **skipped** (passwords/settings untouched); counts recorded in evidence |
 | S-9 | `pg_dumpall --roles-only` can embed password-hash material | Medium | Approach abandoned — catalog-generated manifest contains no password material; committed manifests **refused** if they contain `PASSWORD` |
 | S-10 | No emptiness guard on the restore target (merge/overwrite risk) | **High** | `TARGET_NOT_EMPTY` hard guard |
 | S-11 | No PR-triggerable test path | **High** | `pull_request` trigger runs the fail-closed synthetic suite (T0..T9) on every review |
 | S-12 | ALL extensions dropped → `btree_gist`-dependent constraints fail on restore | **High** | Allowlist pre-create (`--extensions-allowlist`, default `btree_gist,pgcrypto`) — proven run-8 pattern |
-| S-13 | Teardown attestation only echoed; dump destruction not verified | Medium | Overwrite-then-unlink of archive/manifests + `archive_destroyed` attestation in evidence |
+| S-13 | Teardown attestation only echoed; dump destruction not verified | Medium | Best-effort unlink of archive/manifests with `archive_destroyed` existence check; **NOT** cryptographic secure erase of cloud storage media or snapshots |
 | S-14 | `stdout=open(roles,'w')` unclosed handle; partial-write race | Low | Proper file handling; manifests written 0600 |
 | S-15 | Input interpolation `--expected-flyway '${{ inputs.x }}'` allows shell injection via dispatch inputs | Medium | All dispatch inputs passed as **environment variables** and consumed quoted (`"$EXPECTED_FLYWAY"`), never interpolated into shell |
 | S-16 | ACL entries referencing roles absent on target abort the restore | **High** | Role-aware TOC filter: ACL/default-ACL entries kept only if every referenced source role exists on target; drops counted in evidence |

@@ -29,7 +29,7 @@
 #       are never printed, exported or uploaded. Logs carry object names only
 #       (data values suppressed).
 #   P6  The production archive lives only in a 0711 runner work directory, is
-#       overwritten then unlinked in teardown, and is never uploaded.
+#       unlinked best-effort in teardown (NOT secure erased), and is never uploaded.
 #       Artifacts contain redacted JSON metadata only.
 #   P7  Fail-closed: every anomaly aborts with a unique uppercase token and
 #       non-zero exit; the run can only end PASS with full parity evidence.
@@ -290,7 +290,17 @@ def build_roles_manifest(src, workdir, manifest_override):
             sql_text = f.read()
         if re.search(r'(?i)password\s', sql_text):
             fail('ROLES_MANIFEST_CONTAINS_PASSWORD_MATERIAL')
-        return sql_text, {'source': 'committed_manifest'}
+        approved_commands = (
+            r'CREATE ROLE "[^"]+" NOLOGIN;',
+            r'GRANT "[^"]+" TO "[^"]+";'
+        )
+        for raw_line in sql_text.splitlines():
+            stmt = raw_line.strip()
+            if not stmt or stmt.startswith('--'):
+                continue
+            if not any(re.fullmatch(pat, stmt) for pat in approved_commands):
+                fail('ROLES_MANIFEST_SQL_NOT_ALLOWED')
+        return sql_text, {'source': 'committed_manifest_allowlisted'}
 
     roles_raw = run(['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c',
                      "SELECT rolname||'|'||rolsuper::int||'|'||rolcreaterole::int||'|'||rolcreatedb::int||'|'||"
@@ -304,6 +314,8 @@ def build_roles_manifest(src, workdir, manifest_override):
         if not line.strip() or '|' not in line:
             continue
         name = line.split('|', 1)[0]
+        if not name or '"' in name or '\n' in name:
+            fail('UNSUPPORTED_ROLE_IDENTIFIER')
         stmts.append(f'CREATE ROLE "{name}" NOLOGIN;')
         role_names.append(name)
     # Memberships (pg_auth_members carries no secrets)
@@ -316,6 +328,8 @@ def build_roles_manifest(src, workdir, manifest_override):
         for line in memb_raw.stdout.decode('utf-8', 'replace').splitlines():
             if '|' in line:
                 member, granted = line.split('|', 1)
+                if not member or not granted or '"' in member or '"' in granted:
+                    fail('UNSUPPORTED_ROLE_IDENTIFIER')
                 stmts.append(f'GRANT "{granted}" TO "{member}";')
     if not role_names:
         fail('ROLES_MANIFEST_UNAVAILABLE', 'source catalog returned no roles')
@@ -662,15 +676,15 @@ def teardown(workdir):
         p = os.path.join(workdir, name)
         if os.path.exists(p):
             try:
-                with open(p, 'r+b') as f:
-                    f.write(os.urandom(min(os.path.getsize(p), 4096)))
+                # Best-effort unlink, not cryptographic secure erase on cloud media.
                 os.remove(p)
                 removed += 1
             except OSError:
                 pass
     attested = not any(os.path.exists(os.path.join(workdir, n)) for n in
                        ('production.dump', 'roles_manifest.sql', 'roles_apply.sql'))
-    return {'files_overwritten_and_removed': removed, 'archive_destroyed': attested}
+    return {'files_removed_best_effort': removed, 'archive_destroyed': attested,
+            'secure_erase_certified': False}
 
 
 # ---------------------------------------------------------------- main

@@ -33,7 +33,7 @@
 #      target roles are skipped, passwords never read or emitted
 #   P5 secrets stay inside the step env; logs carry object names only
 #   P6 the archive lives only in a 0711 temp dir, is overwritten+unlinked at
-#      teardown, and is never uploaded; artifacts are redacted metadata only
+#      best-effort unlink on teardown (not secure erase), and is never uploaded; artifacts are redacted metadata only
 #   P7 every anomaly aborts with a unique uppercase token (fail-closed)
 #
 # A PASS from either job is NOT_A_DURABLE_BACKUP and NOT_G1_CERTIFIED and

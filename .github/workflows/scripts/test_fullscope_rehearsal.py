@@ -419,6 +419,17 @@ def main():
                          manifest_ref=os.path.join(tmp, 'does_not_exist.sql'))
         expect_token('T8_manifest_unavailable', r, 'ROLES_MANIFEST_UNAVAILABLE')
 
+        print('T14: unauthorized SQL manifest must be rejected')
+        sql('DROP DATABASE IF EXISTS syn_target'); sql('CREATE DATABASE syn_target')
+        bad_sql_manifest = os.path.join(tmp, 'unauthorized_role_commands.sql')
+        with open(bad_sql_manifest, 'w', encoding='utf-8') as f:
+            f.write('DROP SCHEMA public CASCADE;\n')
+        r = run_pipeline('synthetic', src_url, tgt_url,
+                         os.path.join(tmp, 'w14'), os.path.join(tmp, 'e14.json'),
+                         manifest_ref=bad_sql_manifest)
+        expect_token('T14_manifest_unauthorized_sql_rejected', r,
+                     'ROLES_MANIFEST_SQL_NOT_ALLOWED')
+
         print('T9: missing connection variables -> MISSING_CONNECTION_VARIABLES')
         env9 = {k: v for k, v in os.environ.items() if not k.startswith('G1_')}
         r = subprocess.run([sys.executable, PIPELINE, '--mode', 'synthetic', '--workdir',
