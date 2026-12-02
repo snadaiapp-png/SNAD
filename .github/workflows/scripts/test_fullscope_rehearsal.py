@@ -286,6 +286,63 @@ def main():
             # secrets never printed
             all_ok &= record('E19_no_secret_in_output', ADMIN_PW not in out)
 
+        # Negative security regression tests: prove exact catalog parity rejects
+        # changed RLS expressions, extra grants, and altered default privileges.
+        if r.returncode == 0:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('g1securitypipe', PIPELINE)
+            g1sec = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(g1sec)
+            src_conn = g1sec.parse_db_url(src_url, 'source', sslmode='disable')
+            tgt_conn = g1sec.parse_db_url(tgt_url, 'target', sslmode='disable')
+            wd_security = os.path.join(tmp, 'security_catalog')
+            os.makedirs(wd_security, exist_ok=True)
+            src_cat = g1sec.capture_source_catalog(src_conn, wd_security)
+
+            def expect_catalog_mismatch(name, expected):
+                try:
+                    g1sec.verify(tgt_conn, src_cat, {'source_flyway': '20261111.1'})
+                except SystemExit as err:
+                    return record(name, expected in str(err), str(err))
+                return record(name, False, 'verify incorrectly allowed mutated target')
+
+            # Mutation keeps policy count, type and table flags unchanged.
+            sql("ALTER POLICY tenants_service ON public.tenants USING (false)", db='syn_target')
+            try:
+                all_ok &= expect_catalog_mismatch('T10_rls_policy_expression_mutation_rejected',
+                                                  'RLS_PARITY_MISMATCH')
+            finally:
+                sql("ALTER POLICY tenants_service ON public.tenants USING (true)", db='syn_target')
+
+            # Give an unexpected grantee access to a table that had no source-side
+            # non-owner grants: the original asymmetric ACL check missed this.
+            sql("GRANT SELECT ON audit.access_log TO authenticated", db='syn_target')
+            try:
+                all_ok &= expect_catalog_mismatch('T11_extra_target_grant_rejected',
+                                                  'GRANTS_PARITY_MISMATCH')
+            finally:
+                sql("REVOKE SELECT ON audit.access_log FROM authenticated", db='syn_target')
+
+            # Changing only future-object grants must fail, even if current
+            # table grants match exactly.
+            sql("ALTER DEFAULT PRIVILEGES FOR ROLE supabase_admin IN SCHEMA public "
+                "GRANT SELECT ON TABLES TO authenticated", db='syn_target')
+            try:
+                all_ok &= expect_catalog_mismatch('T12_default_acl_mutation_rejected',
+                                                  'DEFAULT_ACL_PARITY_MISMATCH')
+            finally:
+                sql("ALTER DEFAULT PRIVILEGES FOR ROLE supabase_admin IN SCHEMA public "
+                    "REVOKE SELECT ON TABLES FROM authenticated", db='syn_target')
+
+            try:
+                g1sec.assert_isolated_target_cluster(src_conn, tgt_conn)
+            except SystemExit as err:
+                all_ok &= record('T13_same_physical_cluster_rejected',
+                                 'RESTORE_TARGET_SAME_CLUSTER' in str(err), str(err))
+            else:
+                all_ok &= record('T13_same_physical_cluster_rejected', False,
+                                 'same cluster incorrectly accepted')
+
         print('== failure-path suite ==')
         print('T1: secrets present in synthetic mode -> SECRETS_FORBIDDEN_IN_SYNTHETIC_MODE')
         env = dict(os.environ, PRODUCTION_DATABASE_URL='postgresql://x:y@h/db',

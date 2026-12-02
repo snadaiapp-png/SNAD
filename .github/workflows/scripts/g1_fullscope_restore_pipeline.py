@@ -155,6 +155,56 @@ def assert_target_empty(tgt):
         fail('TARGET_NOT_EMPTY', f'{n} pre-existing user relations in target database')
 
 
+# Security catalog parity: policy expression/role/command and default ACL metadata.
+# Raw definitions remain in chmod(0600) temporary files, not in public evidence.
+def _catalog_json_rows(conn, query):
+    return sorted(json.dumps(json.loads(r), sort_keys=True, separators=(",", ":"))
+                  for r in sql(conn, query).splitlines() if r.strip())
+
+
+def _policy_rows(conn, excluded):
+    return _catalog_json_rows(
+        conn, "SELECT to_jsonb(p)::text FROM pg_policies p "
+              f"WHERE p.schemaname NOT IN ('{excluded}') ORDER BY 1")
+
+
+def _default_acl_rows(conn, excluded):
+    q = ("SELECT jsonb_build_object("
+         "'owner',pg_get_userbyid(d.defaclrole),'schema',coalesce(n.nspname,''),"
+         "'type',d.defaclobjtype,"
+         "'grantee',CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,"
+         "'grantor',pg_get_userbyid(a.grantor),"
+         "'privilege',a.privilege_type,'grantable',a.is_grantable)::text "
+         "FROM pg_default_acl d LEFT JOIN pg_namespace n ON n.oid=d.defaclnamespace "
+         "CROSS JOIN LATERAL aclexplode(d.defaclacl) AS a "
+         f"WHERE n.nspname IS NULL OR n.nspname NOT IN ('{excluded}') ORDER BY 1")
+    return _catalog_json_rows(conn, q)
+
+
+def assert_isolated_target_cluster(src, tgt):
+    # Fullscope must not accept the same server through a hostname alias or
+    # a second database. Require a distinct PostgreSQL system identifier and
+    # target identifier explicitly approved by a protected GitHub env variable.
+    ids=[]
+    for label, c in (('source',src),('target',tgt)):
+        r=run(['psql','-X','-A','-t','-v','ON_ERROR_STOP=1','-c',
+               'SELECT system_identifier::text FROM pg_control_system()'],
+              env=c['env'],capture=True,check=False)
+        if r.returncode != 0:
+            fail('CLUSTER_IDENTITY_UNVERIFIED',label)
+        value=r.stdout.decode('utf-8','replace').strip()
+        if not value.isdecimal():
+            fail('CLUSTER_IDENTITY_UNVERIFIED',label)
+        ids.append(value)
+    if ids[0] == ids[1]:
+        fail('RESTORE_TARGET_SAME_CLUSTER')
+    approved=os.environ.get('G1_APPROVED_TARGET_SYSTEM_ID','').strip()
+    if not approved:
+        fail('RESTORE_TARGET_CLUSTER_APPROVAL_MISSING')
+    if ids[1] != approved:
+        fail('RESTORE_TARGET_CLUSTER_ID_MISMATCH')
+    return 'DISTINCT_AND_APPROVED'
+
 # ---------------------------------------------------------------- source catalog capture (metadata only)
 def capture_source_catalog(src, workdir):
     excl = "','".join(sorted(PLATFORM_EXCLUDED_SCHEMAS | SYSTEM_SCHEMAS))
@@ -163,6 +213,8 @@ def capture_source_catalog(src, workdir):
              "(SELECT count(*) FROM pg_policies p WHERE p.schemaname=n.nspname AND p.tablename=c.relname) "
              "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
              f"WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('{excl}') ORDER BY 1")
+    policies = _policy_rows(src, excl)
+    default_acl = _default_acl_rows(src, excl)
     rls = {}
     for line in sql(src, rls_q).splitlines():
         name, sec, force, npol = line.split('|')
@@ -214,7 +266,8 @@ def capture_source_catalog(src, workdir):
         name, own = line.split('|')
         schemas[name] = own
 
-    cat = {'rls': rls, 'grants': {k: sorted(v) for k, v in grants.items()},
+    cat = {'rls': rls, 'policies': policies, 'default_acl': default_acl,
+           'grants': {k: sorted(v) for k, v in grants.items()},
            'counts': counts, 'owners': owners, 'schemas': schemas}
     path = os.path.join(workdir, 'source_catalog.json')
     with open(path, 'w') as f:
@@ -504,11 +557,17 @@ def verify(tgt, cat, evidence, count_tolerance=0.10):
     for line in sql(tgt, rls_q).splitlines():
         name, sec, force, npol = line.split('|')
         restored_rls[name] = {'rowsecurity': sec == '1', 'forcerowsecurity': force == '1', 'policies': int(npol)}
-    rls_diff = [k for k in cat['rls'] if restored_rls.get(k) != cat['rls'][k]]
-    if rls_diff:
-        print('RLS_PARITY_MISMATCH (relation names only):', ', '.join(sorted(rls_diff)[:20]))
-        fail('RLS_PARITY_MISMATCH', f'{len(rls_diff)} relations differ')
-    evidence['rls_parity'] = {'tables_compared': len(cat['rls']), 'result': 'EXACT'}
+    rls_diff = [k for k in set(cat['rls']) | set(restored_rls)
+                if restored_rls.get(k) != cat['rls'].get(k)]
+    policies_after = _policy_rows(tgt, excl_list)
+    policy_diff = set(cat['policies']) ^ set(policies_after)
+    if rls_diff or policy_diff:
+        print('RLS_PARITY_MISMATCH (table flags):', len(rls_diff),
+              '(policy definitions):', len(policy_diff))
+        fail('RLS_PARITY_MISMATCH')
+    evidence['rls_parity'] = {'tables_compared': len(cat['rls']),
+                              'policy_definitions_compared': len(cat['policies']),
+                              'result': 'EXACT'}
 
     # Grants parity (tuple sets per relation; fail-closed). Owner-self grants
     # are intrinsic and normalized away on both sides.
@@ -529,11 +588,19 @@ def verify(tgt, cat, evidence, count_tolerance=0.10):
         if grantee == owner:
             continue
         restored_grants.setdefault(obj, set()).add(f'{grantee}:{priv}')
-    g_diff = [k for k in cat['grants'] if restored_grants.get(k, set()) != set(cat['grants'][k])]
+    g_diff = [k for k in set(cat['grants']) | set(restored_grants)
+              if restored_grants.get(k, set()) != set(cat['grants'].get(k, []))]
     if g_diff:
         print('GRANTS_PARITY_MISMATCH (relation names only):', ', '.join(sorted(g_diff)[:20]))
         fail('GRANTS_PARITY_MISMATCH', f'{len(g_diff)} relations differ')
-    evidence['grants_parity'] = {'relations_compared': len(cat['grants']), 'result': 'EXACT'}
+    evidence['grants_parity'] = {'relations_compared': len(set(cat['grants']) | set(restored_grants)), 'result': 'EXACT'}
+
+    restored_default_acl = _default_acl_rows(tgt, excl_list)
+    default_acl_diff = set(cat['default_acl']) ^ set(restored_default_acl)
+    if default_acl_diff:
+        print('DEFAULT_ACL_PARITY_MISMATCH (entry count):', len(default_acl_diff))
+        fail('DEFAULT_ACL_PARITY_MISMATCH')
+    evidence['default_acl_parity'] = {'entries_compared': len(cat['default_acl']), 'result': 'EXACT'}
 
     # Ownership parity (fail-closed)
     owners_q = ("SELECT n.nspname||'.'||c.relname||'|'||pg_get_userbyid(c.relowner) "
@@ -627,6 +694,8 @@ def main():
     src = parse_db_url(src_raw, 'source', sslmode=sslmode)
     tgt = parse_db_url(tgt_raw, 'target', sslmode=sslmode)
     connection_guards(args.mode, src, tgt)
+    target_isolation = ('SYNTHETIC_SAME_CLUSTER_ALLOWED' if args.mode == 'synthetic'
+                        else assert_isolated_target_cluster(src, tgt))
 
     os.makedirs(args.workdir, exist_ok=True)
     workdir = os.path.abspath(args.workdir)
@@ -690,6 +759,7 @@ def main():
         'result': 'FULL_SCOPE_RESTORE_REHEARSAL_PASS_NOT_G1_CERTIFIED',
         'mode': args.mode,
         'source_flyway': head,
+        'target_cluster_independence': target_isolation,
         'archive_sha256': sha,
         'archive_size_bytes': os.path.getsize(archive),
         'backup_utc': backup_utc,

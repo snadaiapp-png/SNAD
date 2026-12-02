@@ -173,6 +173,7 @@ jobs:
           PRODUCTION_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
           ISOLATED_RESTORE_DATABASE_URL: ${{ secrets.ISOLATED_RESTORE_DATABASE_URL }}
           CHANGE_TICKET: ${{ inputs.change_ticket }}
+          G1_APPROVED_TARGET_SYSTEM_ID: ${{ vars.G1_APPROVED_TARGET_SYSTEM_ID }}
         run: |
           set -euo pipefail
           [[ "$CHANGE_TICKET" =~ ^G1-CHG-[0-9]+$ ]] || { echo "::error::INVALID_CHANGE_TICKET_FORMAT"; exit 1; }
@@ -180,6 +181,7 @@ jobs:
           # reviewers must independently verify explicit approval + rotated credentials.
           test -n "${PRODUCTION_DATABASE_URL:-}" || { echo "::error::NO_PROTECTED_PRODUCTION_DB_URL"; exit 1; }
           test -n "${ISOLATED_RESTORE_DATABASE_URL:-}" || { echo "::error::NO_ISOLATED_RESTORE_TARGET"; exit 1; }
+          test -n "${G1_APPROVED_TARGET_SYSTEM_ID:-}" || { echo "::error::NO_APPROVED_TARGET_CLUSTER_ID"; exit 1; }
           echo "CHANGE_REFERENCE_PRESENT=yes"
 
       - name: Install native PostgreSQL 17 clients
@@ -212,6 +214,7 @@ jobs:
           # propagates them, and the artifact uploaded afterwards is metadata-only.
           G1_SOURCE_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
           G1_TARGET_DATABASE_URL: ${{ secrets.ISOLATED_RESTORE_DATABASE_URL }}
+          G1_APPROVED_TARGET_SYSTEM_ID: ${{ vars.G1_APPROVED_TARGET_SYSTEM_ID }}
           EXPECTED_FLYWAY: ${{ inputs.expected_flyway }}
           ROLES_MANIFEST_REF: ${{ inputs.roles_manifest_ref }}
           EXTENSIONS_ALLOWLIST: ${{ inputs.extensions_allowlist }}
