@@ -285,10 +285,16 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Set up Maven
-        uses: stCarolas/setup-maven@v5
-        with:
-          maven-version: 3.9.9
+      # The hosted Ubuntu runner supplies Maven. Avoid downloading Maven itself
+      # from Maven Central: setup-maven@v5 hit HTTP 429 before compilation.
+      - name: Verify runner Maven
+        id: maven-toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v mvn
+          mvn --version
+          mvn --version | grep -E '^Apache Maven 3\\.9\\.'
 
       - name: Backend dependencies
         id: backend-deps
@@ -298,7 +304,20 @@ jobs:
         working-directory: apps/sanad-platform
         run: |
           set -euo pipefail
-          mvn --batch-mode --no-transfer-progress dependency:go-offline
+          # Retry bounded, transient repository throttling; never mask a final failure.
+          for attempt in 1 2 3 4; do
+            if mvn --batch-mode --no-transfer-progress \
+              -Dmaven.wagon.http.retryHandler.count=3 \
+              -Daether.connector.http.retryHandler.count=3 \
+              dependency:go-offline; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::Backend dependency resolution failed after four attempts"
+              exit 1
+            fi
+            sleep $((attempt * attempt * 15))
+          done
 
       - name: Backend compile
         id: backend-compile
