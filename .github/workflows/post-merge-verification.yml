@@ -294,7 +294,7 @@ jobs:
           set -euo pipefail
           command -v mvn
           mvn --version
-          mvn --version | grep -E '^Apache Maven 3\\.9\\.'
+          mvn --version | grep -E '^Apache Maven 3\.9\.'
 
       - name: Backend dependencies
         id: backend-deps
