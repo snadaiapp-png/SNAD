@@ -33,6 +33,14 @@ jobs:
       - name: Checkout exact PR SHA
         uses: actions/checkout@v4
 
+      - name: Initialize fail-closed backend smoke evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/backend.log"
+          printf '%s\n' '{"status":"NOT_AVAILABLE"}' > "$RUNNER_TEMP/backend-health.json"
+          printf '%s\n' '{"result":"FAIL","failureType":"SETUP_NOT_COMPLETED"}' > "$RUNNER_TEMP/backend-smoke-metadata.json"
+
       - name: Start host-native PostgreSQL (no containers)
         shell: bash
         run: |
@@ -59,10 +67,22 @@ jobs:
           distribution: temurin
           cache: maven
 
-      - name: Set up Maven 3.9.9
-        uses: stCarolas/setup-maven@v5
-        with:
-          maven-version: 3.9.9
+      # GitHub-hosted Ubuntu runners already ship Maven. Avoid an additional
+      # network setup action that can fail with an external HTTP 429 before smoke.
+      - name: Verify host Maven 3.9.x
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v mvn >/dev/null 2>&1; then
+            echo "::error::ENVIRONMENT_BLOCKER=HOST_MAVEN_UNAVAILABLE"
+            exit 1
+          fi
+          mvn -version
+          mvn_version="$(mvn -version | head -n 1)"
+          if [[ ! "$mvn_version" =~ ^Apache[[:space:]]Maven[[:space:]]3[.]9[.] ]]; then
+            echo "::error::ENVIRONMENT_BLOCKER=UNSUPPORTED_MAVEN_VERSION; requires Maven 3.9.x"
+            exit 1
+          fi
 
       - name: Generate ephemeral PostgreSQL test role passwords
         shell: bash
