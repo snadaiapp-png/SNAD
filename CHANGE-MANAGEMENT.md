@@ -1,9 +1,9 @@
 # CHANGE MANAGEMENT — SANAD Execution Framework
 
-**Status:** ACTIVE (v1.0.0) — see §10+ for the PROPOSED v2.0.0 operational extension (NOT yet in force)
-**Version:** 1.0.0 (in force) / 2.0.0-PROPOSED (pending owner approval via PR review)
-**Date:** 2026-08-03 (v1.0.0) / 2026-12-02 (proposed extension)
-**Proposed by:** `G1-CHG-101` — linked to issue #1530
+**Status:** ACTIVE v2.0.0 (governance only; effective on protected merge of this reconciliation PR)
+**Version:** 2.0.0 (owner-ratified governance; repository status reconciliation pending merge)
+**Date:** 2026-08-03 (v1.0.0) / 2026-12-03 (governance owner decision)
+**Owner governance-only adoption evidence:** [GitHub repository OWNER decision](https://github.com/snadaiapp-png/SNAD/issues/1530#issuecomment-7370046638), 2026-12-03; governance code previously merged as [PR #1558](https://github.com/snadaiapp-png/SNAD/pull/1558). Operational `G1-CHG-101` remains PROPOSED.
 
 ---
 
@@ -373,16 +373,11 @@ describe("[Change Name]", () => {
 
 ---
 
-# §10 — OPERATIONAL CHANGE CONTROL (v2.0.0 — PROPOSED, NOT YET IN FORCE)
+# §10 — OPERATIONAL CHANGE CONTROL (v2.0.0 — OWNER RATIFIED, GOVERNANCE ONLY)
 
-> **ADOPTION BANNER — READ FIRST:** This section is a **proposal** submitted for review.
-> It is NOT approved, NOT adopted, and does NOT take effect merely by being merged.
-> It takes effect ONLY when (a) the authorized change owner grants explicit approval
-> recorded in the Evidence Log (§15), and (b) the approving PR is merged through the
-> repository's normal protected review path. Until both occur, no change may claim
-> CAB status, and `G1-CHG-101` remains a PROPOSED number. Owner decision `101`
-> authorizes PREPARING this mechanism; it is not an approval of it, and not an
-> approval of any production change.
+> **ADOPTION RECORD — READ FIRST:** The governance text was merged via [PR #1558](https://github.com/snadaiapp-png/SNAD/pull/1558) at `a740185f198dd8fbba02d13cf8baaab5648e222f`. An authenticated GitHub repository OWNER account explicitly recorded an **APPROVED** governance-only decision [in issue #1530](https://github.com/snadaiapp-png/SNAD/issues/1530#issuecomment-7370046638) on 2026-12-03. This reconciliation is proposed for protected review/merge and becomes authoritative in `main` only on that merge.
+>
+> **SCOPE LIMIT:** Approval adopts the governance mechanism, not operational `G1-CHG-101`, production access, backup/restore, migrations, deployment, payments, or any technical/environment approval. `G1-CHG-101 (PROPOSED)` remains unregistered and execution-blocked. `G1=HOLD` · `PRODUCTION=NO-GO` · `PAYMENTS=OFF`.
 
 ## 10.1 Unified Change Register and unique identifiers
 
@@ -468,7 +463,7 @@ changes additionally bind the verified `expected_flyway` value at execution time
 
 ## 10.7 Evidence Log
 
-The Evidence Log is append-only. Each entry records: timestamp (UTC), change ID,
+The Evidence Log is append-only; authenticated issue decisions (e.g., [#1530](https://github.com/snadaiapp-png/SNAD/issues/1530)) are permissible durable evidence. Each entry records: timestamp (UTC), change ID,
 event type (`SUBMITTED | REVIEW_REQUESTED | REVIEW_APPROVED | REVIEW_REJECTED |
 ENV_APPROVED | ENV_REJECTED | OWNER_APPROVED | OWNER_REJECTED | EXECUTED | ROLLED_BACK
 | CLOSED`), actor (human account), artifact reference (PR comment URL, decision
@@ -505,10 +500,7 @@ closed by merge of its PR alone.
 
 ## 10.9 Initial effect
 
-Once approved and merged, this section governs operational changes from the merge SHA
-forward. The first register entry remains `G1-CHG-101 (PROPOSED)` until the Decision
-Owner designates the formal registration channel and the entry is recorded there —
-only then does its status move to `UNDER_REVIEW`.
+The governance mechanism was owner-ratified via [decision #7370046638](https://github.com/snadaiapp-png/SNAD/issues/1530#issuecomment-7370046638), after the merged governance PR #1558. The present status reconciliation must complete protected review and merge before the repository documentation records it as active on `main`. The first operational change `G1-CHG-101 (PROPOSED)` remains PROPOSED until a Decision Owner designates an authoritative registration channel, verifies uniqueness and records the entry there. Only then may it advance to `UNDER_REVIEW`. Neither policy adoption nor registration authorizes production execution.
 
 ---
 
@@ -517,8 +509,9 @@ only then does its status move to `UNDER_REVIEW`.
 | Date | Change | Version | ADR | Status |
 |------|--------|---------|-----|--------|
 | 2026-08-03 | Initial release | 1.0.0 | ADR-000 | ACTIVE |
-| 2026-12-02 | §10–§10.9 operational change control (unified register, decision ownership, risk-based approvals, authority separation, SHA binding, evidence log, rollback/closure) — PROPOSED | 2.0.0-PROPOSED | G1-CHG-101 (PROPOSED) | **NOT IN FORCE — pending owner approval + protected merge** |
+| 2026-12-02 | §10–§10.9 governance text merged by PR #1558 | 2.0.0 | G1-CHG-101 (PROPOSED) | MERGED, PENDING OWNER DECISION | 
+| 2026-12-03 | Owner-approved policy adoption #7370046638; status reconciliation by protected PR | 2.0.0 | G1-CHG-101 (PROPOSED) | ACTIVE UPON MERGE OF RECONCILIATION PR; NO EXECUTION APPROVAL |
 
-**Certification note:** §10 certification checks are satisfied only AFTER adoption. Until then the operative change-management status of the repository remains v1.0.0 with NO CAB mechanism.
+**Certification note:** Governance adoption does not certify recovery, approve operational change registration or authorize production. Policy status becomes consistent on `main` only after this reconciliation is reviewed and merged.
 
-**CHANGE MANAGEMENT STATUS: ACTIVE (v1.0.0) + v2.0.0 PROPOSED**
+**CHANGE MANAGEMENT STATUS: v2.0.0 OWNER-RATIFIED GOVERNANCE; ACTIVE ON MAIN UPON RECONCILIATION MERGE — G1-CHG-101 STILL PROPOSED**
