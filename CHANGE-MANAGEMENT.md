@@ -405,8 +405,25 @@ invalid in the register.
 |----|-------|------|----------------|----|-----------|-----------------|--------|----------|
 | G1-CHG-101 (PROPOSED) | Governance closure & recovery workflow implementation | L4-Critical (production-adjacent) | Repository/Change Owner (via issue #1530) | pending | pending | `main@5f774a03140412eb481019ba198939d2674a0b87` | PROPOSED — awaiting formal registration channel designated by owner | issue #1530; owner decision `101` |
 
-No other entries. The register MUST NOT be edited retroactively; corrections are new
-rows referencing the corrected ID version.
+No other entries were recorded in the initial proposal table. Existing entries are immutable historical evidence; subsequent transitions use the append-only operational register below.
+
+### Authoritative operational change register — designation and pending transition (2026-12-03)
+
+**Register location:** This section (`CHANGE-MANAGEMENT.md` §10.2) on protected `main` is the authoritative operational Change Register. The linked [issue #1530](https://github.com/snadaiapp-png/SNAD/issues/1530) is its append-only supporting Evidence Log and change-review case, not an alternative authoritative ID allocator.
+
+**Accountable register custodian / Decision Owner:** repository owner account `snadaiapp-png` acting in the documented capacity of owner of decision 101. This proposed custodian designation is submitted for human protected-branch review in the registration PR; no tool-authored entry substitutes for a human-owner approval or reviewer attestation.
+
+**Uniqueness check performed before submission:** repository code search found only references to the same proposed G1-CHG-101 recovery/governance work; repository issue search for the exact ID returned issue #1530 only. This is a bounded search, not an organization-wide or external-register uniqueness guarantee. The custodian must affirm no conflicting external/CAB allocation before the registration PR is merged.
+
+**Registration effective condition:** the row below is a *proposed append-only transition*. It becomes the authoritative `UNDER_REVIEW` register entry **only after** protected review, custodian confirmation and merge of the registration PR. Do not construe branch content as a finalized register transition.
+
+| ID | Title | Risk level | Decision owner | Register custodian | Change PR / implementation PRs | Prior merge SHA | Release binding | Technical review | Environment approval | Owner decision ref | Status | Evidence refs |
+|----|-------|------------|----------------|--------------------|--------------------------------|-----------------|-----------------|------------------|----------------------|--------------------|--------|---------------|
+| G1-CHG-101 | Production-derived backup & isolated full-scope restore — review request only | L4-Critical | owner decision 101 (`snadaiapp-png`) | `snadaiapp-png` (subject to PR ratification) | registration PR (this proposed change); #1558, #1559, #1561 | `7b95c2a0a77681bd0c28ed875112af8a79499590` | `main@7b95c2a0a77681bd0c28ed875112af8a79499590` (registration baseline; must refresh/lock at later execution approval), unreleased | PENDING — named reviewer decision not verified | PENDING — GitHub protected Production environment | [owner decision 101, conditional recovery scope](https://github.com/snadaiapp-png/SNAD/issues/1530); [governance policy approval](https://github.com/snadaiapp-png/SNAD/issues/1530#issuecomment-7370046638) | UNDER_REVIEW **only upon PR protected merge**; until then PROPOSED | [case #1530](https://github.com/snadaiapp-png/SNAD/issues/1530); [PMV PASS #47061995808](https://github.com/snadaiapp-png/SNAD/actions/runs/47061995808); [synthetic-only #46887330312](https://github.com/snadaiapp-png/SNAD/actions/runs/46887330312) |
+
+**Unverified blocking facts:** current production Flyway head, backup source identity at execution time, isolated target approvals, encryption/key custody, scoped data controls, RPO/RTO acceptance criteria, maintenance window and signed technical/environment approvals. Review/registration `UNDER_REVIEW` is *not* `APPROVED`, `EXECUTING` or `G1 CERTIFIED`. No production backup or restore is authorized.
+
+**Security state:** `G1=HOLD` · `PRODUCTION=NO-GO` · `PAYMENTS=OFF`.
 
 ## 10.3 Decision ownership per change
 
