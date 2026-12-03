@@ -38,7 +38,32 @@ jobs:
             echo "::error::Compile diagnostics checkout is not the PR candidate SHA"
             exit 1
           }
-          mvn -B -ntp clean package -DskipTests -Dgit.commit="$CANDIDATE_SHA" 2>&1 | tee compile.log
+          # Retry only Maven Central HTTP 429 (bounded exponential backoff).
+          # Preserve all compiler output across attempts and fail closed for other errors.
+          : > compile.log
+          for attempt in 1 2 3 4; do
+            printf '\n=== Compile attempt %s/4, candidate %s ===\n' "$attempt" "$CANDIDATE_SHA" | tee -a compile.log
+            attempt_log="$(mktemp)"
+            if mvn -B -ntp clean package -DskipTests -Dgit.commit="$CANDIDATE_SHA" 2>&1 | tee "$attempt_log"; then
+              cat "$attempt_log" >> compile.log
+              rm -f "$attempt_log"
+              break
+            fi
+            cat "$attempt_log" >> compile.log
+            if ! grep -Eq 'status code: 429|Too Many Requests \(429\)' "$attempt_log"; then
+              echo "::error::Compile Diagnostics failed for a non-429 reason; no retry" | tee -a compile.log
+              rm -f "$attempt_log"
+              exit 1
+            fi
+            rm -f "$attempt_log"
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::Maven Central HTTP 429 persisted after 4 attempts" | tee -a compile.log
+              exit 1
+            fi
+            delay=$((15 * (2 ** (attempt - 1))))
+            echo "::warning::Maven Central HTTP 429; retrying in ${delay}s" | tee -a compile.log
+            sleep "$delay"
+          done
           test -s target/sanad-platform-0.1.0-SNAPSHOT.jar
       - name: Create immutable provenance
         shell: bash
