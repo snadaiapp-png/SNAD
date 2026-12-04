@@ -823,6 +823,10 @@ jobs:
         with:
           maven-version: 3.9.9
 
+      - name: Verify HRM Maven 429 retry contract (no DB changes)
+        shell: bash
+        run: python3 -m unittest discover -s tests/ci -p 'test_pmv_hrm_maven_429_retry.py' -v
+
       - name: Prepare verified Maven Central mirror for HRM gate
         id: hrm-maven-transport
         shell: bash
