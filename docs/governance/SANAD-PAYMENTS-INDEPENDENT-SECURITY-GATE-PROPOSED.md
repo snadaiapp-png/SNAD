@@ -2,10 +2,29 @@
 
 **Effective status:** PROPOSED / NOT IMPLEMENTED. This is a test and authorization contract, **not** a passing test report, a payment provider certification or activation approval.
 
+## Mandatory sequence — G1 / production FIRST, payments SECOND
+
+**Phase 1 — Core security closure and non-payment production release.** Complete every applicable G1 remediation, real security and database/tenant isolation test, release evidence, protected approvals, and authorized non-payment deployment. The independent reviewer must issue valid security and production decisions for the exact SHA. Establish `G1=CLOSED` (or the project's equivalent formally recorded security closure) and `PRODUCTION=GO` after actual release verification; **PAYMENTS=OFF** throughout. Passing CI alone or merely signing a PR does not satisfy this condition.
+
+**Phase 2 — Separate payments work starts only AFTER Phase 1 has verified closure.** Create a *new* `PAY-CHG-NNN` record/PR, implement or run the separately scoped payment security workflow and PAY-01–PAY-12 tests, and obtain a distinct payment decision from the authorized reviewer. Do not bundle payment activation into G1 release sign-off, and do not activate any live payment provider on the core launch.
+
+**Phase 3 — Payment launch.** Only after the independent payment gate has real PASS evidence, merchant/provider and legal requirements are met, payment secrets and flags are controlled, and the reviewer expressly records `PAYMENTS_DECISION=GO`, perform a separately protected payment activation and negative/positive production-safe validation. A payment defect must leave `PAYMENTS=OFF` without retroactively invalidating a healthy, payment-disabled core release unless a shared critical control is affected.
+
+**State transition contract:**
+
+```text
+CURRENT:       G1=HOLD       PRODUCTION=NO-GO   PAYMENTS=OFF
+CORE_CLOSED:   G1=CLOSED     PRODUCTION=GO      PAYMENTS=OFF
+PAY_REVIEW:    G1=CLOSED     PRODUCTION=GO      PAYMENTS=OFF; PAY-CHG=UNDER_REVIEW
+PAY_LIVE:      G1=CLOSED     PRODUCTION=GO      PAYMENTS=ON (only after PAY gate GO)
+```
+
+**No premature start:** Until G1 closure AND a verified non-payment production GO, the separate payment activation initiative remains `NOT_STARTED`; documenting a future test plan is not payment execution. If G1 or core production becomes blocked again during the payment initiative, immediately block payment activation and reassess the shared dependency.
+
 ## Boundary
 
 - `G1-CHG-NNN` controls base platform RLS/identity/privileged database/production release. G1 and core production may become GO while live payments stay **OFF**, but only if payment-disabled behavior is verified and there is no unresolved shared critical dependency affecting core safety.
-- `PAY-CHG-NNN` controls live money movement. It requires its own reviewer decision, exact source SHA and config/provider digest, immutable payment test artifact and payment-only readiness certificate.
+- `PAY-CHG-NNN` is created for the **later** live-money phase only after verified core production GO and G1 closure. It requires its own reviewer decision, exact source SHA and config/provider digest, immutable payment test artifact and payment-only readiness certificate.
 - The same independent reviewer can make each final **human** decision; a valid core approval never substitutes for a payment decision or payment test.
 
 ## Required independent payment checks
