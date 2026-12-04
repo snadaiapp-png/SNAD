@@ -515,6 +515,14 @@ recovery changes); Evidence Log entries complete (submission → review → envi
 owner → execution → closure); Decision Owner records `CLOSED`. A change is never
 closed by merge of its PR alone.
 
+## 10.10 Proposed v2.1.0 simplification — ONE independent human approver (NOT YET EFFECTIVE)
+
+**Proposal only; requires authenticated owner ratification and protected merge.** See [Single Independent Reviewer Approval v2.1.0](docs/governance/SANAD-SINGLE-INDEPENDENT-REVIEWER-APPROVAL-v2.1.0-PROPOSED.md).
+
+On its effective date, the independent reviewer expressly delegated by the project owner is the **sole required internal human final approver** for G1 security, production and payments decisions. This **supersedes** the human-signature multiplicity in §10.3–§10.5: internal `T + E + O` becomes a single evidence-bound reviewer decision, and CAB becomes a uniquely identified audit/change record rather than a separate signature. The same reviewer may record the GitHub protected-environment approval event needed by the configured UI; the deployment **initiator must be a different identity**, preserving `prevent_self_review`. Technical tests, exact SHA, recovery, critical-risk safeguards, required external permissions and payment compliance are **not waived**.
+
+**No authority change is immediate:** this proposal does not modify protected GitHub settings, CI workflows, payment controls, production release workflow or approvals already recorded. Ratification/merge and separate verified settings reconciliation are prerequisites. Until then §10.3–§10.5 and all current requirements remain in force, with `G1=HOLD`, `PRODUCTION=NO-GO`, `PAYMENTS=OFF`.
+
 ## 10.9 Initial effect
 
 The governance mechanism was owner-ratified via [decision #7370046638](https://github.com/snadaiapp-png/SNAD/issues/1530#issuecomment-7370046638), after the merged governance PR #1558. The present status reconciliation must complete protected review and merge before the repository documentation records it as active on `main`. The first operational change `G1-CHG-101 (PROPOSED)` remains PROPOSED until a Decision Owner designates an authoritative registration channel, verifies uniqueness and records the entry there. Only then may it advance to `UNDER_REVIEW`. Neither policy adoption nor registration authorizes production execution.
