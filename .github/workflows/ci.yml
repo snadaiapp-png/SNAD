@@ -319,6 +319,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           python3 tests/ci/test_maven_central_transport.py
+          python3 tests/ci/test_pmv_hrm_maven_429_retry.py
           bash scripts/ci/prepare-maven-central.sh
 
       - name: Generate ephemeral CRM encryption key
