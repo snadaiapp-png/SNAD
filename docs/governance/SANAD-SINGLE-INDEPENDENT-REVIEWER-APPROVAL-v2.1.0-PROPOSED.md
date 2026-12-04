@@ -8,7 +8,7 @@
 
 ## 1. Decision — ONE human final approver, evidence not optional
 
-Replace sequential internal T + E + O/CAB signatures with **one accountable independent reviewer decision** for a specified SHA, image digest, environment, change ID and release scope. The reviewer may grant G1 security closure, production release authorization, and payment-activation authorization through **one authenticated reviewer identity** using separate explicit lane decisions. The G1/core decision and PAYMENTS decision may be signed by the same reviewer, but payment testing, authorization and certification remain independent; no implicit combined GO.
+Replace sequential internal T + E + O/CAB signatures with **one accountable independent reviewer decision** for a specified SHA, image digest, environment, change ID and release scope. The reviewer may grant G1 security closure and non-payment production authorization first. **Only after both are verified complete**, the same authenticated reviewer identity may separately decide payment activation. The G1/core decision and PAYMENTS decision may be signed by the same reviewer, but payment testing, authorization and certification remain independent; no implicit combined GO.
 
 **The project owner sets and adopts this delegation once through a protected policy decision.** Routine decisions under the effective delegation need no separate owner signature, internal CAB committee or independent certificate. CAB remains a **generated audit/unique change identifier and evidence log**, not another human approval. Operator, DBA and implementation personnel perform technical tasks; their work records are not extra sign-offs.
 
@@ -58,6 +58,14 @@ An attestation may state that the reviewer personally inspected and accepted an 
 Automation should gather and verify evidence without asking the reviewer or owner for additional administrative attachments where the same information is already captured in authoritative immutable CI, database and provider records. Missing evidence must be generated through real tests or independently verified; it must never be deemed present merely because the reviewer signed.
 
 If any objective prerequisite fails or is unavailable, record `HOLD` for that scope rather than representing `PASS`. A release or payment certificate must not state unconditional security or absence of risks without grounds. The reviewer cannot use a policy document to bypass GitHub environment protection, legal obligations, or provider-specific payment controls.
+
+## 3.1A Mandatory rollout order — finish G1 and production BEFORE payments
+
+The reviewer first completes the **G1 security and non-payment production** approval and deployment with independent real test evidence, on the exact released SHA. While core launch is in progress, `PAYMENTS=OFF` and the production payment-disabled negative test remains mandatory. The project must record G1 closure and an independently verified non-payment `PRODUCTION=GO` before opening a new `PAY-CHG-NNN` work item or starting payment-activation execution.
+
+**Only then** begin payments as a distinct project/change with independently executed payment tests, new evidence and a separate `PAYMENTS_DECISION`. A single named reviewer may be the decision maker for both phases, but the G1/prod signature neither activates payments nor substitutes for any payment test or provider requirement. If payments fail, the already safe payment-disabled production remains eligible to operate; shared critical controls still fail closed.
+
+This temporal sequencing takes precedence over the convenience of a combined signature covering all scopes: **do not request a payment GO in the initial G1 closure decision.**
 
 ## 3.2 Separate PAYMENTS security lane and independent test execution (owner-requested amendment)
 
