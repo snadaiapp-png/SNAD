@@ -823,9 +823,14 @@ jobs:
         with:
           maven-version: 3.9.9
 
+      - name: Prepare verified Maven Central mirror for HRM gate
+        id: hrm-maven-transport
+        shell: bash
+        run: bash scripts/ci/prepare-maven-central.sh
+
       - name: Bootstrap HRM PostgreSQL Direct schema with canonical Flyway migrations
         id: hrm-schema-bootstrap
-        if: ${{ !cancelled() && steps.host-native-pg.outcome == 'success' && steps.provision-db.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.host-native-pg.outcome == 'success' && steps.provision-db.outcome == 'success' && steps.hrm-maven-transport.outcome == 'success' }}
         continue-on-error: true
         shell: bash
         working-directory: apps/sanad-platform
@@ -837,7 +842,7 @@ jobs:
           set -euo pipefail
           # The focused HRM suite includes plain JDBC tests with no Spring context:
           # it must not rely on another test class happening to migrate the DB.
-          mvn --batch-mode --no-transfer-progress flyway:migrate \
+          bash ../../scripts/ci/run-pmv-hrm-maven-429-retry.sh --batch-mode --no-transfer-progress flyway:migrate \
             -Dflyway.locations=filesystem:src/main/resources/db/migration,filesystem:src/main/resources/db/vendor/postgresql \
             -Dflyway.baselineOnMigrate=true \
             -Dflyway.baselineVersion=0 \
@@ -864,7 +869,7 @@ jobs:
           # -Dsurefire.useFile=true emits per-class JUnit XML for the artifact
           # upload below. -DfailIfNoTests=true fails loudly if the HR package
           # scope ever drifts to zero matching tests (no silent no-ops).
-          mvn --batch-mode --no-transfer-progress test \
+          bash ../../scripts/ci/run-pmv-hrm-maven-429-retry.sh --batch-mode --no-transfer-progress test \
             -Dsurefire.useFile=true \
             -DfailIfNoTests=true \
             -Dtest='com.sanad.platform.hr.**'
