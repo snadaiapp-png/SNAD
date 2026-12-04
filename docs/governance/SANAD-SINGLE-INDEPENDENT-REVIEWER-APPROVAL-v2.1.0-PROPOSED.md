@@ -49,6 +49,16 @@ A machine gate validates reviewer identity, approval currency, exact SHA/digest 
 
 A valid reviewer decision may authorize executing **only the scopes expressly approved**. For example, `SECURITY_DECISION=APPROVED` does not enable payments. Actual production tests, safe deployment and payment-provider integration remain independent engineering work and automatic fail-closed gates.
 
+## 3.1 Single attestation as the complete HUMAN approval record
+
+For the specific approved SHA and release scope, the independent reviewer (Engineer Adel Bajaber, **after** the owner's authenticated designation and identity confirmation) may issue **one consolidated, authenticated attestation**. That single document is the full **human** evidence of approval; no second internal committee meeting, redundant signature, separate owner's per-release sign-off, or repeated manual review of documents is required.
+
+An attestation may state that the reviewer personally inspected and accepted an immutable, machine-generated evidence index. That statement **does not replace the underlying test results** or independently certify unknown facts. Security, production and payment readiness must each be explicitly recorded in the one decision, and an automated certificate may be issued **only for the verified scopes** when all configured technical and legal/provider controls have terminal valid evidence.
+
+Automation should gather and verify evidence without asking the reviewer or owner for additional administrative attachments where the same information is already captured in authoritative immutable CI, database and provider records. Missing evidence must be generated through real tests or independently verified; it must never be deemed present merely because the reviewer signed.
+
+If any objective prerequisite fails or is unavailable, record `HOLD` for that scope rather than representing `PASS`. A release or payment certificate must not state unconditional security or absence of risks without grounds. The reviewer cannot use a policy document to bypass GitHub environment protection, legal obligations, or provider-specific payment controls.
+
 ## 4. No unapproved waiver of technical safety
 
 STOP when required CI is incomplete/failed/skipped, production Flyway/RLS/ACL is discrepant, protected recovery evidence missing for relevant risks, unsafe secrets exposure, key controls fail, severe security defect unresolved, provider/legal approval missing or operator/reviewer separation violated. Record `HOLD` and remediate.
