@@ -529,6 +529,12 @@ On its effective date, the independent reviewer expressly delegated by the proje
 
 The same one designated independent reviewer may be responsible for both final human decisions, but each must explicitly state its result with evidence. No separate owner/CAB human sign-off is added to the proposed streamlined workflow. Technical/legal/provider checks continue; no test is waived or fabricated. No workflow or provider configuration is changed by this *proposed* policy amendment.
 
+## 10.12 Sequenced G1 closure and independent payments stage (PROPOSED, NOT EFFECTIVE)
+
+**Mandatory sequence for proposed v2.1.0 governance:** (1) clear G1 security findings and record actual G1 closure; (2) authorize and verify the core **non-payment** production release with payment capture disabled; (3) only **after** those outcomes, open a separate `PAY-CHG-NNN` and perform real independent payment security testing; (4) obtain a distinct reviewer payment decision and activate payments only if provider/legal/technical prerequisites are met.
+
+The first G1/production review **must not grant payment authorization**. `G1=CLOSED`, `PRODUCTION=GO`, `PAYMENTS=OFF` is an acceptable planned interim state. Payment delays/failures do not block the already proven payment-disabled production release absent a shared critical defect. This is a proposal to future policy sequence, **not** execution authorization or evidence that G1 has closed.
+
 ## 10.9 Initial effect
 
 The governance mechanism was owner-ratified via [decision #7370046638](https://github.com/snadaiapp-png/SNAD/issues/1530#issuecomment-7370046638), after the merged governance PR #1558. The present status reconciliation must complete protected review and merge before the repository documentation records it as active on `main`. The first operational change `G1-CHG-101 (PROPOSED)` remains PROPOSED until a Decision Owner designates an authoritative registration channel, verifies uniqueness and records the entry there. Only then may it advance to `UNDER_REVIEW`. Neither policy adoption nor registration authorizes production execution.
