@@ -6,6 +6,8 @@ on:
     paths:
       - 'scripts/ci/g1_production_readiness.py'
       - 'tests/ci/test_g1_production_readiness.py'
+      - 'tests/ci/test_pre_merge_backend_maven_transport.py'
+      - '.github/workflows/pre-merge-operational-smoke.yml'
       - 'tests/security/g1-c4/g1-production-readiness-snapshot.sql'
       - '.github/workflows/g1-production-readonly-contract.yml'
   workflow_dispatch:
@@ -27,6 +29,8 @@ jobs:
         run: test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
       - name: Test G1 fail-closed Python contract
         run: python3 -m unittest discover -s tests/ci -p 'test_g1_production_readiness.py' -v
+      - name: Test backend smoke Maven transport wiring
+        run: python3 -m unittest discover -s tests/ci -p 'test_pre_merge_backend_maven_transport.py' -v
       - name: Assert snapshot contains no SQL mutation verbs
         shell: bash
         run: |
