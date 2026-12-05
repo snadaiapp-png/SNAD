@@ -38,6 +38,7 @@ jobs:
           assert re.search(r'\bWITH\b',active,re.I)
           assert re.search(r'\bSELECT\b',active,re.I)
           assert len(re.findall(r';',active))==1
-          assert not re.search(r'\b(?:INSERT|UPDATE|DELETE|TRUNCATE|DROP|ALTER|CREATE|GRANT|REVOKE|DO|CALL|COPY)\b',active,re.I)
+          stripped=re.sub(r"'(?:''|[^'])*'", "''", active)
+          assert not re.search(r'\b(?:INSERT|UPDATE|DELETE|TRUNCATE|DROP|ALTER|CREATE|GRANT|REVOKE|DO|CALL|COPY)\b',stripped,re.I)
           print('SQL snapshot source-contract satisfied (NOT execution against production)')
           PY
