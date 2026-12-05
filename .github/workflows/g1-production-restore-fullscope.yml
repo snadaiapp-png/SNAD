@@ -108,6 +108,40 @@ jobs:
 
       - uses: actions/checkout@v6
 
+      - name: Capture synthetic runner resource capacity (no production access)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, shutil, time
+          disk = shutil.disk_usage('/')
+          with open('/proc/meminfo', encoding='utf-8') as stream:
+              values = {part[0].rstrip(':'): int(part[1]) * 1024
+                        for line in stream if (part := line.split()) and len(part) >= 2}
+          report = {
+              'scope': 'EPHEMERAL_GITHUB_RUNNER_ONLY',
+              'production_access': False,
+              'production_backup': False,
+              'timestamp_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+              'disk_free_bytes_before_postgres_install': disk.free,
+              'memory_available_bytes': values.get('MemAvailable'),
+              'cpu_count': os.cpu_count(),
+              'g1_certified': False
+          }
+          with open('g1-runner-capacity-synthetic.json', 'w', encoding='utf-8') as stream:
+              json.dump(report, stream, indent=2)
+          print(json.dumps(report, sort_keys=True))
+          PY
+
+      - name: Upload synthetic runner resource evidence (no secrets)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-runner-capacity-synthetic
+          path: g1-runner-capacity-synthetic.json
+          if-no-files-found: warn
+          retention-days: 30
+
       - name: Install native PostgreSQL 17 (server + clients)
         shell: bash
         run: |
