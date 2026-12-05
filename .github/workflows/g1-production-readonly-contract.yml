@@ -1,0 +1,48 @@
+name: G1 Production Read-Only Preflight Contract
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/ci/g1_production_readiness.py'
+      - 'tests/ci/test_g1_production_readiness.py'
+      - 'tests/ci/test_pre_merge_backend_maven_transport.py'
+      - '.github/workflows/pre-merge-operational-smoke.yml'
+      - 'tests/security/g1-c4/g1-production-readiness-snapshot.sql'
+      - '.github/workflows/g1-production-readonly-contract.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source-contract:
+    name: G1 source-only fail-closed contract (not production evidence)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Confirm checkout identity
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+      - name: Test G1 fail-closed Python contract
+        run: python3 -m unittest discover -s tests/ci -p 'test_g1_production_readiness.py' -v
+      - name: Test backend smoke Maven transport wiring
+        run: python3 -m unittest discover -s tests/ci -p 'test_pre_merge_backend_maven_transport.py' -v
+      - name: Assert snapshot contains no SQL mutation verbs
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          source=Path('tests/security/g1-c4/g1-production-readiness-snapshot.sql').read_text()
+          active='\n'.join(x.split('--',1)[0] for x in source.splitlines())
+          assert re.search(r'\bWITH\b',active,re.I)
+          assert re.search(r'\bSELECT\b',active,re.I)
+          assert len(re.findall(r';',active))==1
+          stripped=re.sub(r"'(?:''|[^'])*'", "''", active)
+          assert not re.search(r'\b(?:INSERT|UPDATE|DELETE|TRUNCATE|DROP|ALTER|CREATE|GRANT|REVOKE|DO|CALL|COPY)\b',stripped,re.I)
+          print('SQL snapshot source-contract satisfied (NOT execution against production)')
+          PY

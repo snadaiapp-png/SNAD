@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout exact PR SHA
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Initialize fail-closed backend smoke evidence
         shell: bash
@@ -83,6 +85,35 @@ jobs:
             echo "::error::ENVIRONMENT_BLOCKER=UNSUPPORTED_MAVEN_VERSION; requires Maven 3.9.x"
             exit 1
           fi
+
+      # Job-local Maven repository and approved Central mirror selection.
+      # The backend smoke previously invoked spring-boot:run directly against
+      # rate-limited Central without preparing this transport.
+      - name: Restore isolated Maven transport cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/snad-ci-central-v1
+          key: snad-ci-central-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/pom.xml', 'scripts/ci/prepare-maven-central.sh') }}
+          restore-keys: |
+            snad-ci-central-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - name: Configure approved Maven Central transport
+        id: maven-transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/prepare-maven-central.sh
+
+      - name: Resolve backend launch dependencies (bounded 429 retry, pre-start only)
+        id: backend-dependencies
+        shell: bash
+        working-directory: apps/sanad-platform
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha || github.sha }}"
+          bash ../../scripts/ci/run-pmv-hrm-maven-429-retry.sh \
+            --batch-mode --no-transfer-progress \
+            -DskipTests dependency:go-offline
 
       - name: Generate ephemeral PostgreSQL test role passwords
         shell: bash
