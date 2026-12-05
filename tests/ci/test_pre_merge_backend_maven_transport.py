@@ -29,7 +29,7 @@ class SmokeMavenTransportContract(unittest.TestCase):
         self.assertIn("dependency:go-offline", self.backend)
         self.assertIn("bash ../../scripts/ci/run-pmv-hrm-maven-429-retry.sh", self.backend)
         self.assertLess(self.backend.index("dependency:go-offline"),
-                        self.backend.index("spring-boot:run"))
+                        self.backend.index("mvn --batch-mode --no-transfer-progress spring-boot:run"))
         self.assertIn("max_attempts=3", self.retry)
         self.assertIn("Too Many Requests", self.retry)
 
@@ -47,6 +47,7 @@ class SmokeMavenTransportContract(unittest.TestCase):
     def test_preflight_binds_to_pr_sha(self):
         self.assertIn('test "$(git rev-parse HEAD)"', self.backend)
         self.assertIn("github.event.pull_request.head.sha || github.sha", self.backend)
+        self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", self.backend)
 
 
 if __name__ == "__main__":
