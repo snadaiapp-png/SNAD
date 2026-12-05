@@ -32,6 +32,8 @@ jobs:
     steps:
       - name: Checkout exact PR SHA
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Initialize fail-closed backend smoke evidence
         shell: bash
