@@ -711,6 +711,11 @@ def main():
     target_isolation = ('SYNTHETIC_SAME_CLUSTER_ALLOWED' if args.mode == 'synthetic'
                         else assert_isolated_target_cluster(src, tgt))
 
+    # Reject managed or otherwise non-empty targets *before* accessing source
+    # data for a backup. Repeat immediately before the restore to fail closed
+    # if anything appeared while source catalog and archive were collected.
+    assert_target_empty(tgt)
+
     os.makedirs(args.workdir, exist_ok=True)
     workdir = os.path.abspath(args.workdir)
     os.chmod(workdir, 0o711)

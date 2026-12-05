@@ -406,6 +406,32 @@ def main():
         r = run_pipeline('synthetic', src_url, tgt_url, os.path.join(tmp, 'w6'), os.path.join(tmp, 'e6.json'))
         expect_token('T6_target_not_empty', r, 'TARGET_NOT_EMPTY')
 
+        # T6B reproduces the live isolated Supabase target shape: public is
+        # empty, while an otherwise legitimate managed auth schema exists.
+        # Existing fullscope restore MUST reject that target rather than
+        # overwrite pre-existing managed-platform objects.
+        print('T6B: managed-schema-only target -> TARGET_NOT_EMPTY')
+        sql('DROP DATABASE IF EXISTS syn_target'); sql('CREATE DATABASE syn_target')
+        sql('CREATE SCHEMA auth', db='syn_target')
+        sql('CREATE TABLE auth.users (id bigint PRIMARY KEY)', db='syn_target')
+        public_count = sql(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname='public' AND c.relkind IN ('r','p')", db='syn_target'
+        ).stdout.decode().strip()
+        managed_count = sql(
+            "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+            "WHERE n.nspname='auth' AND c.relkind IN ('r','p')", db='syn_target'
+        ).stdout.decode().strip()
+        all_ok &= record('T6B_precondition_public_empty_managed_present',
+                         public_count == '0' and managed_count == '1',
+                         f'public_tables={public_count} managed_auth_tables={managed_count}')
+        r = run_pipeline('synthetic', src_url, tgt_url,
+                         os.path.join(tmp, 'w6b'), os.path.join(tmp, 'e6b.json'))
+        out = (r.stdout + r.stderr).decode('utf-8', 'replace')
+        all_ok &= record('T6B_managed_schema_target_rejected',
+                         r.returncode != 0 and 'TARGET_NOT_EMPTY' in out,
+                         f'expected TARGET_NOT_EMPTY; rc={r.returncode}; token_present={"TARGET_NOT_EMPTY" in out}')
+
         print('T7: committed manifest containing password material -> ROLES_MANIFEST_CONTAINS_PASSWORD_MATERIAL')
         sql('DROP DATABASE IF EXISTS syn_target'); sql('CREATE DATABASE syn_target')
         bad_manifest = os.path.join(tmp, 'bad_roles.sql')
