@@ -39,8 +39,8 @@ ADMIN = 'harness_admin'
 ADMIN_PW = secrets.token_urlsafe(20)
 
 
-def local_url(database, host="127.0.0.1", username=ADMIN):
-    return urlunsplit(("postgresql", f"{username}:{quote(ADMIN_PW)}@{host}:{PG_PORT}",
+def local_url(database, host="127.0.0.1", username=ADMIN, port=PG_PORT):
+    return urlunsplit(("postgresql", f"{username}:{quote(ADMIN_PW)}@{host}:{port}",
                        f"/{database}", "", ""))
 
 REPORT = []
@@ -214,6 +214,7 @@ def main():
 
     tmp = tempfile.mkdtemp(prefix='g1syn_')
     data_src = os.path.join(tmp, 'pgdata')
+    second_pgdata = os.path.join(tmp, 'pgdata_cross_cluster')
     all_ok = True
     try:
         subprocess.run(['initdb', '-D', data_src, '-U', ADMIN, '--auth=trust', '-E', 'UTF8'],
@@ -456,6 +457,76 @@ def main():
         expect_token('T14_manifest_unauthorized_sql_rejected', r,
                      'ROLES_MANIFEST_SQL_NOT_ALLOWED')
 
+        # T15: actual TWO physical PostgreSQL 17 clusters (not merely two DBs).
+        # Source data is wholly synthetic. This also tests the protected
+        # cluster-identity approval guard; no Production environment or secrets.
+        print('T15: cross-cluster isolated synthetic restore + identity guards')
+        second_port = PG_PORT + 1
+        subprocess.run(['initdb', '-D', second_pgdata, '-U', ADMIN,
+                        '--auth=trust', '-E', 'UTF8'], check=True, capture_output=True)
+        second_sock = os.path.join(tmp, 'sock_cross_cluster')
+        os.mkdir(second_sock)
+        second_log = os.path.join(tmp, 'pg_cross_cluster.log')
+        second_opts = f'-p {second_port} -k {second_sock} -c listen_addresses=127.0.0.1'
+        subprocess.run(['pg_ctl', 'start', '-D', second_pgdata, '-o', second_opts,
+                        '-l', second_log], check=True, capture_output=True)
+        second_env = dict(os.environ, PGHOST='127.0.0.1', PGPORT=str(second_port),
+                          PGUSER=ADMIN, PGPASSWORD=ADMIN_PW,
+                          PGDATABASE='postgres', PGSSLMODE='disable')
+        subprocess.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-c',
+                        'CREATE DATABASE syn_target_cross'], env=second_env,
+                       check=True, capture_output=True)
+        second_target = local_url('syn_target_cross', port=second_port)
+        second_conn = g1pipe.parse_db_url(second_target, 'target', sslmode='disable')
+        source_conn = g1pipe.parse_db_url(src_url, 'source', sslmode='disable')
+        def system_id(env):
+            result = subprocess.run(
+                ['psql', '-X', '-At', '-v', 'ON_ERROR_STOP=1', '-c',
+                 'SELECT system_identifier::text FROM pg_control_system()'],
+                env=env, check=True, capture_output=True)
+            return result.stdout.decode().strip()
+        source_id = system_id(source_conn['env'])
+        target_id = system_id(second_conn['env'])
+        all_ok &= record('T15_distinct_physical_cluster_ids',
+                         source_id.isdecimal() and target_id.isdecimal()
+                         and source_id != target_id)
+        try:
+            os.environ['G1_APPROVED_TARGET_SYSTEM_ID'] = '0'
+            g1pipe.assert_isolated_target_cluster(source_conn, second_conn)
+        except SystemExit as exc:
+            all_ok &= record('T15_wrong_target_id_rejected',
+                             'RESTORE_TARGET_CLUSTER_ID_MISMATCH' in str(exc),
+                             str(exc))
+        else:
+            all_ok &= record('T15_wrong_target_id_rejected', False)
+        try:
+            os.environ['G1_APPROVED_TARGET_SYSTEM_ID'] = target_id
+            distinct = g1pipe.assert_isolated_target_cluster(source_conn, second_conn)
+            all_ok &= record('T15_approved_distinct_cluster_verified',
+                             distinct == 'DISTINCT_AND_APPROVED')
+        except SystemExit as exc:
+            all_ok &= record('T15_approved_distinct_cluster_verified', False, str(exc))
+        finally:
+            os.environ.pop('G1_APPROVED_TARGET_SYSTEM_ID', None)
+        cross_workdir = os.path.join(tmp, 'w15')
+        cross_evidence = os.path.join(tmp, 'e15.json')
+        cross = run_pipeline('synthetic', src_url, second_target,
+                             cross_workdir, cross_evidence)
+        cross_log = (cross.stdout + cross.stderr).decode('utf-8', 'replace')
+        all_ok &= record('T15_cross_cluster_synthetic_restore',
+                         cross.returncode == 0
+                         and 'FULL_SCOPE_RESTORE_REHEARSAL=PASS_NOT_G1_CERTIFIED' in cross_log,
+                         f'rc={cross.returncode}; tail={cross_log[-260:]!r}')
+        if cross.returncode == 0:
+            cross_report = json.load(open(cross_evidence, encoding='utf-8'))
+            all_ok &= record('T15_cross_cluster_rls_acl_ownership_parity',
+                             all(cross_report.get(key, {}).get('result') == 'EXACT'
+                                 for key in ('rls_parity', 'grants_parity',
+                                             'ownership_parity')))
+        # No second cluster persists on the hosted runner.
+        subprocess.run(['pg_ctl', '-D', second_pgdata, 'stop', '-m', 'fast'],
+                       check=True, capture_output=True)
+
         print('T9: missing connection variables -> MISSING_CONNECTION_VARIABLES')
         env9 = {k: v for k, v in os.environ.items() if not k.startswith('G1_')}
         r = subprocess.run([sys.executable, PIPELINE, '--mode', 'synthetic', '--workdir',
@@ -464,6 +535,8 @@ def main():
         expect_token('T9_missing_connection_vars', r, 'MISSING_CONNECTION_VARIABLES')
 
     finally:
+        if os.path.exists(second_pgdata):
+            subprocess.run(['pg_ctl', '-D', second_pgdata, 'stop', '-m', 'fast'], capture_output=True)
         try:
             subprocess.run(['pg_ctl', '-D', data_src, 'stop', '-m', 'fast'], capture_output=True)
         except Exception:
