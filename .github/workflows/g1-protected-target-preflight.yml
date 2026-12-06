@@ -1,0 +1,105 @@
+# G1-CHG-101: actual target provisioning, not backup/restore authorization.
+# Neither job binds production secrets. The protected job is manual only.
+# The existing fullscope production restore and independent ID guard are untouched.
+name: G1 Protected Empty Target Provisioning
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/g1-protected-target-preflight.yml'
+      - '.github/workflows/scripts/g1_provision_ephemeral_pg17.sh'
+  workflow_dispatch:
+    inputs:
+      change_ticket:
+        description: 'G1-CHG-101 reference; not approval to read production'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  provisioner-ci:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install PostgreSQL 17 server and clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
+      - name: Verify no-source-access guard and provision real empty target
+        shell: bash
+        run: |
+          set -euo pipefail
+          script=.github/workflows/scripts/g1_provision_ephemeral_pg17.sh
+          bash -n "$script"
+          if out="$(PRODUCTION_DATABASE_URL=nonsecret-sentinel bash "$script" rejected-target-report.json 2>&1)"; then
+            echo "::error::PRODUCTION_CONNECTION_GUARD_NOT_ENFORCED"
+            exit 1
+          fi
+          grep -q 'PRODUCTION_CONNECTION_FORBIDDEN_IN_TARGET_PREFLIGHT' <<< "$out"
+          test ! -e rejected-target-report.json
+          bash "$script" g1-empty-target-preflight.json
+      - name: Upload successful empty-target metadata only
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-empty-target-preflight
+          path: g1-empty-target-preflight.json
+          retention-days: 30
+          if-no-files-found: error
+
+  protected-target-preflight:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: Production
+    steps:
+      - name: Refuse wrong reference before provisioning
+        shell: bash
+        env:
+          CHANGE_TICKET: ${{ inputs.change_ticket }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$CHANGE_TICKET" = G1-CHG-101
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install PostgreSQL 17 server and clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
+      - name: Verify no-source-access guard and provision real empty target
+        shell: bash
+        run: |
+          set -euo pipefail
+          script=.github/workflows/scripts/g1_provision_ephemeral_pg17.sh
+          bash -n "$script"
+          if out="$(PRODUCTION_DATABASE_URL=nonsecret-sentinel bash "$script" rejected-target-report.json 2>&1)"; then
+            echo "::error::PRODUCTION_CONNECTION_GUARD_NOT_ENFORCED"
+            exit 1
+          fi
+          grep -q 'PRODUCTION_CONNECTION_FORBIDDEN_IN_TARGET_PREFLIGHT' <<< "$out"
+          test ! -e rejected-target-report.json
+          bash "$script" g1-empty-target-preflight.json
+      - name: Upload successful empty-target metadata only
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-empty-target-preflight
+          path: g1-empty-target-preflight.json
+          retention-days: 30
+          if-no-files-found: error
