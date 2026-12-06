@@ -182,6 +182,86 @@ jobs:
           path: synthetic-test-report.json
           retention-days: 90
 
+      - name: Rehearse isolated memory-backed storage (synthetic only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          for key in PRODUCTION_DATABASE_URL ISOLATED_RESTORE_DATABASE_URL G1_SOURCE_DATABASE_URL G1_TARGET_DATABASE_URL; do
+            test -z "$(printenv "$key" || true)" || { echo "::error::SECRETS_FORBIDDEN_IN_TMPFS_REHEARSAL"; exit 1; }
+          done
+          root="$(mktemp -d /tmp/g1mem.XXXXXX)"
+          cleanup() {
+            local rc=$?
+            trap - EXIT
+            set +e
+            if mountpoint -q "$root"; then
+              if test -n "$(find "$root" -mindepth 1 -maxdepth 1 -print -quit)"; then
+                echo "::error::TMPFS_SYNTHETIC_RESIDUE"
+                rc=1
+              fi
+              sudo umount "$root" || rc=1
+            fi
+            if mountpoint -q "$root"; then
+              echo "::error::TMPFS_UNMOUNT_NOT_VERIFIED"
+              exit 1
+            fi
+            rmdir "$root" || rc=1
+            if test "$rc" -eq 0; then
+              echo "SYNTHETIC_TMPFS_CLEANUP=VERIFIED"
+            fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          # 512 MiB is a bounded synthetic fixture budget, not a sizing claim for production.
+          sudo mount -t tmpfs -o "size=512m,noswap,nodev,nosuid,noexec,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$root"
+          test "$(findmnt -n -o FSTYPE --mountpoint "$root")" = tmpfs
+          opts="$(findmnt -n -o OPTIONS --mountpoint "$root")"
+          for option in noswap nodev nosuid noexec; do
+            case ",$opts," in
+              *,"$option",*) ;;
+              *) echo "::error::TMPFS_REQUIRED_MOUNT_OPTION_MISSING:$option"; exit 1 ;;
+            esac
+          done
+          test "$(stat -c '%a:%u:%g' "$root")" = "700:$(id -u):$(id -g)"
+          echo "SYNTHETIC_TMPFS_MOUNT_OPTIONS_VERIFIED=yes"
+          # The existing harness creates both PG17 clusters, logs, archives and
+          # working directories under tempfile.mkdtemp(), which honors TMPDIR.
+          TMPDIR="$root" python3 .github/workflows/scripts/test_fullscope_rehearsal.py \
+            --pg-bin /usr/lib/postgresql/17/bin \
+            --pipeline .github/workflows/scripts/g1_fullscope_restore_pipeline.py \
+            --report "$GITHUB_WORKSPACE/g1-tmpfs-synthetic-report.json"
+          python3 - <<'PY'
+          import json
+          with open('g1-tmpfs-synthetic-report.json', encoding='utf-8') as f:
+              report = json.load(f)
+          tests = report['tests']
+          required = {
+              'T15_distinct_physical_cluster_ids',
+              'T15_wrong_target_id_rejected',
+              'T15_approved_distinct_cluster_verified',
+              'T15_cross_cluster_synthetic_restore',
+              'T15_cross_cluster_rls_acl_ownership_parity',
+          }
+          names = {t['test'] for t in tests}
+          if (len(tests) < 41 or len(names) != len(tests)
+              or not required <= names or any(t['result'] != 'PASS' for t in tests)
+              or report['summary'] != {'total': len(tests), 'passed': len(tests), 'failed': 0}):
+              raise SystemExit('TMPFS_SYNTHETIC_SUITE_INCOMPLETE')
+          print('SYNTHETIC_TMPFS_SUITE_VERIFIED=yes')
+          PY
+          echo "PRODUCTION_DATA_CUSTODY_NOT_CERTIFIED"
+          echo "PROCESS_MEMORY_SWAP_AND_HOST_CUSTODY_NOT_ATTESTED"
+
+      - name: Upload memory-backed synthetic rehearsal report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-tmpfs-synthetic-test-report
+          path: g1-tmpfs-synthetic-report.json
+          retention-days: 30
+          if-no-files-found: warn
+
       - name: State rehearsal limitations
         if: always()
         shell: bash
