@@ -10,7 +10,7 @@ on:
       - '.github/workflows/scripts/g1_recovery_policy.py'
       - '.github/workflows/scripts/test_g1_recovery_policy.py'
       - '.github/workflows/scripts/g1_authorized_ephemeral_restore.py'
-      - '.github/workflows/scripts/g1_provision_ephemeral_pg17.sh'
+      - '.github/workflows/scripts/g1_provision_protected_pg17.sh'
       - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
   workflow_dispatch:
     inputs:
@@ -37,7 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           cd .github/workflows/scripts
-          bash -n g1_provision_ephemeral_pg17.sh
+          bash -n g1_provision_protected_pg17.sh
           python3 -m py_compile g1_recovery_policy.py g1_authorized_ephemeral_restore.py g1_fullscope_restore_pipeline.py
           python3 test_g1_recovery_policy.py
       - name: Reject production mode from unapproved PR context
@@ -50,6 +50,32 @@ jobs:
             exit 1
           fi
           grep -q 'RECOVERY_POLICY_AUTHORIZATION_BLOCKED' <<< "$output"
+  target-isolation-contract:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install native PostgreSQL 17
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl --retry 3 --retry-all-errors -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
+      - name: Run real separate-UID and outbound network isolation preflight
+        run: bash .github/workflows/scripts/g1_provision_protected_pg17.sh g1-protected-target-isolation.json isolation-preflight
+      - name: Upload isolation metadata only
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-protected-target-isolation
+          path: g1-protected-target-isolation.json
+          retention-days: 30
+          if-no-files-found: error
   protected-rehearsal:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.change_ticket == 'G1-CHG-101'
     runs-on: ubuntu-24.04
@@ -96,7 +122,7 @@ jobs:
           umask 077
           ulimit -c 0
           export PATH="/usr/lib/postgresql/17/bin:$PATH"
-          bash .github/workflows/scripts/g1_provision_ephemeral_pg17.sh g1-authorized-recovery-metadata.json authorized-production-rehearsal
+          bash .github/workflows/scripts/g1_provision_protected_pg17.sh g1-authorized-recovery-metadata.json authorized-production-rehearsal
       - name: Upload only post-teardown whitelisted metadata
         if: success()
         uses: actions/upload-artifact@v4
