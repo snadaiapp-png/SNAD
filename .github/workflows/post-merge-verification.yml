@@ -285,10 +285,9 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Set up Maven
-        uses: stCarolas/setup-maven@v5
-        with:
-          maven-version: 3.9.9
+      - name: Set up Maven (verified bootstrap with bounded retries)
+        shell: bash
+        run: bash scripts/ci/setup-pmv-maven.sh
 
       - name: Backend dependencies
         id: backend-deps
@@ -534,10 +533,9 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Set up Maven
-        uses: stCarolas/setup-maven@v5
-        with:
-          maven-version: 3.9.9
+      - name: Set up Maven (verified bootstrap with bounded retries)
+        shell: bash
+        run: bash scripts/ci/setup-pmv-maven.sh
 
       - name: Generate ephemeral CRM encryption key
         id: crm-key
@@ -818,10 +816,9 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Set up Maven
-        uses: stCarolas/setup-maven@v5
-        with:
-          maven-version: 3.9.9
+      - name: Set up Maven (verified bootstrap with bounded retries)
+        shell: bash
+        run: bash scripts/ci/setup-pmv-maven.sh
 
       - name: Verify HRM Maven 429 retry contract (no DB changes)
         shell: bash
