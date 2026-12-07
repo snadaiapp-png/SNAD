@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Protected candidate: restore an independently authorized source into the
+already-provisioned private PG17 target. No credentials in argv or artifacts.
+No direct invocation is authorized by a successful CI test.
+"""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import resource
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs, unquote, quote
+
+import g1_fullscope_restore_pipeline as pipeline
+from g1_recovery_policy import load_policy, decode, require, PolicyError
+
+
+def main():
+    start = time.monotonic()
+    policy, digest = load_policy()
+    require(len(sys.argv) == 3, "RECOVERY_ARGUMENTS_INVALID")
+    root = Path(sys.argv[1]).resolve()
+    local_id = sys.argv[2]
+    require(root.parent == Path("/tmp") and root.name.startswith("g1-target.")
+            and re.fullmatch(r"[0-9]+", local_id), "RECOVERY_TARGET_CONTEXT_INVALID")
+    require(root.stat().st_uid == os.getuid() and root.stat().st_mode & 0o777 == 0o700,
+            "RECOVERY_TARGET_ROOT_PERMISSION_INVALID")
+    mount = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE,OPTIONS",
+                                     "--mountpoint", str(root)], text=True).strip().split()
+    require(len(mount) == 2 and mount[0] == "tmpfs"
+            and {"noswap", "nodev", "nosuid", "noexec"} <= set(mount[1].split(",")),
+            "RECOVERY_TARGET_STORAGE_INVALID")
+    require(len(Path("/proc/swaps").read_text().splitlines()) == 1,
+            "RECOVERY_HOST_SWAP_ACTIVE_OR_UNKNOWN")
+    require(resource.getrlimit(resource.RLIMIT_CORE)[0] == 0, "RECOVERY_CORE_DUMP_ENABLED")
+    require((root / "data" / "PG_VERSION").read_text().strip() == "17",
+            "RECOVERY_TARGET_VERSION_INVALID")
+    ctl = subprocess.check_output(["/usr/lib/postgresql/17/bin/pg_controldata",
+                                   str(root / "data")], text=True)
+    match = re.search(r"^Database system identifier:\s*(\d+)\s*$", ctl, re.M)
+    require(match is not None and match.group(1) == local_id,
+            "RECOVERY_LOCAL_SYSTEM_IDENTIFIER_MISMATCH")
+    raw = os.environ.get("G1_RECOVERY_READONLY_DATABASE_URL", "")
+    require(raw and not any(os.environ.get(k) for k in (
+        "PRODUCTION_DATABASE_URL", "ISOLATED_RESTORE_DATABASE_URL",
+        "G1_SOURCE_DATABASE_URL", "G1_TARGET_DATABASE_URL")),
+        "RECOVERY_DEDICATED_SOURCE_CREDENTIAL_REQUIRED")
+    p = urlsplit(raw)
+    require(p.scheme in ("postgres", "postgresql")
+            and p.hostname == policy["source_host"]
+            and (p.port or 5432) == policy["source_port"]
+            and unquote(p.username or "") == policy["source_user"]
+            and unquote(p.path.lstrip("/")) == policy["source_database"]
+            and bool(p.password) and not p.fragment
+            and parse_qs(p.query, strict_parsing=True) in ({}, {"sslmode": ["verify-full"]}),
+            "RECOVERY_SOURCE_ENDPOINT_MISMATCH")
+    ca = decode(os.environ, "G1_RECOVERY_SOURCE_CA_PEM_B64", 65536)
+    require(hashlib.sha256(ca).hexdigest() == policy["source_ca_sha256"],
+            "RECOVERY_SOURCE_CA_MISMATCH")
+    work = root / "production-work"
+    work.mkdir(mode=0o700)
+    ca_path = work / "source-ca.pem"
+    ca_path.write_bytes(ca)
+    ca_path.chmod(0o600)
+    clean_env = {"PATH": "/usr/lib/postgresql/17/bin:/usr/bin:/bin",
+                 "HOME": str(root), "LC_ALL": "C", "TMPDIR": str(root),
+                 "PGCONNECT_TIMEOUT": "15", "PGAPPNAME": "g1_recovery_rehearsal"}
+    source_env = dict(clean_env, PGHOST=policy["source_host"],
+                      PGPORT=str(policy["source_port"]), PGUSER=policy["source_user"],
+                      PGPASSWORD=unquote(p.password), PGDATABASE=policy["source_database"],
+                      PGSSLMODE="verify-full", PGSSLROOTCERT=str(ca_path),
+                      PGOPTIONS="-c default_transaction_read_only=on -c lock_timeout=10000")
+    src = {"env": source_env, "host": policy["source_host"], "user": policy["source_user"],
+           "port": str(policy["source_port"]), "dbname": policy["source_database"],
+           "url": raw}
+    pgpass = (root / "pgpass").read_text().strip().split(":")
+    require(len(pgpass) == 5 and pgpass[:4] ==
+            ["127.0.0.1", "55439", "*", "g1_restore_admin"],
+            "RECOVERY_LOCAL_CREDENTIAL_INVALID")
+    tgt = {"env": dict(clean_env, PGHOST="127.0.0.1", PGPORT="55439",
+                       PGUSER="g1_restore_admin", PGPASSWORD=pgpass[4],
+                       PGDATABASE="postgres", PGSSLMODE="disable"),
+           "host": "127.0.0.1", "user": "g1_restore_admin", "port": "55439",
+           "dbname": "postgres", "url": "postgresql://g1_restore_admin@127.0.0.1:55439/postgres"}
+    pipeline.REDACT_DB_ERRORS = True
+    pipeline.connection_guards("fullscope", src, tgt)
+    pipeline.assert_target_empty(tgt)
+    require(pipeline.sql(tgt, "SELECT system_identifier::text FROM pg_control_system()") == local_id,
+            "RECOVERY_TARGET_ID_MISMATCH")
+    require(pipeline.sql(src, "SELECT system_identifier::text FROM pg_control_system()") ==
+            policy["source_system_id"] and local_id != policy["source_system_id"],
+            "RECOVERY_SOURCE_ID_MISMATCH")
+    # Verify that this credential is the approved dedicated non-admin reader.
+    # Read-only transactions are also enforced on every source connection.
+    require(pipeline.sql(src, "SHOW transaction_read_only") == "on"
+            and pipeline.sql(src, "SELECT current_user") == policy["source_user"]
+            and pipeline.sql(src, "SELECT count(*) FROM pg_roles WHERE rolname=current_user "
+                                  "AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication)") == "1",
+            "RECOVERY_SOURCE_ROLE_NOT_READONLY")
+    schemas = ",".join("'" + n + "'" for n in policy["schemas"])
+    require(pipeline.sql(src, "SELECT count(*) FROM pg_namespace n WHERE n.nspname IN (" +
+                         schemas + ") AND has_schema_privilege(n.oid,'CREATE')") == "0",
+            "RECOVERY_SOURCE_SCHEMA_WRITE_PRIVILEGE")
+    require(pipeline.sql(src, "SELECT count(*) FROM pg_class c JOIN pg_namespace n "
+                         "ON n.oid=c.relnamespace WHERE n.nspname IN (" + schemas +
+                         ") AND c.relkind IN ('r','p','v','m','f') AND "
+                         "(has_table_privilege(c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') OR "
+                         "has_any_column_privilege(c.oid,'INSERT,UPDATE'))") == "0",
+            "RECOVERY_SOURCE_TABLE_WRITE_PRIVILEGE")
+    require(pipeline.sql(src, "SELECT count(*) FROM pg_class c JOIN pg_namespace n "
+                         "ON n.oid=c.relnamespace WHERE n.nspname IN (" + schemas +
+                         ") AND c.relkind='S' AND has_sequence_privilege(c.oid,'USAGE,UPDATE')") == "0",
+            "RECOVERY_SOURCE_SEQUENCE_WRITE_PRIVILEGE")
+    # Membership capable of SET ROLE is a separate privilege from INHERIT.
+    # No arbitrary inherited roles accepted; permit only the built-in reader.
+    require(pipeline.sql(src, "SELECT count(*) FROM pg_roles WHERE rolname <> current_user "
+                         "AND rolname <> 'pg_read_all_data' AND pg_has_role(oid,'MEMBER')") == "0",
+            "RECOVERY_SOURCE_MEMBERSHIP_NOT_APPROVED")
+    require(pipeline.sql(src, "SELECT count(*) FROM pg_class c JOIN pg_namespace n "
+                         "ON n.oid=c.relnamespace WHERE n.nspname IN (" + schemas +
+                         ") AND c.relkind='f'") == "0", "RECOVERY_FOREIGN_TABLE_REQUIRES_REVIEW")
+    # Capacity is a conservative preflight estimate, not proof of WAL/temp
+    # peak usage. The tmpfs itself imposes a hard physical budget.
+    size = int(pipeline.sql(src, "SELECT coalesce(sum(pg_total_relation_size(c.oid)),0)::bigint "
+                            "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
+                            "WHERE n.nspname IN (" + schemas + ") AND c.relkind IN ('r','m','S')"))
+    require(size <= policy["max_source_bytes"], "RECOVERY_SOURCE_SIZE_LIMIT_EXCEEDED")
+    os.environ["G1_APPROVED_DUMP_SCHEMAS"] = ",".join(policy["schemas"])
+    evidence = work / "pipeline-evidence.json"
+    # Suppress any raw output from database execution. Only whitelisted
+    # metadata is emitted after the enclosing shell confirms target teardown.
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        pipeline.main(["--mode", "fullscope", "--workdir", str(work),
+                       "--evidence", str(evidence), "--expected-flyway", policy["flyway"],
+                       "--extensions-allowlist", ",".join(policy["extensions"])],
+                      authorized_local={"source": src, "target": tgt,
+                                        "source_system_id": policy["source_system_id"],
+                                        "local_system_id": local_id,
+                                        "max_archive_bytes": policy["max_archive_bytes"]})
+    result = json.loads(evidence.read_text())
+    elapsed = round(time.monotonic() - start, 2)
+    require(elapsed <= policy["max_rto_seconds"], "RECOVERY_RTO_LIMIT_EXCEEDED")
+    load_policy()  # Reject a rehearsal that ran beyond the approved window.
+    require(result["teardown"]["archive_destroyed"] is True, "RECOVERY_ARCHIVE_NOT_REMOVED")
+    for k in ("rls_parity", "grants_parity", "ownership_parity", "default_acl_parity"):
+        require(result[k]["result"] == "EXACT", "RECOVERY_CATALOG_PARITY_FAILED")
+    print(json.dumps({
+        "scope": "LIMITED_PRODUCTION_DERIVED_RESTORE_REHEARSAL",
+        "result": "PASS_NOT_G1_CERTIFIED",
+        "policy_sha256": digest, "source_sha": policy["sha"],
+        "run_id": policy["run_id"], "run_attempt": policy["run_attempt"],
+        "source_tls": "verify-full", "source_role_checks": "PASS",
+        "source_target_identity": "DISTINCT_LOCAL_ID_VERIFIED_UNDER_SIGNED_PROCEDURE",
+        "archive_scope": result["archive_scope"],
+        "archive_size_bytes": result["archive_size_bytes"],
+        "elapsed_seconds_before_target_teardown": elapsed,
+        "rto_limit_seconds": policy["max_rto_seconds"],
+        "row_integrity": "ESTIMATED_NOT_EXACT", "rpo": "NOT_CERTIFIED",
+        "catalog_parity": "CHECKED_RLS_RELATION_ACL_DEFAULT_ACL_RELATION_OWNERS",
+        "durable_backup": False, "secure_erase_certified": False,
+        "production_write_authorized": False, "g1_certified": False,
+    }, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Exception, SystemExit):
+        # Raw exceptions can include a DSN, object name, SQL or data values.
+        raise SystemExit("AUTHORIZED_EPHEMERAL_REHEARSAL_FAILED_CLOSED") from None
