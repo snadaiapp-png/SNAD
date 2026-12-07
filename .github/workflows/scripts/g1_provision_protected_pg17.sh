@@ -43,7 +43,7 @@ target_uid=""
 verified=0
 production_result=""
 as_pg() {
-  sudo -n -u "$account" env -i PATH="$pgbin:/usr/bin:/bin" HOME="$target" LC_ALL=C TMPDIR="$target" "$@"
+  env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" LC_ALL=C sudo -n -u "$account" env -i PATH="$pgbin:/usr/bin:/bin" HOME="$target" LC_ALL=C TMPDIR="$target" setpriv --no-new-privs "$@"
 }
 cleanup() {
   local rc=$?
@@ -178,10 +178,15 @@ except OSError:
 else:
     raise SystemExit("RECOVERY_TARGET_OUTBOUND_CONNECTION_ACCEPTED")
 PY
+if env -i PATH="$pgbin:/usr/bin:/bin" HOME="$root/private" LC_ALL=C PGHOST=127.0.0.1 PGPORT=55439 PGUSER=g1_restore_admin PGDATABASE=postgres PGPASSWORD=invalid-preflight-password PGPASSFILE=/dev/null PGSSLMODE=disable PGCONNECT_TIMEOUT=5 "$pgbin/psql" -X -w -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null 2>&1; then
+  echo "RECOVERY_TARGET_WRONG_PASSWORD_ACCEPTED"; exit 1
+fi
 test "$(query 'SELECT 1')" = 1
 echo "PROTECTED_TARGET_DISTINCT_UID_AND_PRIVATE_READ_AND_EGRESS_TEST=PASS"
 if [[ "$mode" = authorized-production-rehearsal ]]; then
   production_result="$(PYTHONDONTWRITEBYTECODE=1 python3 "$here/g1_authorized_ephemeral_restore.py" "$root" "$live_id" "$account")"
   test -n "$production_result"
+else
+  PYTHONDONTWRITEBYTECODE=1 python3 "$here/g1_authorized_ephemeral_restore.py" --target-preflight "$root" "$live_id" "$account"
 fi
 verified=1
