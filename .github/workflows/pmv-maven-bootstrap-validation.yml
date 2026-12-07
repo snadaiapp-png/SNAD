@@ -1,0 +1,41 @@
+name: PMV Maven Bootstrap Validation
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/ci/setup-pmv-maven.sh'
+      - 'scripts/ci/test-pmv-maven-bootstrap.sh'
+      - '.github/workflows/post-merge-verification.yml'
+      - '.github/workflows/pmv-maven-bootstrap-validation.yml'
+permissions:
+  contents: read
+jobs:
+  validate-bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify negative bootstrap contracts
+        run: bash scripts/ci/test-pmv-maven-bootstrap.sh
+      - name: Verify all three PMV jobs use common bootstrap
+        shell: bash
+        run: |
+          set -euo pipefail
+          workflow=.github/workflows/post-merge-verification.yml
+          test "$(grep -Fc 'run: bash scripts/ci/setup-pmv-maven.sh' "$workflow")" = 3
+          ! grep -Fq 'stCarolas/setup-maven' "$workflow"
+      - name: Download and verify real Maven 3.9.9
+        run: bash scripts/ci/setup-pmv-maven.sh
+      - name: Verify published Maven version and executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(command -v mvn)" = "$MAVEN_HOME/bin/mvn"
+          mvn --version | grep -E 'Apache Maven 3\.9\.9([[:space:]]|$)'
+          echo "PMV_MAVEN_REAL_BOOTSTRAP=PASS"
