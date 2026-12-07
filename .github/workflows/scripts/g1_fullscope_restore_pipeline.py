@@ -348,21 +348,29 @@ def build_roles_manifest(src, workdir, manifest_override):
             fail('UNSUPPORTED_ROLE_IDENTIFIER')
         stmts.append(f'CREATE ROLE "{name}" NOLOGIN;')
         role_names.append(name)
-    # Memberships (pg_auth_members carries no secrets)
+    # Memberships: one concatenated output column, hence ORDER BY 1.
+    # Never silently continue when reading the role graph fails.
     memb_raw = run(['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c',
                     "SELECT DISTINCT m.rolname||'|'||g.rolname FROM pg_auth_members am "
                     "JOIN pg_roles m ON m.oid=am.member JOIN pg_roles g ON g.oid=am.roleid "
-                    "WHERE m.rolname NOT LIKE 'pg\\_%' AND g.rolname NOT LIKE 'pg\\_%' ORDER BY 1,2"],
+                    "WHERE m.rolname NOT LIKE 'pg\\_%' AND g.rolname NOT LIKE 'pg\\_%' ORDER BY 1"],
                    env=src['env'], capture=True, check=False)
     if memb_raw.returncode != 0:
+        if not REDACT_DB_ERRORS:
+            # This path runs on generated synthetic fixtures; production is token-only.
+            for line in memb_raw.stderr.decode('utf-8', 'replace').splitlines():
+                if line.startswith('ERROR:'):
+                    print('ROLE_MEMBERSHIP_QUERY_ERROR:', line[:200])
         fail('ROLE_MEMBERSHIP_CATALOG_READ_FAILED')
-    if memb_raw.returncode == 0:
-        for line in memb_raw.stdout.decode('utf-8', 'replace').splitlines():
-            if '|' in line:
-                member, granted = line.split('|', 1)
-                if not member or not granted or '"' in member or '"' in granted:
-                    fail('UNSUPPORTED_ROLE_IDENTIFIER')
-                stmts.append(f'GRANT "{granted}" TO "{member}";')
+    for line in memb_raw.stdout.decode('utf-8', 'replace').splitlines():
+        if not line.strip():
+            continue
+        if line.count('|') != 1:
+            fail('UNSUPPORTED_ROLE_IDENTIFIER')
+        member, granted = line.split('|', 1)
+        if not member or not granted or '"' in member or '"' in granted:
+            fail('UNSUPPORTED_ROLE_IDENTIFIER')
+        stmts.append(f'GRANT "{granted}" TO "{member}";')
     if not role_names:
         fail('ROLES_MANIFEST_UNAVAILABLE', 'source catalog returned no roles')
     text = '-- G1-CHG-101 sanitized roles manifest (NOLOGIN, no password material)\n' + '\n'.join(stmts) + '\n'
