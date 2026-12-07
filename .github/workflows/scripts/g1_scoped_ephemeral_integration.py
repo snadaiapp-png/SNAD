@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Targeted same-job integration: real provisioner + scoped restore engine.
+
+No production secrets or endpoints. Uses only generated fixture data.
+An independently approved production target identity policy is still required.
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from urllib.parse import quote
+
+import g1_fullscope_restore_pipeline as pipeline
+import test_fullscope_rehearsal as fixture
+
+PG_BIN = "/usr/lib/postgresql/17/bin"
+HERE = Path(__file__).resolve().parent
+
+
+def require(condition, token):
+    if not condition:
+        raise SystemExit(token)
+
+
+def main():
+    require(len(sys.argv) == 3, "INTEGRATION_ARGUMENTS_INVALID")
+    root = Path(sys.argv[1]).resolve()
+    target_id = sys.argv[2]
+    require(target_id.isdecimal(), "INTEGRATION_TARGET_ID_INVALID")
+    require(root.parent == Path("/tmp") and root.name.startswith("g1-target."),
+            "INTEGRATION_ROOT_INVALID")
+    require((root / "data" / "PG_VERSION").read_text().strip() == "17",
+            "INTEGRATION_TARGET_VERSION_INVALID")
+    for key in ("PRODUCTION_DATABASE_URL", "ISOLATED_RESTORE_DATABASE_URL",
+                "G1_SOURCE_DATABASE_URL", "G1_TARGET_DATABASE_URL"):
+        require(not os.environ.get(key), "INTEGRATION_PRODUCTION_CONNECTION_FORBIDDEN")
+    for key in tuple(os.environ):
+        if key.startswith("PG") or key.startswith("G1_APPROVED_"):
+            os.environ.pop(key)
+    os.environ["PATH"] = PG_BIN + ":/usr/bin:/bin"
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    os.umask(0o077)
+
+    # Target was created by the real #1574 SCRAM provisioner.
+    raw = (root / "pgpass").read_text(encoding="utf-8").strip().split(":")
+    require(len(raw) == 5 and raw[:4] == ["127.0.0.1", "55439", "*", "g1_restore_admin"],
+            "INTEGRATION_LOCAL_CREDENTIAL_INVALID")
+    target = ("postgresql://g1_restore_admin:" + quote(raw[4], safe="")
+              + "@127.0.0.1:55439/postgres?sslmode=disable")
+    source_root = root / "source-fixture"
+    source_root.mkdir(mode=0o700)
+    data = source_root / "data"
+    sock = source_root / "sock"
+    sock.mkdir(mode=0o700)
+    started = False
+    complete = False
+    try:
+        subprocess.run(["initdb", "-D", str(data), "-U", fixture.ADMIN,
+                        "--auth=trust", "-E", "UTF8", "--locale=C"],
+                       check=True, capture_output=True)
+        subprocess.run(["pg_ctl", "-D", str(data), "-o",
+                        f"-p {fixture.PG_PORT} -k {sock} -c listen_addresses=127.0.0.1",
+                        "-l", str(source_root / "server.log"), "-w", "-t", "30", "start"],
+                       check=True, capture_output=True)
+        started = True
+        fixture.build_synthetic_source()
+        source = fixture.local_url("syn_source") + "?sslmode=disable"
+        src = pipeline.parse_db_url(source, "synthetic source", sslmode="disable")
+        tgt = pipeline.parse_db_url(target, "synthetic target", sslmode="disable")
+        # This is a synthetic assertion, NOT a protected approval. The
+        # production guard remains unchanged and still requires its own ID.
+        os.environ["G1_APPROVED_TARGET_SYSTEM_ID"] = target_id
+        require(pipeline.assert_isolated_target_cluster(src, tgt) == "DISTINCT_AND_APPROVED",
+                "INTEGRATION_CLUSTER_SEPARATION_FAILED")
+        pipeline.assert_target_empty(tgt)
+        require(fixture.sql("SELECT count(*) FROM auth.users", db="syn_source")
+                .stdout.decode().strip() == "1", "INTEGRATION_EXCLUDED_FIXTURE_MISSING")
+
+        def run_case(name, scope, expected_token=None):
+            work = source_root / name
+            evidence = source_root / (name + ".json")
+            env = dict(os.environ, G1_SOURCE_DATABASE_URL=source,
+                       G1_TARGET_DATABASE_URL=target)
+            if scope is None:
+                env.pop("G1_APPROVED_DUMP_SCHEMAS", None)
+            else:
+                env["G1_APPROVED_DUMP_SCHEMAS"] = scope
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "g1_fullscope_restore_pipeline.py"),
+                 "--mode", "synthetic", "--scoped-dump", "--workdir", str(work),
+                 "--evidence", str(evidence), "--expected-flyway", "20261111.1"],
+                env=env, capture_output=True)
+            if expected_token:
+                require(proc.returncode != 0 and expected_token.encode() in proc.stderr
+                        and not (work / "production.dump").exists()
+                        and not evidence.exists(), "INTEGRATION_NEGATIVE_GUARD_FAILED:" + name)
+                pipeline.assert_target_empty(tgt)
+                return None
+            require(proc.returncode == 0 and evidence.is_file(), "INTEGRATION_SCOPED_RESTORE_FAILED")
+            return json.loads(evidence.read_text(encoding="utf-8"))
+
+        run_case("missing-approval", None, "DUMP_SCOPE_APPROVAL_MISSING_OR_INVALID")
+        run_case("invalid-managed-scope", "public,audit,auth",
+                 "DUMP_SCOPE_APPROVAL_MISSING_OR_INVALID")
+        run_case("catalog-mismatch", "public", "DUMP_SCOPE_CATALOG_MISMATCH")
+        # Exercise the database-wide large-object fail-closed guard.
+        fixture.sql("SELECT lo_create(0)", db="syn_source")
+        run_case("large-object", "public,audit", "DUMP_SCOPE_LARGE_OBJECTS_REQUIRE_REVIEW")
+        fixture.sql("SELECT lo_unlink(oid) FROM pg_largeobject_metadata", db="syn_source")
+
+        result = run_case("scoped-restore", "public,audit")
+        require(result["archive_scope"]["selection"] == "explicit_schema_allowlist_at_dump"
+                and result["archive_scope"]["schema_count"] == 2
+                and result["toc_dropped"]["platform_schema_object"] == 0,
+                "INTEGRATION_ARCHIVE_SCOPE_UNVERIFIED")
+        for key in ("rls_parity", "grants_parity", "ownership_parity", "default_acl_parity"):
+            require(result[key]["result"] == "EXACT", "INTEGRATION_PARITY_FAILED:" + key)
+        require(pipeline.sql(tgt, "SELECT count(*) FROM public.tenants") == "2",
+                "INTEGRATION_RESTORED_ROWS_MISMATCH")
+        require(pipeline.sql(tgt, "SELECT count(*) FROM pg_namespace "
+                                  "WHERE nspname IN ('auth','storage','extensions')") == "0",
+                "INTEGRATION_PLATFORM_SCHEMA_RESTORED")
+        require(result["teardown"]["archive_destroyed"] is True,
+                "INTEGRATION_ARCHIVE_TEARDOWN_FAILED")
+        complete = True
+    finally:
+        if started or (data / "postmaster.pid").exists():
+            subprocess.run(["pg_ctl", "-D", str(data), "-m", "fast", "-w", "-t", "30", "stop"],
+                           check=True, capture_output=True)
+        require(not (data / "postmaster.pid").exists(), "INTEGRATION_SOURCE_STILL_RUNNING")
+        shutil.rmtree(source_root)
+        require(not source_root.exists(), "INTEGRATION_SOURCE_RESIDUE")
+    require(complete, "INTEGRATION_INCOMPLETE")
+    print("SAME_JOB_SCOPED_EPHEMERAL_INTEGRATION=PASS_NOT_G1_CERTIFIED")
+
+
+if __name__ == "__main__":
+    main()
