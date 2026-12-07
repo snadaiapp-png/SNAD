@@ -280,6 +280,8 @@ jobs:
     environment: Production
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Check approved change reference and protected credentials
         shell: bash
@@ -287,10 +289,15 @@ jobs:
           PRODUCTION_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
           ISOLATED_RESTORE_DATABASE_URL: ${{ secrets.ISOLATED_RESTORE_DATABASE_URL }}
           CHANGE_TICKET: ${{ inputs.change_ticket }}
+          G1_APPROVED_RESTORE_SHA: ${{ vars.G1_APPROVED_RESTORE_SHA }}
+          G1_APPROVED_DUMP_SCHEMAS: ${{ vars.G1_APPROVED_DUMP_SCHEMAS }}
           G1_APPROVED_TARGET_SYSTEM_ID: ${{ vars.G1_APPROVED_TARGET_SYSTEM_ID }}
         run: |
           set -euo pipefail
           [[ "$CHANGE_TICKET" =~ ^G1-CHG-[0-9]+$ ]] || { echo "::error::INVALID_CHANGE_TICKET_FORMAT"; exit 1; }
+          test "$GITHUB_REF" = refs/heads/main || { echo "::error::RESTORE_REF_NOT_MAIN"; exit 1; }
+          test "$G1_APPROVED_RESTORE_SHA" = "$GITHUB_SHA" || { echo "::error::RESTORE_SHA_APPROVAL_MISSING_OR_MISMATCH"; exit 1; }
+          test -n "$G1_APPROVED_DUMP_SCHEMAS" || { echo "::error::DUMP_SCOPE_APPROVAL_MISSING_OR_INVALID"; exit 1; }
           # A valid change reference is not an approval. Production environment
           # reviewers must independently verify explicit approval + rotated credentials.
           test -n "${PRODUCTION_DATABASE_URL:-}" || { echo "::error::NO_PROTECTED_PRODUCTION_DB_URL"; exit 1; }
@@ -328,6 +335,7 @@ jobs:
           # propagates them, and the artifact uploaded afterwards is metadata-only.
           G1_SOURCE_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
           G1_TARGET_DATABASE_URL: ${{ secrets.ISOLATED_RESTORE_DATABASE_URL }}
+          G1_APPROVED_DUMP_SCHEMAS: ${{ vars.G1_APPROVED_DUMP_SCHEMAS }}
           G1_APPROVED_TARGET_SYSTEM_ID: ${{ vars.G1_APPROVED_TARGET_SYSTEM_ID }}
           EXPECTED_FLYWAY: ${{ inputs.expected_flyway }}
           ROLES_MANIFEST_REF: ${{ inputs.roles_manifest_ref }}

@@ -14,13 +14,19 @@ pgbin=/usr/lib/postgresql/17/bin
 test -x "$pgbin/initdb"
 test -x "$pgbin/pg_ctl"
 test "$(id -u)" -ne 0
-test "$#" -eq 1
+test "$#" -ge 1 && test "$#" -le 2
 report="$1"
+mode="${2:-empty-target}"
+case "$mode" in
+  empty-target|synthetic-scoped-restore) ;;
+  *) echo "::error::UNSUPPORTED_TARGET_PROVISION_MODE"; exit 1 ;;
+esac
 test ! -e "$report"
 # Empty target provisioning budget only, not a production sizing decision.
 root="$(mktemp -d /tmp/g1-target.XXXXXXXX)"
 started=0
 verified=0
+integration=0
 swap_state=UNKNOWN
 cleanup() {
   local rc=$?
@@ -51,22 +57,25 @@ cleanup() {
   fi
   rmdir "$root" || rc=1
   if [[ "$rc" = 0 && "$verified" = 1 ]]; then
-    python3 - "$report" "$swap_state" <<'PY'
+    python3 - "$report" "$swap_state" "$integration" <<'PY'
 import json, sys
 from datetime import datetime, timezone
 result = {
-    "scope": "EMPTY_TARGET_PROVISIONING_ONLY",
+    "scope": ("SCOPED_SYNTHETIC_SAME_JOB_INTEGRATION" if sys.argv[3] == "1" else "EMPTY_TARGET_PROVISIONING_ONLY"),
     "result": "PASS_NOT_G1_CERTIFIED",
     "postgres_major": 17,
     "mount": "private tmpfs, noswap,nodev,nosuid,noexec",
     "mount_capacity_mib": 512,
     "loopback_only": True,
     "scram_authentication": "correct password accepted; wrong password rejected",
-    "target_empty": True,
+    "target_empty_before_operation": True,
+    "target_empty": sys.argv[3] != "1",
     "local_control_file_matches_live_system_identifier": True,
     "target_shutdown_and_unmount_verified": True,
     "host_swap_observed": sys.argv[2],
-    "source_target_cluster_distinct": "NOT_TESTED_NO_SOURCE_CONNECTION",
+    "source_target_cluster_distinct": ("VERIFIED_SYNTHETIC_ONLY" if sys.argv[3] == "1" else "NOT_TESTED_NO_SOURCE_CONNECTION"),
+    "scoped_synthetic_restore": sys.argv[3] == "1",
+    "same_job_provision_restore_teardown": sys.argv[3] == "1",
     "independent_target_authorization": "NOT_GRANTED",
     "production_data_custody": "NOT_APPROVED",
     "production_access": False,
@@ -77,7 +86,7 @@ result = {
 }
 with open(sys.argv[1], "x", encoding="utf-8") as stream:
     json.dump(result, stream, indent=2)
-print("EMPTY_TARGET_PROVISION_AND_TEARDOWN=PASS_NOT_G1_CERTIFIED")
+print("EMPTY_TARGET_PROVISION_AND_TEARDOWN=PASS_NOT_G1_CERTIFIED" if sys.argv[3] != "1" else "SAME_JOB_PROVISION_RESTORE_TEARDOWN=PASS_NOT_G1_CERTIFIED")
 PY
     rc=$?
   elif [[ "$rc" = 0 ]]; then
@@ -145,5 +154,9 @@ if env -i PATH="$pgbin:/usr/bin:/bin" HOME="$HOME" LC_ALL=C \
   exit 1
 fi
 test "$(query 'SELECT 1')" = 1
+if [[ "$mode" = synthetic-scoped-restore ]]; then
+  PYTHONDONTWRITEBYTECODE=1 python3 "$(dirname "$0")/g1_scoped_ephemeral_integration.py" "$root" "$live_id"
+  integration=1
+fi
 verified=1
 # EXIT trap must stop server, remove all files and unmount before report.
