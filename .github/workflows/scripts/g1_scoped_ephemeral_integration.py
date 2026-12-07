@@ -6,6 +6,7 @@ An independently approved production target identity policy is still required.
 """
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -98,7 +99,13 @@ def main():
                         and not evidence.exists(), "INTEGRATION_NEGATIVE_GUARD_FAILED:" + name)
                 pipeline.assert_target_empty(tgt)
                 return None
-            require(proc.returncode == 0 and evidence.is_file(), "INTEGRATION_SCOPED_RESTORE_FAILED")
+            if proc.returncode != 0 or not evidence.is_file():
+                # Emit only the pipeline's structured failure token, never raw DB text.
+                lines = proc.stderr.decode("utf-8", errors="replace").splitlines()
+                token = lines[-1].split(":", 1)[0] if lines else ""
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]{3,80}", token):
+                    token = "UNCLASSIFIED"
+                raise SystemExit("INTEGRATION_SCOPED_RESTORE_FAILED:" + token)
             return json.loads(evidence.read_text(encoding="utf-8"))
 
         run_case("missing-approval", None, "DUMP_SCOPE_APPROVAL_MISSING_OR_INVALID")
@@ -117,6 +124,12 @@ def main():
                 "INTEGRATION_ARCHIVE_SCOPE_UNVERIFIED")
         for key in ("rls_parity", "grants_parity", "ownership_parity", "default_acl_parity"):
             require(result[key]["result"] == "EXACT", "INTEGRATION_PARITY_FAILED:" + key)
+        require(pipeline.sql(tgt, "SELECT count(*) FROM pg_auth_members am "
+                                  "JOIN pg_roles m ON m.oid=am.member "
+                                  "JOIN pg_roles g ON g.oid=am.roleid "
+                                  "WHERE m.rolname='sanad' AND g.rolname='audit_writer'") == "1",
+                "INTEGRATION_ROLE_MEMBERSHIP_NOT_RESTORED")
+        print("SCOPED_ROLE_MEMBERSHIP_PARITY=PASS")
         require(pipeline.sql(tgt, "SELECT count(*) FROM public.tenants") == "2",
                 "INTEGRATION_RESTORED_ROWS_MISMATCH")
         require(pipeline.sql(tgt, "SELECT count(*) FROM pg_namespace "
