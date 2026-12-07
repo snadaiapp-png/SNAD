@@ -94,7 +94,7 @@ def load_policy(env=None, now=None):
               "max_archive_bytes", "max_rto_seconds", "limitations_accepted"}
     require(type(policy) is dict and set(policy) == fields,
             "RECOVERY_POLICY_FIELDS_INVALID")
-    require(policy["version"] == 1 and policy["purpose"] == "LIMITED_RESTORE_REHEARSAL"
+    require(type(policy["version"]) is int and policy["version"] == 1 and policy["purpose"] == "LIMITED_RESTORE_REHEARSAL"
             and policy["change_ticket"] == "G1-CHG-101"
             and policy["repository"] == env.get("GITHUB_REPOSITORY")
             and isinstance(policy["sha"], str)
@@ -132,6 +132,10 @@ def load_policy(env=None, now=None):
         require(type(values) is list and 0 < len(values) <= 64
                 and all(isinstance(v, str) and re.fullmatch(r"[a-z_][a-z0-9_]*", v) for v in values)
                 and len(values) == len(set(values)), "RECOVERY_POLICY_SELECTION_INVALID")
+    from g1_fullscope_restore_pipeline import PLATFORM_EXCLUDED_SCHEMAS, SYSTEM_SCHEMAS
+    require(not set(policy["schemas"]) & (PLATFORM_EXCLUDED_SCHEMAS | SYSTEM_SCHEMAS)
+            and not any(n.startswith("pg_") for n in policy["schemas"]),
+            "RECOVERY_POLICY_MANAGED_SCHEMA_FORBIDDEN")
     require("public" in policy["schemas"] and set(policy["extensions"]) <= {"btree_gist", "pgcrypto"}
             and isinstance(policy["flyway"], str)
             and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", policy["flyway"]),
