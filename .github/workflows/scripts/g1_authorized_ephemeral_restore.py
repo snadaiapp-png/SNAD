@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import resource
 import subprocess
@@ -23,13 +24,43 @@ from g1_recovery_policy import load_policy, decode, require, PolicyError
 def main():
     start = time.monotonic()
     policy, digest = load_policy()
-    require(len(sys.argv) == 3, "RECOVERY_ARGUMENTS_INVALID")
+    require(len(sys.argv) == 4, "RECOVERY_ARGUMENTS_INVALID")
     root = Path(sys.argv[1]).resolve()
     local_id = sys.argv[2]
     require(root.parent == Path("/tmp") and root.name.startswith("g1-target.")
             and re.fullmatch(r"[0-9]+", local_id), "RECOVERY_TARGET_CONTEXT_INVALID")
-    require(root.stat().st_uid == os.getuid() and root.stat().st_mode & 0o777 == 0o700,
+    require(root.stat().st_uid == os.getuid() and root.stat().st_mode & 0o777 == 0o711,
             "RECOVERY_TARGET_ROOT_PERMISSION_INVALID")
+    private = root / "private"
+    target_root = root / "target"
+    account = sys.argv[3]
+    require(re.fullmatch(r"g1pg[a-f0-9]{12}", account), "RECOVERY_TARGET_ACCOUNT_INVALID")
+    target_uid = pwd.getpwnam(account).pw_uid
+    require(target_uid not in (0, os.getuid()) and private.stat().st_uid == os.getuid()
+            and private.stat().st_mode & 0o777 == 0o700
+            and target_root.stat().st_uid == target_uid and target_root.stat().st_mode & 0o777 == 0o700,
+            "RECOVERY_OS_IDENTITY_ISOLATION_INVALID")
+    def restricted(*args):
+        return subprocess.check_output(["sudo", "-n", "-u", account, "env", "-i",
+                                        "PATH=/usr/lib/postgresql/17/bin:/usr/bin:/bin",
+                                        "LC_ALL=C", *args], text=True, stderr=subprocess.DEVNULL)
+    pid = restricted("head", "-n1", str(target_root / "data" / "postmaster.pid")).strip()
+    require(re.fullmatch(r"[1-9][0-9]*", pid) and Path("/proc", pid).stat().st_uid == target_uid,
+            "RECOVERY_POSTMASTER_UID_MISMATCH")
+    # Recheck the effective top-of-chain rules immediately before source access.
+    for executable, expected in (
+        ("iptables", [
+            f"-A OUTPUT -m owner --uid-owner {target_uid} -m conntrack --ctstate ESTABLISHED -j ACCEPT",
+            f"-A OUTPUT -m owner --uid-owner {target_uid} -j REJECT --reject-with icmp-port-unreachable",
+        ]),
+        ("ip6tables", [
+            f"-A OUTPUT -m owner --uid-owner {target_uid} -j REJECT --reject-with icmp6-port-unreachable",
+        ]),
+    ):
+        rules = subprocess.check_output(["sudo", "-n", executable, "-w", "-S", "OUTPUT"],
+                                        text=True, stderr=subprocess.DEVNULL).splitlines()
+        actual = [rule for rule in rules if rule.startswith("-A OUTPUT ")]
+        require(actual[:len(expected)] == expected, "RECOVERY_TARGET_EGRESS_RULES_MISMATCH")
     mount = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE,OPTIONS",
                                      "--mountpoint", str(root)], text=True).strip().split()
     require(len(mount) == 2 and mount[0] == "tmpfs"
@@ -38,10 +69,9 @@ def main():
     require(len(Path("/proc/swaps").read_text().splitlines()) == 1,
             "RECOVERY_HOST_SWAP_ACTIVE_OR_UNKNOWN")
     require(resource.getrlimit(resource.RLIMIT_CORE)[0] == 0, "RECOVERY_CORE_DUMP_ENABLED")
-    require((root / "data" / "PG_VERSION").read_text().strip() == "17",
+    require(restricted("cat", str(target_root / "data" / "PG_VERSION")).strip() == "17",
             "RECOVERY_TARGET_VERSION_INVALID")
-    ctl = subprocess.check_output(["/usr/lib/postgresql/17/bin/pg_controldata",
-                                   str(root / "data")], text=True)
+    ctl = restricted("/usr/lib/postgresql/17/bin/pg_controldata", str(target_root / "data"))
     match = re.search(r"^Database system identifier:\s*(\d+)\s*$", ctl, re.M)
     require(match is not None and match.group(1) == local_id,
             "RECOVERY_LOCAL_SYSTEM_IDENTIFIER_MISMATCH")
@@ -62,13 +92,13 @@ def main():
     ca = decode(os.environ, "G1_RECOVERY_SOURCE_CA_PEM_B64", 65536)
     require(hashlib.sha256(ca).hexdigest() == policy["source_ca_sha256"],
             "RECOVERY_SOURCE_CA_MISMATCH")
-    work = root / "production-work"
+    work = private / "production-work"
     work.mkdir(mode=0o700)
     ca_path = work / "source-ca.pem"
     ca_path.write_bytes(ca)
     ca_path.chmod(0o600)
     clean_env = {"PATH": "/usr/lib/postgresql/17/bin:/usr/bin:/bin",
-                 "HOME": str(root), "LC_ALL": "C", "TMPDIR": str(root),
+                 "HOME": str(private), "LC_ALL": "C", "TMPDIR": str(private),
                  "PGCONNECT_TIMEOUT": "15", "PGAPPNAME": "g1_recovery_rehearsal"}
     source_env = dict(clean_env, PGHOST=policy["source_host"],
                       PGPORT=str(policy["source_port"]), PGUSER=policy["source_user"],
@@ -155,6 +185,7 @@ def main():
         "policy_sha256": digest, "source_sha": policy["sha"],
         "run_id": policy["run_id"], "run_attempt": policy["run_attempt"],
         "source_tls": "verify-full", "source_role_checks": "PASS",
+        "target_os_identity": "DISTINCT_UID", "target_new_ipv4_and_ipv6_egress": "RESTRICTED",
         "source_target_identity": "DISTINCT_LOCAL_ID_VERIFIED_UNDER_SIGNED_PROCEDURE",
         "archive_scope": result["archive_scope"],
         "archive_size_bytes": result["archive_size_bytes"],
