@@ -1,6 +1,6 @@
-# G1-CHG-101: actual target provisioning, not backup/restore authorization.
+# G1-CHG-101: actual target + scoped fixture restore in the same job, not production authorization.
 # Neither job binds production secrets. The protected job is manual only.
-# The existing fullscope production restore and independent ID guard are untouched.
+# The existing production target ID guard is unchanged; no production source is bound here.
 name: G1 Protected Empty Target Provisioning
 on:
   pull_request:
@@ -8,6 +8,9 @@ on:
     paths:
       - '.github/workflows/g1-protected-target-preflight.yml'
       - '.github/workflows/scripts/g1_provision_ephemeral_pg17.sh'
+      - '.github/workflows/scripts/g1_scoped_ephemeral_integration.py'
+      - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
+      - '.github/workflows/scripts/test_fullscope_rehearsal.py'
   workflow_dispatch:
     inputs:
       change_ticket:
@@ -34,7 +37,7 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
-      - name: Verify no-source-access guard and provision real empty target
+      - name: Verify production refusal and same-job scoped synthetic integration
         shell: bash
         run: |
           set -euo pipefail
@@ -46,13 +49,13 @@ jobs:
           fi
           grep -q 'PRODUCTION_CONNECTION_FORBIDDEN_IN_TARGET_PREFLIGHT' <<< "$out"
           test ! -e rejected-target-report.json
-          bash "$script" g1-empty-target-preflight.json
-      - name: Upload successful empty-target metadata only
+          bash "$script" g1-scoped-ephemeral-integration.json synthetic-scoped-restore
+      - name: Upload successful same-job integration metadata only
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: g1-empty-target-preflight
-          path: g1-empty-target-preflight.json
+          name: g1-scoped-ephemeral-integration
+          path: g1-scoped-ephemeral-integration.json
           retention-days: 30
           if-no-files-found: error
 
@@ -82,7 +85,7 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
-      - name: Verify no-source-access guard and provision real empty target
+      - name: Verify production refusal and same-job scoped synthetic integration
         shell: bash
         run: |
           set -euo pipefail
@@ -94,12 +97,12 @@ jobs:
           fi
           grep -q 'PRODUCTION_CONNECTION_FORBIDDEN_IN_TARGET_PREFLIGHT' <<< "$out"
           test ! -e rejected-target-report.json
-          bash "$script" g1-empty-target-preflight.json
-      - name: Upload successful empty-target metadata only
+          bash "$script" g1-scoped-ephemeral-integration.json synthetic-scoped-restore
+      - name: Upload successful same-job integration metadata only
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: g1-empty-target-preflight
-          path: g1-empty-target-preflight.json
+          name: g1-scoped-ephemeral-integration
+          path: g1-scoped-ephemeral-integration.json
           retention-days: 30
           if-no-files-found: error
