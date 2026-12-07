@@ -134,6 +134,11 @@ class RecoveryPolicyTests(unittest.TestCase):
         self.sign()
         self.rejected("RECOVERY_POLICY_SCOPE_NOT_AUTHORIZED")
 
+    def test_managed_schema_in_signed_scope(self):
+        self.policy['schemas'].append('auth')
+        self.sign()
+        self.rejected('RECOVERY_POLICY_MANAGED_SCHEMA_FORBIDDEN')
+
     def test_duplicate_key_signed_json(self):
         raw = json.dumps(self.policy).encode()
         self.sign(raw[:-1] + b', "version": 1}')
