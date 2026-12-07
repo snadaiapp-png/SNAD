@@ -21,19 +21,13 @@ import g1_fullscope_restore_pipeline as pipeline
 from g1_recovery_policy import load_policy, decode, require, PolicyError
 
 
-def main():
-    start = time.monotonic()
-    policy, digest = load_policy()
-    require(len(sys.argv) == 4, "RECOVERY_ARGUMENTS_INVALID")
-    root = Path(sys.argv[1]).resolve()
-    local_id = sys.argv[2]
+def verify_target(root, local_id, account):
     require(root.parent == Path("/tmp") and root.name.startswith("g1-target.")
             and re.fullmatch(r"[0-9]+", local_id), "RECOVERY_TARGET_CONTEXT_INVALID")
     require(root.stat().st_uid == os.getuid() and root.stat().st_mode & 0o777 == 0o711,
             "RECOVERY_TARGET_ROOT_PERMISSION_INVALID")
     private = root / "private"
     target_root = root / "target"
-    account = sys.argv[3]
     require(re.fullmatch(r"g1pg[a-f0-9]{12}", account), "RECOVERY_TARGET_ACCOUNT_INVALID")
     target_uid = pwd.getpwnam(account).pw_uid
     require(target_uid not in (0, os.getuid()) and private.stat().st_uid == os.getuid()
@@ -43,10 +37,13 @@ def main():
     def restricted(*args):
         return subprocess.check_output(["sudo", "-n", "-u", account, "env", "-i",
                                         "PATH=/usr/lib/postgresql/17/bin:/usr/bin:/bin",
-                                        "LC_ALL=C", *args], text=True, stderr=subprocess.DEVNULL)
+                                        "LC_ALL=C", "setpriv", "--no-new-privs", *args], text=True, stderr=subprocess.DEVNULL,
+                                       env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"})
     pid = restricted("head", "-n1", str(target_root / "data" / "postmaster.pid")).strip()
     require(re.fullmatch(r"[1-9][0-9]*", pid) and Path("/proc", pid).stat().st_uid == target_uid,
             "RECOVERY_POSTMASTER_UID_MISMATCH")
+    status = Path("/proc", pid, "status").read_text()
+    require(re.search(r"^NoNewPrivs:\s*1\s*$", status, re.M), "RECOVERY_TARGET_PRIVILEGE_ESCALATION_GUARD_MISSING")
     # Recheck the effective top-of-chain rules immediately before source access.
     for executable, expected in (
         ("iptables", [
@@ -75,6 +72,22 @@ def main():
     match = re.search(r"^Database system identifier:\s*(\d+)\s*$", ctl, re.M)
     require(match is not None and match.group(1) == local_id,
             "RECOVERY_LOCAL_SYSTEM_IDENTIFIER_MISMATCH")
+
+
+def main():
+    if len(sys.argv) == 5 and sys.argv[1] == '--target-preflight':
+        for key in ('G1_RECOVERY_READONLY_DATABASE_URL', 'G1_SOURCE_DATABASE_URL', 'PRODUCTION_DATABASE_URL', 'G1_RECOVERY_POLICY_B64'):
+            require(not os.environ.get(key), 'PRODUCTION_SECRET_FORBIDDEN_IN_PREFLIGHT')
+        verify_target(Path(sys.argv[2]).resolve(), sys.argv[3], sys.argv[4])
+        print('PROTECTED_TARGET_INDEPENDENT_RECHECK=PASS')
+        return
+    start = time.monotonic()
+    policy, digest = load_policy()
+    require(len(sys.argv) == 4, 'RECOVERY_ARGUMENTS_INVALID')
+    root = Path(sys.argv[1]).resolve()
+    local_id, account = sys.argv[2:4]
+    verify_target(root, local_id, account)
+    private = root / 'private'
     raw = os.environ.get("G1_RECOVERY_READONLY_DATABASE_URL", "")
     require(raw and not any(os.environ.get(k) for k in (
         "PRODUCTION_DATABASE_URL", "ISOLATED_RESTORE_DATABASE_URL",
