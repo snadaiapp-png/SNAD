@@ -62,10 +62,12 @@ PLATFORM_EXCLUDED_SCHEMAS = {
 }
 
 SYSTEM_SCHEMAS = {'pg_catalog', 'information_schema', 'pg_toast'}
+REDACT_DB_ERRORS = False
 
 
 def fail(token, detail=''):
-    raise SystemExit(token if not detail else f'{token}: {detail}')
+    # Production diagnostics are token-only; database errors can include data.
+    raise SystemExit(token if not detail or REDACT_DB_ERRORS else f'{token}: {detail}')
 
 
 def run(args, env=None, capture=False, check=True):
@@ -83,7 +85,8 @@ def must(args, token, env=None, capture=False):
                                   'ERROR'))
                  and 'DETAIL' not in l and 'CONTEXT' not in l and 'HINT' not in l][:10]
         for l in shown:
-            print(f'{token}_DETAIL:', l)
+            if not REDACT_DB_ERRORS:
+                print(f'{token}_DETAIL:', l)
         fail(token)
     return r
 
@@ -119,7 +122,8 @@ def sql(conn, query):
         err = r.stderr.decode('utf-8', 'replace').splitlines()
         shown = [l[:200] for l in err if l.startswith('psql:')][-3:]
         for l in shown:
-            print('SQL_ERROR:', l)
+            if not REDACT_DB_ERRORS:
+                print('SQL_ERROR:', l)
         fail('SQL_QUERY_FAILED')
     return r.stdout.decode('utf-8', 'replace').strip()
 
@@ -144,6 +148,32 @@ def connection_guards(mode, src, tgt):
         fail('RESTORE_TARGET_MUST_NOT_BE_PRODUCTION')
     if tgt['url'] == src['url']:
         fail('RESTORE_TARGET_MUST_DIFFER_FROM_SOURCE')
+
+
+def scoped_dump_args(src, archive):
+    """Require explicit scope approval BEFORE copying data to an archive."""
+    raw = os.environ.get('G1_APPROVED_DUMP_SCHEMAS', '')
+    names = raw.split(',') if raw else []
+    if (not names or 'public' not in names or len(set(names)) != len(names)
+            or any(not re.fullmatch(r'[a-z_][a-z0-9_]*', n)
+                   or n.startswith('pg_') or n in PLATFORM_EXCLUDED_SCHEMAS
+                   or n in SYSTEM_SCHEMAS for n in names)):
+        fail('DUMP_SCOPE_APPROVAL_MISSING_OR_INVALID')
+    excluded = "','".join(sorted(PLATFORM_EXCLUDED_SCHEMAS | SYSTEM_SCHEMAS))
+    actual = set(sql(src, "SELECT nspname FROM pg_namespace "
+                     f"WHERE nspname NOT IN ('{excluded}') "
+                     "AND nspname !~ '^pg_' ORDER BY 1").splitlines())
+    if actual != set(names):
+        fail('DUMP_SCOPE_CATALOG_MISMATCH')
+    # Large objects are database-wide rather than schema-owned. Do not
+    # silently omit them from an asserted application-scope recovery.
+    if sql(src, 'SELECT count(*) FROM pg_largeobject_metadata') != '0':
+        fail('DUMP_SCOPE_LARGE_OBJECTS_REQUIRE_REVIEW')
+    args = ['pg_dump', '-Fc', '--strict-names', '--no-large-objects']
+    args += [f'--schema={n}' for n in sorted(names)]
+    args += ['-f', archive]
+    return args, {'selection': 'explicit_schema_allowlist_at_dump',
+                  'schema_count': len(names), 'large_objects': 'none_at_preflight'}
 
 
 def assert_target_empty(tgt):
@@ -324,6 +354,8 @@ def build_roles_manifest(src, workdir, manifest_override):
                     "JOIN pg_roles m ON m.oid=am.member JOIN pg_roles g ON g.oid=am.roleid "
                     "WHERE m.rolname NOT LIKE 'pg\\_%' AND g.rolname NOT LIKE 'pg\\_%' ORDER BY 1,2"],
                    env=src['env'], capture=True, check=False)
+    if memb_raw.returncode != 0:
+        fail('ROLE_MEMBERSHIP_CATALOG_READ_FAILED')
     if memb_raw.returncode == 0:
         for line in memb_raw.stdout.decode('utf-8', 'replace').splitlines():
             if '|' in line:
@@ -375,7 +407,8 @@ def apply_roles_manifest(tgt, manifest_sql, workdir):
         shown = [l[:200] for l in err.splitlines()
                  if 'ERROR' in l and 'DETAIL' not in l and 'CONTEXT' not in l][:10]
         for l in shown:
-            print('ROLES_APPLY_ERROR:', l)
+            if not REDACT_DB_ERRORS:
+                print('ROLES_APPLY_ERROR:', l)
         fail('ROLES_APPLY_FAILED')
     created = int(sql(tgt, 'SELECT count(*) FROM pg_roles'))
     return {'applied': 'ok', 'roles_skipped_existing': skipped,
@@ -522,7 +555,8 @@ def restore(tgt, archive, toc_path, ext_allowlist):
                                        'pg_restore: error: HINT'))][:10]
         print('RESTORE_ERROR_SUMMARY (object names only; data values suppressed):')
         for l in shown:
-            print(l)
+            if not REDACT_DB_ERRORS:
+                print(l)
         fail('RESTORE_FAILED')
 
 
@@ -689,7 +723,9 @@ def teardown(workdir):
 
 # ---------------------------------------------------------------- main
 def main():
+    global REDACT_DB_ERRORS
     ap = argparse.ArgumentParser()
+    ap.add_argument('--scoped-dump', action='store_true', help='exercise protected dump scope in synthetic integration')
     ap.add_argument('--mode', choices=['synthetic', 'fullscope'], required=True)
     ap.add_argument('--workdir', required=True)
     ap.add_argument('--evidence', required=True)
@@ -697,6 +733,7 @@ def main():
     ap.add_argument('--roles-manifest-ref', default='')
     ap.add_argument('--extensions-allowlist', default='btree_gist,pgcrypto')
     args = ap.parse_args()
+    REDACT_DB_ERRORS = args.mode == 'fullscope'
 
     src_raw = os.environ.get('G1_SOURCE_DATABASE_URL', '')
     tgt_raw = os.environ.get('G1_TARGET_DATABASE_URL', '')
@@ -731,10 +768,15 @@ def main():
 
     # ---- production read-only backup ----
     archive = os.path.join(workdir, 'production.dump')
-    must(['pg_dump', '-Fc', '-f', archive], 'BACKUP_FAILED', env=src['env'], capture=False)
+    scoped = args.mode == 'fullscope' or args.scoped_dump
+    dump_args, scope_info = (scoped_dump_args(src, archive) if scoped else
+                             (['pg_dump', '-Fc', '-f', archive],
+                              {'selection': 'legacy_synthetic_only'}))
+    must(dump_args, 'BACKUP_FAILED', env=src['env'], capture=False)
     if os.path.getsize(archive) == 0:
         fail('EMPTY_BACKUP')
-    sha = hashlib.sha256(open(archive, 'rb').read()).hexdigest()
+    with open(archive, 'rb') as stream:
+        sha = hashlib.file_digest(stream, 'sha256').hexdigest()
     backup_utc = datetime.now(timezone.utc).isoformat(timespec='seconds')
     t_backup_end = time.time()
 
@@ -756,6 +798,8 @@ def main():
     # ---- TOC + restore ----
     toc_text = parse_toc(archive)
     kept, dropped = classify_toc(toc_text, kept_schemas, target_roles, ext_allowlist)
+    if scoped and dropped['platform_schema_object']:
+        fail('DUMP_SCOPE_UNEXPECTED_PLATFORM_OBJECT')
     toc_path = write_toc(kept, workdir)
     t_restore_start = time.time()
     restore(tgt, archive, toc_path, ext_allowlist)
@@ -779,6 +823,7 @@ def main():
         'mode': args.mode,
         'source_flyway': head,
         'target_cluster_independence': target_isolation,
+        'archive_scope': scope_info,
         'archive_sha256': sha,
         'archive_size_bytes': os.path.getsize(archive),
         'backup_utc': backup_utc,
