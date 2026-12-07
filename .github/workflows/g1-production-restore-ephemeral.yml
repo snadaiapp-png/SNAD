@@ -1,0 +1,114 @@
+# G1-CHG-101 candidate. NEVER dispatch before independent authorization,
+# approved runner custody, source integrity review and protected environment approval.
+# PR tests do not bind any production secret. Existing external target path remains separate.
+name: G1 Authorized Ephemeral Restore
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/g1-production-restore-ephemeral.yml'
+      - '.github/workflows/scripts/g1_recovery_policy.py'
+      - '.github/workflows/scripts/test_g1_recovery_policy.py'
+      - '.github/workflows/scripts/g1_authorized_ephemeral_restore.py'
+      - '.github/workflows/scripts/g1_provision_ephemeral_pg17.sh'
+      - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
+  workflow_dispatch:
+    inputs:
+      change_ticket:
+        description: 'Exact independently approved recovery change record'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: g1-authorized-ephemeral-restore
+  cancel-in-progress: false
+jobs:
+  authorization-contract:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check syntax and verify signed-policy positive and negative cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd .github/workflows/scripts
+          bash -n g1_provision_ephemeral_pg17.sh
+          python3 -m py_compile g1_recovery_policy.py g1_authorized_ephemeral_restore.py g1_fullscope_restore_pipeline.py
+          python3 test_g1_recovery_policy.py
+      - name: Reject production mode from unapproved PR context
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The policy guard must execute before a production target is provisioned.
+          if output="$(python3 .github/workflows/scripts/g1_recovery_policy.py 2>&1)"; then
+            echo "::error::UNAPPROVED_RECOVERY_CONTEXT_ACCEPTED"
+            exit 1
+          fi
+          grep -q 'RECOVERY_POLICY_AUTHORIZATION_BLOCKED' <<< "$output"
+  protected-rehearsal:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.change_ticket == 'G1-CHG-101'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: Production
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require independent run-bound authorization before provisioning
+        shell: bash
+        env:
+          CHANGE_TICKET: ${{ inputs.change_ticket }}
+          G1_RECOVERY_POLICY_B64: ${{ secrets.G1_RECOVERY_POLICY_B64 }}
+          G1_RECOVERY_POLICY_SIGNATURE_B64: ${{ secrets.G1_RECOVERY_POLICY_SIGNATURE_B64 }}
+          G1_RECOVERY_SIGNER_PUBLIC_KEY_B64: ${{ secrets.G1_RECOVERY_SIGNER_PUBLIC_KEY_B64 }}
+          G1_RECOVERY_SIGNER_KEY_SHA256: ${{ vars.G1_RECOVERY_SIGNER_KEY_SHA256 }}
+        run: |
+          set -euo pipefail
+          python3 .github/workflows/scripts/g1_recovery_policy.py >/dev/null
+          echo "RECOVERY_SIGNED_POLICY_VERIFIED"
+      - name: Install PostgreSQL 17 before binding source credential
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl --retry 3 --retry-all-errors -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
+      - name: Authorized same-job limited production-derived rehearsal
+        shell: bash
+        env:
+          CHANGE_TICKET: ${{ inputs.change_ticket }}
+          G1_RECOVERY_POLICY_B64: ${{ secrets.G1_RECOVERY_POLICY_B64 }}
+          G1_RECOVERY_POLICY_SIGNATURE_B64: ${{ secrets.G1_RECOVERY_POLICY_SIGNATURE_B64 }}
+          G1_RECOVERY_SIGNER_PUBLIC_KEY_B64: ${{ secrets.G1_RECOVERY_SIGNER_PUBLIC_KEY_B64 }}
+          G1_RECOVERY_SIGNER_KEY_SHA256: ${{ vars.G1_RECOVERY_SIGNER_KEY_SHA256 }}
+          G1_RECOVERY_READONLY_DATABASE_URL: ${{ secrets.G1_RECOVERY_READONLY_DATABASE_URL }}
+          G1_RECOVERY_SOURCE_CA_PEM_B64: ${{ secrets.G1_RECOVERY_SOURCE_CA_PEM_B64 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          export PATH="/usr/lib/postgresql/17/bin:$PATH"
+          bash .github/workflows/scripts/g1_provision_ephemeral_pg17.sh g1-authorized-recovery-metadata.json authorized-production-rehearsal
+      - name: Upload only post-teardown whitelisted metadata
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-authorized-recovery-metadata
+          path: g1-authorized-recovery-metadata.json
+          retention-days: 30
+          if-no-files-found: error
+      - name: Explicit hold state (not a release or security certification)
+        if: always()
+        run: |
+          echo "G1=HOLD"
+          echo "PRODUCTION=NO-GO"
+          echo "PAYMENTS=OFF"
+          echo "SECURITY_CERTIFICATE=NOT_ISSUED"
