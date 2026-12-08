@@ -378,6 +378,13 @@ def main():
         r = run_pipeline('fullscope', prod_like, prod_like, os.path.join(tmp, 'w3'), os.path.join(tmp, 'e3.json'))
         expect_token('T3_target_must_not_be_production', r, 'RESTORE_TARGET_MUST_NOT_BE_PRODUCTION')
 
+        # Valid-looking legacy identities must fail before connecting.
+        legacy_source = local_url('syn_source').replace('127.0.0.1', 'tkbrvupemreqabwzdpyq.invalid')
+        legacy_target = local_url('syn_target')
+        r = run_pipeline('fullscope', legacy_source, legacy_target,
+                         os.path.join(tmp, 'w18'), os.path.join(tmp, 'e18.json'))
+        expect_token('T18_legacy_external_route_suspended', r, 'LEGACY_EXTERNAL_RECOVERY_SUSPENDED')
+
         print('T4: flyway mismatch -> FLYWAY_HEAD_MISMATCH')
         sql('DROP DATABASE IF EXISTS syn_target')
         sql('CREATE DATABASE syn_target')
