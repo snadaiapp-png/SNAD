@@ -10,6 +10,7 @@ on:
       - '.github/workflows/scripts/g1_provision_ephemeral_pg17.sh'
       - '.github/workflows/scripts/g1_scoped_ephemeral_integration.py'
       - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
+      - '.github/workflows/scripts/g1_snapshot_integrity.py'
       - '.github/workflows/scripts/test_fullscope_rehearsal.py'
   workflow_dispatch:
     inputs:
@@ -37,7 +38,7 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
-      - name: Verify production refusal and same-job scoped synthetic integration
+      - name: Verify production refusal, concurrent snapshot integrity and same-job scoped restore
         shell: bash
         run: |
           set -euo pipefail
