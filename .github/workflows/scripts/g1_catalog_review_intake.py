@@ -156,16 +156,27 @@ def check_session(conn, request, require_tls=True):
             selection+") AND has_schema_privilege(oid,'CREATE')") == "0",
             "CATALOG_INTAKE_SCHEMA_CREATE_PRIVILEGE")
     # Enforce dedicated metadata-only principal in approved application schemas.
+    # PostgreSQL may evaluate a WHERE predicate before relkind/scope filters.
+    # 42809 was reproduced on pg_toast_17045 in the synthetic PG17 fixture.
+    # Materialize the exact OID sets before invoking type-specific ACL checks;
+    # do not swallow wrong-object errors or weaken the zero-privilege rule.
     require(integrity.query(conn, """
-        SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-        WHERE n.nspname IN (""" + selection + """) AND c.relkind IN ('r','p','v','m','f')
-        AND (has_table_privilege(c.oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
-             OR has_any_column_privilege(c.oid,'SELECT,INSERT,UPDATE,REFERENCES'))
+        WITH scoped_tables AS MATERIALIZED (
+            SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname IN (""" + selection + """) AND c.relkind IN ('r','p','v','m','f')
+        )
+        SELECT count(*) FROM scoped_tables
+        WHERE has_table_privilege(oid,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN')
+           OR has_any_column_privilege(oid,'SELECT,INSERT,UPDATE,REFERENCES')
     """) == "0", "CATALOG_INTAKE_APPLICATION_TABLE_PRIVILEGE")
-    require(integrity.query(conn,"SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
-            "WHERE n.nspname IN ("+selection+") AND c.relkind='S' AND "
-            "has_sequence_privilege(c.oid,'SELECT,USAGE,UPDATE')") == "0",
-            "CATALOG_INTAKE_APPLICATION_SEQUENCE_PRIVILEGE")
+    require(integrity.query(conn, """
+        WITH scoped_sequences AS MATERIALIZED (
+            SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname IN (""" + selection + """) AND c.relkind='S'
+        )
+        SELECT count(*) FROM scoped_sequences
+        WHERE has_sequence_privilege(oid,'SELECT,USAGE,UPDATE')
+    """) == "0", "CATALOG_INTAKE_APPLICATION_SEQUENCE_PRIVILEGE")
 
 
 def collect(conn, request, require_tls=True, enforce_window=True):
