@@ -42,6 +42,7 @@
 import argparse
 import contextlib
 import g1_snapshot_integrity as integrity
+import g1_executable_catalog as executable_catalog
 import hashlib
 import json
 import os
@@ -332,49 +333,16 @@ def build_roles_manifest(src, workdir, manifest_override):
                 fail('ROLES_MANIFEST_SQL_NOT_ALLOWED')
         return sql_text, {'source': 'committed_manifest_allowlisted'}
 
-    roles_query = (
-                     "SELECT rolname||'|'||rolsuper::int||'|'||rolcreaterole::int||'|'||rolcreatedb::int||'|'||"
-                     "rolreplication::int||'|'||rolbypassrls::int "
-                     "FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1")
-    roles_raw = run(integrity.import_args(src, roles_query) if src.get('snapshot') else
-                    ['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c', roles_query],
-                    env=integrity.env_for(src) if src.get('snapshot') else src['env'], capture=True, check=False)
-    if roles_raw.returncode != 0:
-        fail('ROLES_CATALOG_READ_FAILED')
-    stmts, role_names = [], []
-    for line in roles_raw.stdout.decode('utf-8', 'replace').splitlines():
-        if not line.strip() or '|' not in line:
-            continue
-        name = line.split('|', 1)[0]
-        if not name or '"' in name or '\n' in name:
-            fail('UNSUPPORTED_ROLE_IDENTIFIER')
-        stmts.append(f'CREATE ROLE "{name}" NOLOGIN;')
-        role_names.append(name)
-    # Memberships: one concatenated output column, hence ORDER BY 1.
-    # Never silently continue when reading the role graph fails.
-    membership_query = (
-                    "SELECT DISTINCT m.rolname||'|'||g.rolname FROM pg_auth_members am "
-                    "JOIN pg_roles m ON m.oid=am.member JOIN pg_roles g ON g.oid=am.roleid "
-                    "WHERE m.rolname NOT LIKE 'pg\\_%' AND g.rolname NOT LIKE 'pg\\_%' ORDER BY 1")
-    memb_raw = run(integrity.import_args(src, membership_query) if src.get('snapshot') else
-                   ['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c', membership_query],
-                   env=integrity.env_for(src) if src.get('snapshot') else src['env'], capture=True, check=False)
-    if memb_raw.returncode != 0:
-        if not REDACT_DB_ERRORS:
-            # This path runs on generated synthetic fixtures; production is token-only.
-            for line in memb_raw.stderr.decode('utf-8', 'replace').splitlines():
-                if line.startswith('ERROR:'):
-                    print('ROLE_MEMBERSHIP_QUERY_ERROR:', line[:200])
-        fail('ROLE_MEMBERSHIP_CATALOG_READ_FAILED')
-    for line in memb_raw.stdout.decode('utf-8', 'replace').splitlines():
-        if not line.strip():
-            continue
-        if line.count('|') != 1:
-            fail('UNSUPPORTED_ROLE_IDENTIFIER')
-        member, granted = line.split('|', 1)
-        if not member or not granted or '"' in member or '"' in granted:
-            fail('UNSUPPORTED_ROLE_IDENTIFIER')
-        stmts.append(f'GRANT "{granted}" TO "{member}";')
+    catalog = executable_catalog.role_catalog(src)
+    role_names = sorted(r["name"] for r in catalog["roles"])
+    if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", n) for n in role_names):
+        fail('UNSUPPORTED_ROLE_IDENTIFIER')
+    stmts = [f'CREATE ROLE "{name}" NOLOGIN;' for name in role_names]
+    # Preserve effective PG17 grant-level options; source grantor provenance
+    # is signed separately, not recreated. Built-in role edges are omitted.
+    for (member, granted), options in sorted(executable_catalog.effective_memberships(catalog,set(role_names)).items()):
+        admin, inherit, set_role = ('TRUE' if v else 'FALSE' for v in options)
+        stmts.append(f'GRANT "{granted}" TO "{member}" WITH ADMIN {admin}, INHERIT {inherit}, SET {set_role};')
     if not role_names:
         fail('ROLES_MANIFEST_UNAVAILABLE', 'source catalog returned no roles')
     text = '-- G1-CHG-101 sanitized roles manifest (NOLOGIN, no password material)\n' + '\n'.join(stmts) + '\n'
@@ -779,6 +747,8 @@ def main(argv=None, authorized_local=None):
     scoped = args.mode == 'fullscope' or args.scoped_dump
     snapshot_meta = None
     source_integrity = None
+    source_exec = source_roles = None
+    signed_review = None
     salt = integrity.fresh_salt() if scoped else None
     source_context = integrity.exported(src) if scoped else contextlib.nullcontext((src, None))
     # All scoped source reads and pg_dump share the live exported transaction.
@@ -795,6 +765,12 @@ def main(argv=None, authorized_local=None):
                                   {'selection': 'legacy_synthetic_only'}))
         if scoped:
             schemas = os.environ['G1_APPROVED_DUMP_SCHEMAS'].split(',')
+            # Definitions, ACLs and role graph must match the independently
+            # reviewed digests BEFORE serializing any application rows.
+            source_exec = executable_catalog.executable(source_read, schemas)
+            source_roles = executable_catalog.role_catalog(source_read)
+            if authorized_local is not None:
+                signed_review = executable_catalog.review(source_exec, source_roles, authorized_local)
             source_integrity = integrity.collect(source_read, schemas, salt)
             dump_args += ['--snapshot=' + source_read['snapshot']]
         t_dump_start = time.monotonic()
@@ -819,6 +795,8 @@ def main(argv=None, authorized_local=None):
         _source_role_names_cache.clear()
         _source_role_names_cache.update(
             r for r in sql(source_read, "SELECT rolname FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1").splitlines() if r)
+        if scoped and source_roles != executable_catalog.role_catalog(source_read):
+            fail('RECOVERY_SOURCE_ROLE_CATALOG_CHANGED_DURING_CAPTURE')
         if scoped and source_integrity['sequences'] != integrity.sequence_observations(source_read, source_integrity['inventory']):
             fail('INTEGRITY_SEQUENCE_CHANGED_DURING_SOURCE_CAPTURE')
     t_catalog_end = time.monotonic()
@@ -895,6 +873,11 @@ def main(argv=None, authorized_local=None):
         with integrity.exported(tgt) as (target_read, _):
             restored_integrity = integrity.collect(target_read, schemas, salt)
             evidence['row_integrity'] = integrity.compare(source_integrity, restored_integrity)
+            evidence['executable_catalog'] = executable_catalog.verify(
+                source_exec, source_roles, executable_catalog.executable(target_read, schemas),
+                executable_catalog.role_catalog(target_read))
+            if signed_review is not None:
+                evidence['signed_catalog_review'] = signed_review
     deltas = verify(tgt, cat, evidence)
     evidence['count_estimate_deltas_sample'] = deltas[:20]
     t_verify_end = time.monotonic()
