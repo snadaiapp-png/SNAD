@@ -240,6 +240,23 @@ def assert_isolated_target_cluster(src, tgt):
     return 'DISTINCT_AND_APPROVED'
 
 # ---------------------------------------------------------------- source catalog capture (metadata only)
+def _relation_acl_rows(conn, excluded):
+    # JSON tuple serialization preserves names containing separators. Compare
+    # effective default ACLs with explicit ACLs, including grantor and option.
+    scope = (" FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace ")
+    where = f" WHERE c.relkind IN ('r','p','S','v','m','f') AND n.nspname NOT IN ('{excluded}')"
+    select = ("SELECT json_build_array(n.nspname,c.relname,")
+    rest = (",CASE WHEN a.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END,"
+            "pg_get_userbyid(a.grantor),a.privilege_type,a.is_grantable)::text")
+    rel = (select + "NULL::text" + rest + scope +
+           "CROSS JOIN LATERAL aclexplode(coalesce(c.relacl,acldefault("
+           "CASE WHEN c.relkind='S' THEN 's'::\"char\" ELSE 'r'::\"char\" END,c.relowner))) a" + where)
+    col = (select + "att.attname" + rest + scope +
+           "JOIN pg_attribute att ON att.attrelid=c.oid AND att.attnum>0 AND NOT att.attisdropped "
+           "CROSS JOIN LATERAL aclexplode(att.attacl) a" + where)
+    return _catalog_json_rows(conn, rel + " UNION ALL " + col + " ORDER BY 1")
+
+
 def capture_source_catalog(src, workdir):
     excl = "','".join(sorted(PLATFORM_EXCLUDED_SCHEMAS | SYSTEM_SCHEMAS))
 
@@ -254,28 +271,7 @@ def capture_source_catalog(src, workdir):
         name, sec, force, npol = line.split('|')
         rls[name] = {'rowsecurity': sec == '1', 'forcerowsecurity': force == '1', 'policies': int(npol)}
 
-    # Grants: (schema.object) -> set of grantee:privilege (metadata only).
-    # relacl NULL (no grants) yields zero aclexplode rows (strict SRF).
-    # Grants TO THE OWNER ITSELF are intrinsic owner privileges and are
-    # normalized away (pg_dump round-trips default-owner ACLs as no-op), so
-    # parity compares only grants to other roles.
-    grants_q = ("SELECT n.nspname||'.'||c.relname, coalesce(r.rolname,'PUBLIC'), a.privilege_type, "
-                "pg_get_userbyid(c.relowner) "
-                "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
-                "CROSS JOIN aclexplode(c.relacl) a "
-                "LEFT JOIN pg_roles r ON r.oid=a.grantee "
-                f"WHERE c.relkind IN ('r','p','S','v','m') AND n.nspname NOT IN ('{excl}')")
-    grants = {}
-    for line in sql(src, grants_q).splitlines():
-        if not line.strip():
-            continue
-        try:
-            obj, grantee, priv, owner = line.split('|', 3)
-        except ValueError:
-            continue
-        if grantee == owner:
-            continue
-        grants.setdefault(obj, set()).add(f'{grantee}:{priv}')
+    grants = _relation_acl_rows(src, excl)
 
     counts_q = ("SELECT n.nspname||'.'||c.relname||'|'||greatest(c.reltuples::bigint,0) "
                 "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
@@ -301,7 +297,7 @@ def capture_source_catalog(src, workdir):
         schemas[name] = own
 
     cat = {'rls': rls, 'policies': policies, 'default_acl': default_acl,
-           'grants': {k: sorted(v) for k, v in grants.items()},
+           'grants': grants,
            'counts': counts, 'owners': owners, 'schemas': schemas}
     path = os.path.join(workdir, 'source_catalog.json')
     with open(path, 'w') as f:
@@ -633,31 +629,12 @@ def verify(tgt, cat, evidence, count_tolerance=0.10):
                               'policy_definitions_compared': len(cat['policies']),
                               'result': 'EXACT'}
 
-    # Grants parity (tuple sets per relation; fail-closed). Owner-self grants
-    # are intrinsic and normalized away on both sides.
-    grants_q = ("SELECT n.nspname||'.'||c.relname, coalesce(r.rolname,'PUBLIC'), a.privilege_type, "
-                "pg_get_userbyid(c.relowner) "
-                "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
-                "CROSS JOIN aclexplode(c.relacl) a "
-                "LEFT JOIN pg_roles r ON r.oid=a.grantee "
-                f"WHERE c.relkind IN ('r','p','S','v','m') AND n.nspname NOT IN ('{excl_list}')")
-    restored_grants = {}
-    for line in sql(tgt, grants_q).splitlines():
-        if not line.strip():
-            continue
-        try:
-            obj, grantee, priv, owner = line.split('|', 3)
-        except ValueError:
-            continue
-        if grantee == owner:
-            continue
-        restored_grants.setdefault(obj, set()).add(f'{grantee}:{priv}')
-    g_diff = [k for k in set(cat['grants']) | set(restored_grants)
-              if restored_grants.get(k, set()) != set(cat['grants'].get(k, []))]
-    if g_diff:
-        print('GRANTS_PARITY_MISMATCH (relation names only):', ', '.join(sorted(g_diff)[:20]))
-        fail('GRANTS_PARITY_MISMATCH', f'{len(g_diff)} relations differ')
-    evidence['grants_parity'] = {'relations_compared': len(set(cat['grants']) | set(restored_grants)), 'result': 'EXACT'}
+    # Include grantor, grant option, owner-effective defaults and column ACL.
+    restored_grants = _relation_acl_rows(tgt, excl_list)
+    if set(cat['grants']) != set(restored_grants):
+        fail('GRANTS_PARITY_MISMATCH')
+    evidence['grants_parity'] = {'entries_compared': len(restored_grants), 'result': 'EXACT',
+                                 'includes_column_acl_grantor_grant_option': True}
 
     restored_default_acl = _default_acl_rows(tgt, excl_list)
     default_acl_diff = set(cat['default_acl']) ^ set(restored_default_acl)
@@ -674,7 +651,8 @@ def verify(tgt, cat, evidence, count_tolerance=0.10):
     for line in sql(tgt, owners_q).splitlines():
         obj, own = line.rsplit('|', 1)
         restored_owners[obj] = own
-    o_diff = [k for k in cat['owners'] if restored_owners.get(k) != cat['owners'][k]]
+    o_diff = [k for k in set(cat['owners']) | set(restored_owners)
+              if restored_owners.get(k) != cat['owners'].get(k)]
     evidence['ownership_parity'] = {
         'objects_compared': len(cat['owners']),
         'mismatches': len(o_diff),
