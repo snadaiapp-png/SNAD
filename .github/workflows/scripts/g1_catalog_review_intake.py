@@ -13,6 +13,7 @@ import json
 import os
 import re
 import resource
+import signal
 import stat
 import subprocess
 import sys
@@ -36,7 +37,7 @@ CLEAN = {"PATH": "/usr/lib/postgresql/17/bin:/usr/bin:/bin", "LC_ALL": "C"}
 FIELDS = {"version", "purpose", "repository", "sha", "change_ticket",
           "decision_ref", "not_before", "expires", "source_host", "source_port",
           "source_database", "source_user", "source_system_id", "source_ca_sha256",
-          "schemas"}
+          "schemas", "data_custody"}
 
 
 def require(ok, token):
@@ -100,6 +101,7 @@ def permit(raw, sig, key, pin, checkout_sha, now=None):
             and type(r["version"]) is int and r["version"] == 1
             and r["purpose"] == PURPOSE and r["repository"] == REPO
             and r["change_ticket"] == "G1-CHG-101"
+            and r["data_custody"] == "APPROVED_ENCRYPTED_LOCAL_REVIEW_STORAGE"
             and isinstance(r["sha"], str) and SHA.fullmatch(r["sha"])
             and r["sha"] == checkout_sha
             and isinstance(r["decision_ref"], str) and REF.fullmatch(r["decision_ref"]),
@@ -194,6 +196,7 @@ def collect(conn, request, require_tls=True, enforce_window=True):
                "source_system_id": request["source_system_id"],
                "source_host": request["source_host"], "source_port": request["source_port"],
                "source_database": request["source_database"], "source_ca_sha256":request["source_ca_sha256"],
+               "metadata_reader":request["source_user"],
                "first_snapshot":first, "second_snapshot":values[1][2],
                "observed_catalogs_equal":True, "continuous_quiescence_proven":False,
                "semantic_safety_certified":False, "independent_review_complete":False,
@@ -278,7 +281,21 @@ def main():
                      PGSSLMODE="verify-full",PGCONNECT_TIMEOUT="10",
                      PGOPTIONS="-c default_transaction_read_only=on -c search_path=pg_catalog",
                      PGAPPNAME="g1_catalog_metadata_intake")
-            bundle=collect({"env":env},r)
+            # Wall-clock stop at permit expiry (or 15-minute local ceiling).
+            # An interrupted subprocess is killed by subprocess.run/exported.
+            window(r,datetime.now(timezone.utc))
+            seconds=min(900,(utc(r["expires"])-datetime.now(timezone.utc)).total_seconds())
+            require(seconds>0,"CATALOG_INTAKE_WINDOW_INVALID")
+            def interrupted(signum,frame):
+                raise SystemExit("CATALOG_INTAKE_DEADLINE_EXCEEDED")
+            old=signal.signal(signal.SIGALRM,interrupted)
+            signal.setitimer(signal.ITIMER_REAL,seconds)
+            try:
+                bundle=collect({"env":env},r)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL,0)
+                signal.signal(signal.SIGALRM,old)
+            window(r,datetime.now(timezone.utc))
         write_private(out/"review-bundle.json",bundle)
         try:
             write_private(out/"summary.json",bundle["summary"])
