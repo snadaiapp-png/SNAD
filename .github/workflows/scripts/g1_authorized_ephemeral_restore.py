@@ -190,6 +190,12 @@ def main():
     require(elapsed <= policy["max_rto_seconds"], "RECOVERY_RTO_LIMIT_EXCEEDED")
     load_policy()  # Reject a rehearsal that ran beyond the approved window.
     require(result["teardown"]["archive_destroyed"] is True, "RECOVERY_ARCHIVE_NOT_REMOVED")
+    row_integrity = result.get("row_integrity", {})
+    require(row_integrity.get("result") == "MATCH"
+            and row_integrity.get("method") == "SALTED_SHA256_SORTED_ROW_MULTISET"
+            and row_integrity.get("row_counts") == "EXACT"
+            and result.get("source_snapshot", {}).get("snapshot_observed_utc"),
+            "RECOVERY_EXACT_LOGICAL_INTEGRITY_NOT_VERIFIED")
     for k in ("rls_parity", "grants_parity", "ownership_parity", "default_acl_parity"):
         require(result[k]["result"] == "EXACT", "RECOVERY_CATALOG_PARITY_FAILED")
     print(json.dumps({
@@ -204,7 +210,9 @@ def main():
         "archive_size_bytes": result["archive_size_bytes"],
         "elapsed_seconds_before_target_teardown": elapsed,
         "rto_limit_seconds": policy["max_rto_seconds"],
-        "row_integrity": "ESTIMATED_NOT_EXACT", "rpo": "NOT_CERTIFIED",
+        "row_integrity": row_integrity,
+        "source_snapshot": result["source_snapshot"],
+        "rpo": "SNAPSHOT_OBSERVED_NOT_DURABLE_RPO_CERTIFIED",
         "catalog_parity": "CHECKED_RLS_RELATION_ACL_DEFAULT_ACL_RELATION_OWNERS",
         "durable_backup": False, "secure_erase_certified": False,
         "production_write_authorized": False, "g1_certified": False,
