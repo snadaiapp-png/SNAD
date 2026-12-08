@@ -43,7 +43,15 @@ def verify_target(root, local_id, account):
     require(re.fullmatch(r"[1-9][0-9]*", pid) and Path("/proc", pid).stat().st_uid == target_uid,
             "RECOVERY_POSTMASTER_UID_MISMATCH")
     status = Path("/proc", pid, "status").read_text()
-    require(re.search(r"^NoNewPrivs:\s*1\s*$", status, re.M), "RECOVERY_TARGET_PRIVILEGE_ESCALATION_GUARD_MISSING")
+    require(re.search(r"^NoNewPrivs:\s*1\s*$", status, re.M)
+            and re.search(r"^Seccomp:\s*2\s*$", status, re.M),
+            "RECOVERY_TARGET_EXECUTION_RESTRICTIONS_MISSING")
+    # Kernel filter mode alone does not prove the expected policy. The live
+    # backend probe checks the specific filesystem and socket denials.
+    subprocess.run([sys.executable, str(Path(__file__).with_name("g1_sandbox_probe.py")),
+                    str(root), account], check=True, timeout=40,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
     # Recheck the effective top-of-chain rules immediately before source access.
     for executable, expected in (
         ("iptables", [
@@ -133,6 +141,8 @@ def main():
     pipeline.REDACT_DB_ERRORS = True
     pipeline.connection_guards("fullscope", src, tgt)
     pipeline.assert_target_empty(tgt)
+    require(pipeline.sql(tgt, "SHOW unix_socket_directories") == "",
+            "RECOVERY_TARGET_UNIX_LISTENER_NOT_DISABLED")
     require(pipeline.sql(tgt, "SELECT system_identifier::text FROM pg_control_system()") == local_id,
             "RECOVERY_TARGET_ID_MISMATCH")
     require(pipeline.sql(src, "SELECT system_identifier::text FROM pg_control_system()") ==
@@ -185,7 +195,9 @@ def main():
                                         "source_system_id": policy["source_system_id"],
                                         "local_system_id": local_id,
                                         "max_archive_bytes": policy["max_archive_bytes"],
-                                        "max_snapshot_age_seconds": policy["max_snapshot_age_seconds"]})
+                                        "max_snapshot_age_seconds": policy["max_snapshot_age_seconds"],
+                                        "executable_catalog_sha256": policy["executable_catalog_sha256"],
+                                        "role_catalog_sha256": policy["role_catalog_sha256"]})
     result = json.loads(evidence.read_text())
     elapsed = time.monotonic() - start
     require(elapsed <= policy["max_rehearsal_seconds"], "RECOVERY_REHEARSAL_DEADLINE_EXCEEDED")
@@ -202,6 +214,13 @@ def main():
             and row_integrity.get("row_counts") == "EXACT"
             and result.get("source_snapshot", {}).get("snapshot_observed_utc"),
             "RECOVERY_EXACT_LOGICAL_INTEGRITY_NOT_VERIFIED")
+    executable = result.get("executable_catalog", {})
+    review = result.get("signed_catalog_review", {})
+    require(review.get("source_catalog_bound_to_signed_review") is True
+            and executable.get("routine_trigger_schema_acl_extension_parity") == "EXACT"
+            and executable.get("application_membership_options") == "MATCH_NORMALIZED_GRANTOR"
+            and executable.get("target_application_roles") == "NOLOGIN_NO_ELEVATED_ATTRIBUTES",
+            "RECOVERY_SIGNED_EXECUTABLE_CATALOG_PARITY_NOT_VERIFIED")
     for k in ("rls_parity", "grants_parity", "ownership_parity", "default_acl_parity"):
         require(result[k]["result"] == "EXACT", "RECOVERY_CATALOG_PARITY_FAILED")
     print(json.dumps({
@@ -220,6 +239,9 @@ def main():
         "snapshot_age_limit_seconds": policy["max_snapshot_age_seconds"],
         "rehearsal_limit_seconds": policy["max_rehearsal_seconds"],
         "row_integrity": row_integrity,
+        "execution_sandbox_live_probe": "PASS",
+        "signed_catalog_review": review,
+        "executable_catalog": executable,
         "source_snapshot": result["source_snapshot"],
         "rpo": "SNAPSHOT_OBSERVED_NOT_DURABLE_RPO_CERTIFIED",
         "catalog_parity": "CHECKED_RLS_RELATION_ACL_DEFAULT_ACL_RELATION_OWNERS",
