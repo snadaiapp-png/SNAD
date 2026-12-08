@@ -17,6 +17,12 @@ pgbin=/usr/lib/postgresql/17/bin
 export PATH="$pgbin:/usr/bin:/bin:/usr/sbin:/sbin"
 stage=MODE_AND_UID
 test "$(id -u)" -ne 0
+# The supervisory process must be running before target creation.
+control="${G1_RECOVERY_METRICS_CONTROL:-}"
+[[ "$control" =~ ^/tmp/g1-metrics-[A-Za-z0-9_]{8}$ ]]
+test -d "$control"
+test "$(stat -c '%a:%u' "$control")" = "700:$(id -u)"
+test ! -e "$control/mount" && test ! -e "$control/ready"
 case "$mode" in
   isolation-preflight)
     for key in PRODUCTION_DATABASE_URL ISOLATED_RESTORE_DATABASE_URL G1_SOURCE_DATABASE_URL G1_TARGET_DATABASE_URL G1_RECOVERY_READONLY_DATABASE_URL G1_RECOVERY_POLICY_B64; do
@@ -51,6 +57,9 @@ v6=0
 target_uid=""
 verified=0
 production_result=""
+fixture_result=""
+provision_start_ns="$(python3 -c 'import time; print(time.monotonic_ns())')"
+cleanup_start_ns=0
 as_pg() {
   env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" LC_ALL=C sudo -n -u "$account" env -i PATH="$pgbin:/usr/bin:/bin" HOME="$target" LC_ALL=C TMPDIR="$target" setpriv --no-new-privs "$@"
 }
@@ -58,6 +67,7 @@ cleanup() {
   local rc=$?
   trap - EXIT ERR
   set +e
+  cleanup_start_ns="$(python3 -c 'import time; print(time.monotonic_ns())')" || rc=1
   if [[ "$created" = 1 ]]; then
     if [[ "$started" = 1 ]] || sudo -n test -f "$target/data/postmaster.pid"; then
       as_pg "$pgbin/pg_ctl" -D "$target/data" -m fast -w -t 30 stop >/dev/null 2>&1 || rc=1
@@ -90,18 +100,24 @@ cleanup() {
     if id "$account" >/dev/null 2>&1; then rc=1; fi
   fi
   if [[ "$rc" = 0 && "$verified" = 1 ]]; then
-    python3 - "$report" "$mode" "$production_result" <<'PY'
-import json, sys
+    python3 - "$report" "$mode" "$production_result" "$fixture_result" "$provision_start_ns" "$cleanup_start_ns" <<'PY'
+import json, sys, time
 mode = sys.argv[2]
 if mode == "isolation-preflight":
     evidence = {"scope":"ISOLATION_PREFLIGHT_NO_PRODUCTION", "result":"PASS_NOT_G1_CERTIFIED",
                 "distinct_os_uid":True, "runner_private_read_rejected":True,
-                "new_target_tcp_connections_rejected":True, "source_access":False}
+                "new_target_tcp_connections_rejected":True, "source_access":False,
+                "synthetic_fixture_recovery":json.loads(sys.argv[4])}
 else:
     evidence = json.loads(sys.argv[3])
     if evidence.get("result") != "PASS_NOT_G1_CERTIFIED":
         raise SystemExit("RECOVERY_EVIDENCE_INVALID")
 evidence["target_shutdown_storage_removal_firewall_account_cleanup_verified"] = True
+now = time.monotonic_ns()
+evidence["cleanup_seconds"] = (now - int(sys.argv[6])) / 1e9
+evidence["provision_and_work_seconds"] = (int(sys.argv[6]) - int(sys.argv[5])) / 1e9
+if min(evidence["cleanup_seconds"], evidence["provision_and_work_seconds"]) < 0:
+    raise SystemExit("RECOVERY_PHASE_CLOCK_INVALID")
 with open(sys.argv[1], "x", encoding="utf-8") as stream:
     json.dump(evidence, stream, indent=2)
 print("PROTECTED_TARGET_ISOLATION_AND_TEARDOWN=PASS_NOT_G1_CERTIFIED")
@@ -123,6 +139,14 @@ for opt in noswap nodev nosuid noexec; do
   case ",$opts," in *,"$opt",*) ;; *) exit 1 ;; esac
 done
 test "$(stat -c '%a:%u:%g' "$root")" = "711:$(id -u):$(id -g)"
+stage=METRICS_MONITOR_HANDSHAKE
+printf '%s\n' "$root" > "$control/mount.tmp"
+mv -- "$control/mount.tmp" "$control/mount"
+for ((i=0;i<100;i++)); do
+  test -f "$control/ready" && break
+  sleep 0.1
+done
+test -f "$control/ready"
 stage=TARGET_OS_ACCOUNT
 mkdir -m 700 "$root/private"
 test ! "$(id "$account" 2>/dev/null || true)"
@@ -206,5 +230,7 @@ if [[ "$mode" = authorized-production-rehearsal ]]; then
   test -n "$production_result"
 else
   PYTHONDONTWRITEBYTECODE=1 python3 "$here/g1_authorized_ephemeral_restore.py" --target-preflight "$root" "$live_id" "$account"
+  fixture_result="$(PYTHONDONTWRITEBYTECODE=1 python3 "$here/g1_metrics_fixture.py" "$root")"
+  test -n "$fixture_result"
 fi
 verified=1
