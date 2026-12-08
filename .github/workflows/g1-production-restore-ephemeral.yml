@@ -14,6 +14,10 @@ on:
       - '.github/workflows/scripts/g1_prepare_no_swap_runner.sh'
       - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
       - '.github/workflows/scripts/g1_snapshot_integrity.py'
+      - '.github/workflows/scripts/g1_recovery_sandbox.c'
+      - '.github/workflows/scripts/g1_sandbox_probe.py'
+      - '.github/workflows/scripts/g1_executable_catalog.py'
+      - '.github/workflows/scripts/test_g1_executable_catalog.py'
       - '.github/workflows/scripts/g1_recovery_metrics.py'
       - '.github/workflows/scripts/g1_metrics_fixture.py'
       - '.github/workflows/scripts/test_g1_recovery_metrics.py'
@@ -53,6 +57,8 @@ jobs:
           python3 -m py_compile g1_recovery_metrics.py g1_metrics_fixture.py g1_recovery_cleanup.py test_g1_recovery_faults.py
           python3 test_g1_recovery_policy.py
           python3 test_g1_recovery_metrics.py
+          python3 -m py_compile g1_executable_catalog.py g1_sandbox_probe.py test_g1_executable_catalog.py
+          python3 test_g1_executable_catalog.py
       - name: Reject production mode from unapproved PR context
         shell: bash
         run: |
@@ -79,7 +85,9 @@ jobs:
           curl --retry 3 --retry-all-errors -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
+          sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17 gcc libseccomp-dev
+          gcc -std=c11 -O2 -Wall -Wextra -Werror .github/workflows/scripts/g1_recovery_sandbox.c -lseccomp -o "$RUNNER_TEMP/g1-recovery-sandbox"
+          sudo install -o root -g root -m 0755 "$RUNNER_TEMP/g1-recovery-sandbox" /usr/local/bin/g1-recovery-sandbox
       - name: Prepare and verify disposable runner with swap disabled (no source credentials)
         shell: bash
         run: bash .github/workflows/scripts/g1_prepare_no_swap_runner.sh
@@ -153,7 +161,9 @@ jobs:
           curl --retry 3 --retry-all-errors -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get -o Acquire::Retries=5 update -qq
-          sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
+          sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17 gcc libseccomp-dev
+          gcc -std=c11 -O2 -Wall -Wextra -Werror .github/workflows/scripts/g1_recovery_sandbox.c -lseccomp -o "$RUNNER_TEMP/g1-recovery-sandbox"
+          sudo install -o root -g root -m 0755 "$RUNNER_TEMP/g1-recovery-sandbox" /usr/local/bin/g1-recovery-sandbox
       - name: Prepare and verify disposable runner with swap disabled (no source credentials)
         shell: bash
         run: bash .github/workflows/scripts/g1_prepare_no_swap_runner.sh
