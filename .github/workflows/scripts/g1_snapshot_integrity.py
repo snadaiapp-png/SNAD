@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import select
 import subprocess
 from datetime import datetime, timezone
 
@@ -19,7 +20,7 @@ PSQL = ["psql", "-X", "-q", "-A", "-t", "-w", "-v", "ON_ERROR_STOP=1"]
 CANONICAL = ("SET LOCAL search_path=pg_catalog; SET LOCAL row_security=off; "
              "SET LOCAL timezone='UTC'; SET LOCAL datestyle='ISO, YMD'; "
              "SET LOCAL intervalstyle='postgres'; SET LOCAL extra_float_digits=3; "
-             "SET LOCAL bytea_output='hex'; SET LOCAL lc_numeric='C'; "
+             "SET LOCAL bytea_output='hex'; SET LOCAL lc_numeric='C'; SET LOCAL lc_monetary='C'; SET LOCAL lc_time='C'; "
              "SET LOCAL statement_timeout='300s'; SET LOCAL lock_timeout='10s';")
 BEGIN = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
 SNAPSHOT_RE = re.compile(r"[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+")
@@ -65,6 +66,7 @@ def exported(conn):
                    "current_setting('server_version_num')::int/10000)::text;\n")
         p.stdin.write(command.encode("ascii"))
         p.stdin.flush()
+        require(bool(select.select([p.stdout], [], [], 45)[0]), 'SNAPSHOT_EXPORT_TIMEOUT')
         line = p.stdout.readline(4096)
         try:
             meta = json.loads(line)
