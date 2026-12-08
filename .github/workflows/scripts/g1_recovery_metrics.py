@@ -80,14 +80,14 @@ class Measurements:
 
     def observe(self, now, available, used=None):
         require(now >= self.last, "RECOVERY_METRICS_CLOCK_INVALID")
+        require(now - self.start <= self.limits["max_rehearsal_seconds"],
+                "RECOVERY_REHEARSAL_DEADLINE_EXCEEDED")
         gap = now - self.last
         require(gap <= MAX_SAMPLE_GAP, "RECOVERY_METRICS_SAMPLE_GAP_EXCEEDED")
         self.max_gap = max(self.max_gap, gap)
         self.last = now
         self.samples += 1
         self.minimum = available if self.minimum is None else min(self.minimum, available)
-        require(now - self.start <= self.limits["max_rehearsal_seconds"],
-                "RECOVERY_REHEARSAL_DEADLINE_EXCEEDED")
         require(available >= self.limits["min_host_available_bytes"],
                 "RECOVERY_HOST_MEMORY_FLOOR_BREACHED")
         if used is not None:
