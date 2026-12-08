@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import g1_fullscope_restore_pipeline as pipeline
 import g1_snapshot_integrity as integrity
+import g1_executable_catalog as catalog
 import test_fullscope_rehearsal as fixture
 
 PG_BIN = "/usr/lib/postgresql/17/bin"
@@ -165,6 +166,12 @@ def main():
                        check=True, capture_output=True)
         started = True
         fixture.build_synthetic_source()
+        fixture.sql("""CREATE FUNCTION public.g1_review_fixture() RETURNS integer
+            LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS 'SELECT 1';
+            REVOKE EXECUTE ON FUNCTION public.g1_review_fixture() FROM PUBLIC;
+            GRANT EXECUTE ON FUNCTION public.g1_review_fixture() TO sanad;
+            GRANT audit_writer TO sanad WITH ADMIN FALSE, INHERIT FALSE, SET FALSE;""",
+            db="syn_source")
         source = fixture.local_url("syn_source") + "?sslmode=disable"
         src = pipeline.parse_db_url(source, "synthetic source", sslmode="disable")
         tgt = pipeline.parse_db_url(target, "synthetic target", sslmode="disable")
@@ -253,6 +260,52 @@ def main():
                                   "WHERE m.rolname='sanad' AND g.rolname='audit_writer'") == "1",
                 "INTEGRATION_ROLE_MEMBERSHIP_NOT_RESTORED")
         print("SCOPED_ROLE_MEMBERSHIP_PARITY=PASS")
+        require(result["executable_catalog"]["routine_trigger_schema_acl_extension_parity"] == "EXACT"
+                and result["executable_catalog"]["application_membership_options"] == "MATCH_NORMALIZED_GRANTOR",
+                "INTEGRATION_EXECUTABLE_CATALOG_MISSING")
+        scope = ["public","audit"]
+        with integrity.exported(src) as (snap, _):
+            src_exec, src_roles = catalog.executable(snap,scope),catalog.role_catalog(snap)
+        approved = {"executable_catalog_sha256":catalog.digest(src_exec),
+                    "role_catalog_sha256":catalog.digest(src_roles)}
+        review = catalog.review(src_exec,src_roles,approved)
+        require(review["security_definer_count"] == 1
+                and review["definer_public_execute"] == 0
+                and review["definer_without_explicit_search_path"] == 0,
+                "INTEGRATION_DEFINER_REVIEW_INCOMPLETE")
+
+        def reject_target(token):
+            try:
+                with integrity.exported(tgt) as (snap, _):
+                    catalog.verify(src_exec,src_roles,catalog.executable(snap,scope),catalog.role_catalog(snap))
+            except SystemExit as exc:
+                require(str(exc) == token, "INTEGRATION_CATALOG_FAILURE_TOKEN_WRONG")
+            else:
+                raise SystemExit("INTEGRATION_CATALOG_MUTATION_ACCEPTED")
+
+        pipeline.sql(tgt, "GRANT EXECUTE ON FUNCTION public.g1_review_fixture() TO PUBLIC")
+        reject_target("RECOVERY_EXECUTABLE_OR_SCHEMA_ACL_PARITY_MISMATCH")
+        pipeline.sql(tgt, "REVOKE EXECUTE ON FUNCTION public.g1_review_fixture() FROM PUBLIC")
+        pipeline.sql(tgt, "ALTER FUNCTION public.g1_review_fixture() RESET search_path")
+        reject_target("RECOVERY_EXECUTABLE_OR_SCHEMA_ACL_PARITY_MISMATCH")
+        pipeline.sql(tgt, "ALTER FUNCTION public.g1_review_fixture() SET search_path=pg_catalog")
+        pipeline.sql(tgt, "GRANT audit_writer TO sanad WITH SET TRUE")
+        reject_target("RECOVERY_ROLE_MEMBERSHIP_OPTION_MISMATCH")
+        pipeline.sql(tgt, "GRANT audit_writer TO sanad WITH SET FALSE")
+        with integrity.exported(tgt) as (snap, _):
+            catalog.verify(src_exec,src_roles,catalog.executable(snap,scope),catalog.role_catalog(snap))
+        pipeline.sql(src, "ALTER FUNCTION public.g1_review_fixture() RESET search_path")
+        try:
+            with integrity.exported(src) as (snap, _):
+                catalog.review(catalog.executable(snap,scope),catalog.role_catalog(snap),approved)
+        except SystemExit as exc:
+            require(str(exc) == "RECOVERY_SIGNED_EXECUTABLE_CATALOG_SHA256_MISMATCH",
+                    "INTEGRATION_SIGNED_CATALOG_FAILURE_TOKEN_WRONG")
+        else:
+            raise SystemExit("INTEGRATION_CHANGED_SOURCE_CATALOG_ACCEPTED")
+        finally:
+            pipeline.sql(src, "ALTER FUNCTION public.g1_review_fixture() SET search_path=pg_catalog")
+        print("SCOPED_REAL_DEFINER_ACL_SEARCH_PATH_MEMBERSHIP_AND_REVIEW_MUTATIONS=PASS")
         require(pipeline.sql(tgt, "SELECT count(*) FROM public.tenants") == "2",
                 "INTEGRATION_RESTORED_ROWS_MISMATCH")
         require(pipeline.sql(tgt, "SELECT count(*) FROM pg_namespace "
