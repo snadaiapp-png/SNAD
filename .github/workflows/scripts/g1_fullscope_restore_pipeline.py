@@ -740,6 +740,11 @@ def main(argv=None, authorized_local=None):
         src = parse_db_url(src_raw, 'source', sslmode=sslmode)
         tgt = parse_db_url(tgt_raw, 'target', sslmode=sslmode)
         connection_guards(args.mode, src, tgt)
+        # The old external-target route lacks the signed lifecycle contract.
+        # Refuse before connecting; only the protected internal launcher may
+        # use fullscope while this route is under independent review.
+        if args.mode == 'fullscope':
+            fail('LEGACY_EXTERNAL_RECOVERY_SUSPENDED')
         target_isolation = ('SYNTHETIC_SAME_CLUSTER_ALLOWED' if args.mode == 'synthetic'
                             else assert_isolated_target_cluster(src, tgt))
     else:
@@ -793,6 +798,11 @@ def main(argv=None, authorized_local=None):
             source_integrity = integrity.collect(source_read, schemas, salt)
             dump_args += ['--snapshot=' + source_read['snapshot']]
         t_dump_start = time.monotonic()
+        if authorized_local is not None:
+            # Enforce the signed archive byte limit while pg_dump writes,
+            # not only after it fills the mount. Linux RLIMIT_FSIZE.
+            cap = str(authorized_local['max_archive_bytes'])
+            dump_args = ['/usr/bin/prlimit', '--fsize=' + cap + ':' + cap, '--'] + dump_args
         must(dump_args, 'BACKUP_FAILED', env=source_read['env'], capture=False)
         t_dump_end = time.monotonic()
         if os.path.getsize(archive) == 0:
