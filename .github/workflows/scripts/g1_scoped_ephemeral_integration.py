@@ -378,6 +378,22 @@ def main():
                 raise SystemExit("INTAKE_COLUMN_READ_PRIVILEGE_ACCEPTED")
             finally:
                 fixture.sql("REVOKE SELECT(name) ON public.tenants FROM g1_metadata_fixture",db="syn_source")
+            # Ensure the corrected type-filtered query still rejects real
+            # sequence rights; fixtures contain tables, indexes and TOAST too.
+            fixture.sql("GRANT USAGE ON SEQUENCE public.system_events_id_seq TO g1_metadata_fixture",db="syn_source")
+            try:
+                intake.collect(metadata_conn,request,require_tls=False,enforce_window=False)
+            except SystemExit as exc:
+                require(str(exc)=="CATALOG_INTAKE_APPLICATION_SEQUENCE_PRIVILEGE","INTAKE_SEQUENCE_DENIAL_WRONG_TOKEN")
+            else:
+                raise SystemExit("INTAKE_SEQUENCE_PRIVILEGE_ACCEPTED")
+            finally:
+                fixture.sql("REVOKE USAGE ON SEQUENCE public.system_events_id_seq FROM g1_metadata_fixture",db="syn_source")
+            restored_bundle=intake.collect(metadata_conn,request,require_tls=False,enforce_window=False)
+            require(restored_bundle["summary"]["executable_catalog_sha256"]==bundle["summary"]["executable_catalog_sha256"]
+                    and restored_bundle["summary"]["role_catalog_sha256"]==bundle["summary"]["role_catalog_sha256"],
+                    "INTAKE_SEQUENCE_REVOKE_RECOVERY_MISMATCH")
+            print("SCOPED_METADATA_SEQUENCE_PRIVILEGE_REJECTED_AND_REVOKE_RECOVERED=PASS")
         finally:
             integrity.query = original_query
             RecoveryPolicyTests.tearDownClass()
