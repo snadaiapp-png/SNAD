@@ -768,6 +768,12 @@ def main(argv=None, authorized_local=None):
             # Definitions, ACLs and role graph must match the independently
             # reviewed digests BEFORE serializing any application rows.
             source_exec = executable_catalog.executable(source_read, schemas)
+            actual_ext = {item[0] for item in source_exec["extensions"]}
+            if not actual_ext <= set(ext_allowlist):
+                fail('RECOVERY_UNAPPROVED_SCOPED_EXTENSION')
+            if any(item[2] != 'public' for item in source_exec["extensions"]):
+                fail('RECOVERY_NONPUBLIC_EXTENSION_REQUIRES_REVIEW')
+            ext_allowlist = sorted(actual_ext)
             source_roles = executable_catalog.role_catalog(source_read)
             if authorized_local is not None:
                 signed_review = executable_catalog.review(source_exec, source_roles, authorized_local)
