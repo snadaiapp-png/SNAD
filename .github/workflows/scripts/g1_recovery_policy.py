@@ -92,10 +92,11 @@ def load_policy(env=None, now=None):
               "source_user", "source_system_id", "source_ca_sha256", "schemas",
               "flyway", "extensions", "tmpfs_mib", "max_source_bytes",
               "max_archive_bytes", "max_rehearsal_seconds", "max_snapshot_age_seconds",
-              "max_tmpfs_used_bytes", "min_host_available_bytes", "limitations_accepted"}
+              "max_tmpfs_used_bytes", "min_host_available_bytes", "executable_catalog_sha256",
+              "role_catalog_sha256", "limitations_accepted"}
     require(type(policy) is dict and set(policy) == fields,
             "RECOVERY_POLICY_FIELDS_INVALID")
-    require(type(policy["version"]) is int and policy["version"] == 3 and policy["purpose"] == "LIMITED_RESTORE_REHEARSAL"
+    require(type(policy["version"]) is int and policy["version"] == 4 and policy["purpose"] == "LIMITED_RESTORE_REHEARSAL"
             and policy["change_ticket"] == "G1-CHG-101"
             and policy["repository"] == env.get("GITHUB_REPOSITORY")
             and isinstance(policy["sha"], str)
@@ -117,7 +118,10 @@ def load_policy(env=None, now=None):
                 "NO_DURABLE_BACKUP", "NO_G1_CERTIFICATION",
                 "LOGICAL_ROW_HASH_PARITY_NOT_PHYSICAL_OR_DURABLE_PROOF", "NO_SECURE_ERASE_ATTESTATION",
                 "NON_MVCC_SEQUENCE_OBSERVATIONS_NOT_QUIESCENCE_PROOF", "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS",
-                "SAMPLED_RESOURCE_LIMITS_NOT_CONTINUOUS_PEAK_PROOF", "REHEARSAL_TIME_NOT_BUSINESS_RTO_OR_DURABLE_RPO"],
+                "SAMPLED_RESOURCE_LIMITS_NOT_CONTINUOUS_PEAK_PROOF", "REHEARSAL_TIME_NOT_BUSINESS_RTO_OR_DURABLE_RPO",
+                "EXECUTION_SANDBOX_NOT_VM_CUSTODY_ATTESTATION",
+                "SIGNED_CATALOG_REVIEW_NOT_SEMANTIC_SAFETY_PROOF",
+                "TARGET_ROLE_ATTRIBUTES_AND_GRANTOR_NORMALIZED"],
             "RECOVERY_POLICY_SCOPE_NOT_AUTHORIZED")
     require(isinstance(policy["source_host"], str)
             and re.fullmatch(r"[a-z0-9.-]{1,253}", policy["source_host"])
@@ -129,6 +133,9 @@ def load_policy(env=None, now=None):
             and isinstance(policy["source_ca_sha256"], str)
             and re.fullmatch(r"[a-f0-9]{64}", policy["source_ca_sha256"]),
             "RECOVERY_POLICY_SOURCE_INVALID")
+    require(all(isinstance(policy[k], str) and re.fullmatch(r"[a-f0-9]{64}", policy[k])
+                for k in ("executable_catalog_sha256", "role_catalog_sha256")),
+            "RECOVERY_POLICY_CATALOG_DIGEST_INVALID")
     for field in ("schemas", "extensions"):
         values = policy[field]
         require(type(values) is list and 0 < len(values) <= 64
