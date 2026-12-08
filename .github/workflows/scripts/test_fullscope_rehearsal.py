@@ -324,6 +324,20 @@ def main():
             finally:
                 sql("REVOKE SELECT ON audit.access_log FROM authenticated", db='syn_target')
 
+            # The old verifier ignored is_grantable and all column ACLs.
+            sql("GRANT SELECT ON public.crm_contacts TO sanad WITH GRANT OPTION", db='syn_target')
+            try:
+                all_ok &= expect_catalog_mismatch('T16_grant_option_escalation_rejected',
+                                                  'GRANTS_PARITY_MISMATCH')
+            finally:
+                sql("REVOKE GRANT OPTION FOR SELECT ON public.crm_contacts FROM sanad", db='syn_target')
+            sql("GRANT SELECT (email) ON public.crm_contacts TO authenticated", db='syn_target')
+            try:
+                all_ok &= expect_catalog_mismatch('T17_column_acl_escalation_rejected',
+                                                  'GRANTS_PARITY_MISMATCH')
+            finally:
+                sql("REVOKE SELECT (email) ON public.crm_contacts FROM authenticated", db='syn_target')
+
             # Changing only future-object grants must fail, even if current
             # table grants match exactly.
             sql("ALTER DEFAULT PRIVILEGES FOR ROLE supabase_admin IN SCHEMA public "
@@ -363,6 +377,13 @@ def main():
         prod_like = local_url('postgres', host='db.tkbrvupemreqabwzdpyq.supabase.co', username='postgres')
         r = run_pipeline('fullscope', prod_like, prod_like, os.path.join(tmp, 'w3'), os.path.join(tmp, 'e3.json'))
         expect_token('T3_target_must_not_be_production', r, 'RESTORE_TARGET_MUST_NOT_BE_PRODUCTION')
+
+        # Valid-looking legacy identities must fail before connecting.
+        legacy_source = local_url('syn_source').replace('127.0.0.1', 'tkbrvupemreqabwzdpyq.invalid')
+        legacy_target = local_url('syn_target')
+        r = run_pipeline('fullscope', legacy_source, legacy_target,
+                         os.path.join(tmp, 'w18'), os.path.join(tmp, 'e18.json'))
+        expect_token('T18_legacy_external_route_suspended', r, 'LEGACY_EXTERNAL_RECOVERY_SUSPENDED')
 
         print('T4: flyway mismatch -> FLYWAY_HEAD_MISMATCH')
         sql('DROP DATABASE IF EXISTS syn_target')

@@ -1,48 +1,7 @@
-# ============================================================================
-# G1-CHG-101 — full-scope isolated restore rehearsal (remediation of the
-# DRAFT: g1-production-restore-fullscope.DRAFT.yml). NOT REVIEWED — NOT
-# APPROVED — merging this file does NOT authorize any production run.
-#
-# Two-job structure (the security core of this workflow):
-#
-#   1) synthetic-rehearsal — runs on EVERY pull_request (and on
-#      workflow_dispatch with mode=synthetic). It receives NO secrets (the
-#      job declares no secret bindings at all and asserts their absence),
-#      touches NO production system, and runs the SAME pipeline script the
-#      protected job uses against a 100% synthetic local PostgreSQL 17
-#      cluster: full-scope restore (roles + ownership + ACL/default ACL +
-#      non-public user schemas + RLS), integrity parity checks
-#      (flyway/indexes/FK/RLS/grants/ownership/row-estimates), RPO/RTO
-#      timing capture, teardown attestation, and a fail-closed negative
-#      suite (T1..T9) proving every guard fires with the exact token.
-#
-#   2) fullscope-rehearsal — reachable ONLY via workflow_dispatch with
-#      mode=fullscope, gated by the protected `Production` environment
-#      (reviewer approval) plus the two protected secrets. Production is
-#      read-only here (pg_dump + catalog reads); the restore lands on an
-#      EXPLICIT isolated target secret whose URL is refused if it matches
-#      the production project ref or contains any pre-existing data.
-#
-# Security properties proven by the synthetic suite (see
-# .github/workflows/scripts/test_fullscope_rehearsal.py):
-#   P1 synthetic mode refuses any production secret variable or project ref
-#   P2 fullscope source identity is hard-bound to the production project ref
-#   P3 restore target must NOT be production and must be an EMPTY database
-#   P4 roles manifest is generated from source pg_roles/pg_auth_members
-#      metadata (never pg_authid); all generated roles are NOLOGIN; existing
-#      target roles are skipped, passwords never read or emitted
-#   P5 secrets stay inside the step env; logs carry object names only
-#   P6 the archive lives only in a 0711 temp dir, is overwritten+unlinked at
-#      best-effort unlink on teardown (not secure erase), and is never uploaded; artifacts are redacted metadata only
-#   P7 every anomaly aborts with a unique uppercase token (fail-closed)
-#
-# A PASS from either job is NOT_A_DURABLE_BACKUP and NOT_G1_CERTIFIED and
-# authorizes NO production action. Supabase managed-platform scope: platform
-# schemas (auth/storage/extensions/...) and their extensions are excluded by
-# a reviewer-approved list; extensions used by application migrations
-# (btree_gist) are pre-created from an allowlist — the proven run-8 fix.
-# ============================================================================
-
+# G1-CHG-101 — synthetic rehearsal and legacy external route suspension.
+# External production path is blocked, without binding secrets, pending separate
+# authorization, TLS/read-only identity and data custody review. Synthetic tests
+# remain unchanged in scope; signed recovery is a distinct protected candidate.
 name: G1 Production Restore Fullscope (Isolated Rehearsal)
 
 on:
@@ -243,6 +202,8 @@ jobs:
               'T15_approved_distinct_cluster_verified',
               'T15_cross_cluster_synthetic_restore',
               'T15_cross_cluster_rls_acl_ownership_parity',
+              'T16_grant_option_escalation_rejected',
+              'T17_column_acl_escalation_rejected',
           }
           names = {t['test'] for t in tests}
           if (len(tests) < 41 or len(names) != len(tests)
@@ -274,105 +235,13 @@ jobs:
           echo "PAYMENTS=OFF"
 
   fullscope-rehearsal:
-    name: PRODUCTION read-only dump -> explicit isolated full-scope restore (approval-gated)
+    name: External production recovery suspended pending separate review
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'fullscope'
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    environment: Production
+    timeout-minutes: 2
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-
-      - name: Check approved change reference and protected credentials
-        shell: bash
-        env:
-          PRODUCTION_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
-          ISOLATED_RESTORE_DATABASE_URL: ${{ secrets.ISOLATED_RESTORE_DATABASE_URL }}
-          CHANGE_TICKET: ${{ inputs.change_ticket }}
-          G1_APPROVED_RESTORE_SHA: ${{ vars.G1_APPROVED_RESTORE_SHA }}
-          G1_APPROVED_DUMP_SCHEMAS: ${{ vars.G1_APPROVED_DUMP_SCHEMAS }}
-          G1_APPROVED_TARGET_SYSTEM_ID: ${{ vars.G1_APPROVED_TARGET_SYSTEM_ID }}
+      - name: Fail closed without binding any production credential
         run: |
-          set -euo pipefail
-          [[ "$CHANGE_TICKET" =~ ^G1-CHG-[0-9]+$ ]] || { echo "::error::INVALID_CHANGE_TICKET_FORMAT"; exit 1; }
-          test "$GITHUB_REF" = refs/heads/main || { echo "::error::RESTORE_REF_NOT_MAIN"; exit 1; }
-          test "$G1_APPROVED_RESTORE_SHA" = "$GITHUB_SHA" || { echo "::error::RESTORE_SHA_APPROVAL_MISSING_OR_MISMATCH"; exit 1; }
-          test -n "$G1_APPROVED_DUMP_SCHEMAS" || { echo "::error::DUMP_SCOPE_APPROVAL_MISSING_OR_INVALID"; exit 1; }
-          # A valid change reference is not an approval. Production environment
-          # reviewers must independently verify explicit approval + rotated credentials.
-          test -n "${PRODUCTION_DATABASE_URL:-}" || { echo "::error::NO_PROTECTED_PRODUCTION_DB_URL"; exit 1; }
-          test -n "${ISOLATED_RESTORE_DATABASE_URL:-}" || { echo "::error::NO_ISOLATED_RESTORE_TARGET"; exit 1; }
-          test -n "${G1_APPROVED_TARGET_SYSTEM_ID:-}" || { echo "::error::NO_APPROVED_TARGET_CLUSTER_ID"; exit 1; }
-          echo "CHANGE_REFERENCE_PRESENT=yes"
-
-      - name: Install native PostgreSQL 17 clients
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo install -d /usr/share/postgresql-common/pgdg
-          curl --retry 5 --retry-delay 3 --retry-all-errors -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
-          for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=5 update -qq; then break; fi
-            echo "APT update attempt ${attempt} failed; retrying in 15s"
-            test "$attempt" -eq 3 && { echo "::error::APT_UPDATE_FAILED_AFTER_RETRIES"; exit 1; }
-            sleep 15
-          done
-          for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-client-17; then break; fi
-            echo "APT install attempt ${attempt} failed; retrying in 20s"
-            test "$attempt" -eq 3 && { echo "::error::APT_INSTALL_FAILED_AFTER_RETRIES"; exit 1; }
-            sleep 20
-          done
-          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
-          export PATH="/usr/lib/postgresql/17/bin:$PATH"
-          pg_dump --version | grep -E 'PostgreSQL[)] 17[.]'
-
-      - name: Production read-only dump -> isolated full-scope restore -> parity verification
-        shell: bash
-        env:
-          # Secrets are bound to THIS step only; the pipeline never prints or
-          # propagates them, and the artifact uploaded afterwards is metadata-only.
-          G1_SOURCE_DATABASE_URL: ${{ secrets.PRODUCTION_DATABASE_URL }}
-          G1_TARGET_DATABASE_URL: ${{ secrets.ISOLATED_RESTORE_DATABASE_URL }}
-          G1_APPROVED_DUMP_SCHEMAS: ${{ vars.G1_APPROVED_DUMP_SCHEMAS }}
-          G1_APPROVED_TARGET_SYSTEM_ID: ${{ vars.G1_APPROVED_TARGET_SYSTEM_ID }}
-          EXPECTED_FLYWAY: ${{ inputs.expected_flyway }}
-          ROLES_MANIFEST_REF: ${{ inputs.roles_manifest_ref }}
-          EXTENSIONS_ALLOWLIST: ${{ inputs.extensions_allowlist }}
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$(mktemp -d)"
-          # traverse-only for non-owners; the archive inside stays 0600 runner-only
-          chmod 0711 "$work"
-          trap 'rm -rf "$work"' EXIT
-          python3 .github/workflows/scripts/g1_fullscope_restore_pipeline.py \
-            --mode fullscope \
-            --workdir "$work" \
-            --evidence g1-fullscope-evidence-redacted.json \
-            --expected-flyway "$EXPECTED_FLYWAY" \
-            --roles-manifest-ref "$ROLES_MANIFEST_REF" \
-            --extensions-allowlist "$EXTENSIONS_ALLOWLIST"
-
-      - name: Upload redacted evidence artifact (metadata JSON only)
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: g1-fullscope-evidence-redacted
-          path: g1-fullscope-evidence-redacted.json
-          retention-days: 90
-          if-no-files-found: ignore
-
-      - name: Teardown attestation and hold-state flags
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "TEARDOWN=runner workspace and temp workdir destroyed (include the production dump copy)"
-          echo "RESTORED_TARGET_TEARDOWN=owned by the isolated target owner per approved retention/deletion policy"
-          echo "RPO_ANCHOR=backup_utc recorded in evidence artifact"
-          echo "G1_SECURITY_HOLD=ACTIVE"
-          echo "PRODUCTION_RELEASE=NO-GO"
-          echo "PAYMENTS=OFF"
+          echo "::error::LEGACY_EXTERNAL_RECOVERY_SUSPENDED"
+          echo "Use independently authorized signed recovery only after G1 review."
+          exit 1
