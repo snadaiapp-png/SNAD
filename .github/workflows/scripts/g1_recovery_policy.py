@@ -94,7 +94,7 @@ def load_policy(env=None, now=None):
               "max_archive_bytes", "max_rto_seconds", "limitations_accepted"}
     require(type(policy) is dict and set(policy) == fields,
             "RECOVERY_POLICY_FIELDS_INVALID")
-    require(type(policy["version"]) is int and policy["version"] == 1 and policy["purpose"] == "LIMITED_RESTORE_REHEARSAL"
+    require(type(policy["version"]) is int and policy["version"] == 2 and policy["purpose"] == "LIMITED_RESTORE_REHEARSAL"
             and policy["change_ticket"] == "G1-CHG-101"
             and policy["repository"] == env.get("GITHUB_REPOSITORY")
             and isinstance(policy["sha"], str)
@@ -114,8 +114,8 @@ def load_policy(env=None, now=None):
             and policy["data_custody"] == "APPROVED_EPHEMERAL_GITHUB_HOSTED_TMPFS"
             and policy["limitations_accepted"] == [
                 "NO_DURABLE_BACKUP", "NO_G1_CERTIFICATION",
-                "ESTIMATED_ROW_PARITY_NOT_INTEGRITY_PROOF", "NO_SECURE_ERASE_ATTESTATION",
-                "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS"],
+                "LOGICAL_ROW_HASH_PARITY_NOT_PHYSICAL_OR_DURABLE_PROOF", "NO_SECURE_ERASE_ATTESTATION",
+                "NON_MVCC_SEQUENCE_OBSERVATIONS_NOT_QUIESCENCE_PROOF", "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS"],
             "RECOVERY_POLICY_SCOPE_NOT_AUTHORIZED")
     require(isinstance(policy["source_host"], str)
             and re.fullmatch(r"[a-z0-9.-]{1,253}", policy["source_host"])

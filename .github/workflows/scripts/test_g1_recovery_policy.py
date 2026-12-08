@@ -45,7 +45,7 @@ class RecoveryPolicyTests(unittest.TestCase):
             "G1_RECOVERY_SIGNER_KEY_SHA256": hashlib.sha256(self.pub.read_bytes()).hexdigest(),
         }
         self.policy = {
-            "version": 1, "purpose": "LIMITED_RESTORE_REHEARSAL",
+            "version": 2, "purpose": "LIMITED_RESTORE_REHEARSAL",
             "change_ticket": "G1-CHG-101", "repository": "snadaiapp-png/SNAD",
             "sha": "a" * 40, "run_id": "123", "run_attempt": "1",
             "not_before": "2026-12-07T11:00:00Z", "expires": "2026-12-07T13:00:00Z",
@@ -60,8 +60,8 @@ class RecoveryPolicyTests(unittest.TestCase):
             "max_rto_seconds": 600,
             "limitations_accepted": [
                 "NO_DURABLE_BACKUP", "NO_G1_CERTIFICATION",
-                "ESTIMATED_ROW_PARITY_NOT_INTEGRITY_PROOF", "NO_SECURE_ERASE_ATTESTATION",
-                "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS"],
+                "LOGICAL_ROW_HASH_PARITY_NOT_PHYSICAL_OR_DURABLE_PROOF", "NO_SECURE_ERASE_ATTESTATION",
+                "NON_MVCC_SEQUENCE_OBSERVATIONS_NOT_QUIESCENCE_PROOF", "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS"],
         }
 
     def sign(self, raw=None):

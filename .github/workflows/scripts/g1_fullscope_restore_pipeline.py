@@ -40,6 +40,8 @@
 # ==============================================================================
 
 import argparse
+import contextlib
+import g1_snapshot_integrity as integrity
 import hashlib
 import json
 import os
@@ -116,6 +118,8 @@ def parse_db_url(raw, what, sslmode='require'):
 
 
 def sql(conn, query):
+    if conn.get('snapshot'):
+        return integrity.query(conn, query)
     r = run(['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c', query],
             env=conn['env'], capture=True, check=False)
     if r.returncode != 0:
@@ -332,11 +336,13 @@ def build_roles_manifest(src, workdir, manifest_override):
                 fail('ROLES_MANIFEST_SQL_NOT_ALLOWED')
         return sql_text, {'source': 'committed_manifest_allowlisted'}
 
-    roles_raw = run(['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c',
+    roles_query = (
                      "SELECT rolname||'|'||rolsuper::int||'|'||rolcreaterole::int||'|'||rolcreatedb::int||'|'||"
                      "rolreplication::int||'|'||rolbypassrls::int "
-                     "FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1"],
-                    env=src['env'], capture=True, check=False)
+                     "FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1")
+    roles_raw = run(integrity.import_args(src, roles_query) if src.get('snapshot') else
+                    ['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c', roles_query],
+                    env=integrity.env_for(src) if src.get('snapshot') else src['env'], capture=True, check=False)
     if roles_raw.returncode != 0:
         fail('ROLES_CATALOG_READ_FAILED')
     stmts, role_names = [], []
@@ -350,11 +356,13 @@ def build_roles_manifest(src, workdir, manifest_override):
         role_names.append(name)
     # Memberships: one concatenated output column, hence ORDER BY 1.
     # Never silently continue when reading the role graph fails.
-    memb_raw = run(['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c',
+    membership_query = (
                     "SELECT DISTINCT m.rolname||'|'||g.rolname FROM pg_auth_members am "
                     "JOIN pg_roles m ON m.oid=am.member JOIN pg_roles g ON g.oid=am.roleid "
-                    "WHERE m.rolname NOT LIKE 'pg\\_%' AND g.rolname NOT LIKE 'pg\\_%' ORDER BY 1"],
-                   env=src['env'], capture=True, check=False)
+                    "WHERE m.rolname NOT LIKE 'pg\\_%' AND g.rolname NOT LIKE 'pg\\_%' ORDER BY 1")
+    memb_raw = run(integrity.import_args(src, membership_query) if src.get('snapshot') else
+                   ['psql', '-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-c', membership_query],
+                   env=integrity.env_for(src) if src.get('snapshot') else src['env'], capture=True, check=False)
     if memb_raw.returncode != 0:
         if not REDACT_DB_ERRORS:
             # This path runs on generated synthetic fixtures; production is token-only.
@@ -784,41 +792,49 @@ def main(argv=None, authorized_local=None):
     t_backup_start = time.time()
     ext_allowlist = [e.strip() for e in args.extensions_allowlist.split(',') if e.strip()]
 
-    # ---- Flyway head pre-check (read-only) ----
-    head = sql(src, "SELECT version FROM public.flyway_schema_history WHERE success AND version IS NOT NULL "
-                    "ORDER BY installed_rank DESC LIMIT 1")
-    if head != args.expected_flyway:
-        fail('FLYWAY_HEAD_MISMATCH', f'source={head} expected={args.expected_flyway}')
-
-    # ---- production read-only backup ----
-    archive = os.path.join(workdir, 'production.dump')
     scoped = args.mode == 'fullscope' or args.scoped_dump
-    dump_args, scope_info = (scoped_dump_args(src, archive) if scoped else
-                             (['pg_dump', '-Fc', '-f', archive],
-                              {'selection': 'legacy_synthetic_only'}))
-    must(dump_args, 'BACKUP_FAILED', env=src['env'], capture=False)
-    if os.path.getsize(archive) == 0:
-        fail('EMPTY_BACKUP')
-    if authorized_local is not None and os.path.getsize(archive) > authorized_local['max_archive_bytes']:
-        fail('AUTHORIZED_ARCHIVE_SIZE_LIMIT_EXCEEDED')
-    with open(archive, 'rb') as stream:
-        sha = hashlib.file_digest(stream, 'sha256').hexdigest()
-    backup_utc = datetime.now(timezone.utc).isoformat(timespec='seconds')
-    t_backup_end = time.time()
+    snapshot_meta = None
+    source_integrity = None
+    salt = integrity.fresh_salt() if scoped else None
+    source_context = integrity.exported(src) if scoped else contextlib.nullcontext((src, None))
+    # All scoped source reads and pg_dump share the live exported transaction.
+    # Global role metadata and sequences have additional non-MVCC limitations.
+    with source_context as (source_read, snapshot_meta):
+        head = sql(source_read, "SELECT version FROM public.flyway_schema_history WHERE success AND version IS NOT NULL "
+                                "ORDER BY installed_rank DESC LIMIT 1")
+        if head != args.expected_flyway:
+            fail('FLYWAY_HEAD_MISMATCH', f'source={head} expected={args.expected_flyway}')
+        archive = os.path.join(workdir, 'production.dump')
+        dump_args, scope_info = (scoped_dump_args(source_read, archive) if scoped else
+                                 (['pg_dump', '-Fc', '-f', archive],
+                                  {'selection': 'legacy_synthetic_only'}))
+        if scoped:
+            schemas = os.environ['G1_APPROVED_DUMP_SCHEMAS'].split(',')
+            source_integrity = integrity.collect(source_read, schemas, salt)
+            dump_args += ['--snapshot=' + source_read['snapshot']]
+        must(dump_args, 'BACKUP_FAILED', env=source_read['env'], capture=False)
+        if os.path.getsize(archive) == 0:
+            fail('EMPTY_BACKUP')
+        if authorized_local is not None and os.path.getsize(archive) > authorized_local['max_archive_bytes']:
+            fail('AUTHORIZED_ARCHIVE_SIZE_LIMIT_EXCEEDED')
+        with open(archive, 'rb') as stream:
+            sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+        backup_utc = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        t_backup_end = time.time()
 
-    # ---- source catalog capture (metadata only) ----
-    cat = capture_source_catalog(src, workdir)
+        cat = capture_source_catalog(source_read, workdir)
+        manifest_sql, manifest_meta = build_roles_manifest(source_read, workdir, args.roles_manifest_ref)
+        _source_role_names_cache.clear()
+        _source_role_names_cache.update(
+            r for r in sql(source_read, "SELECT rolname FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1").splitlines() if r)
+        if scoped and source_integrity['sequences'] != integrity.sequence_observations(source_read, source_integrity['inventory']):
+            fail('INTEGRITY_SEQUENCE_CHANGED_DURING_SOURCE_CAPTURE')
     t_catalog_end = time.time()
 
     # ---- target preparation ----
     assert_target_empty(tgt)
-    manifest_sql, manifest_meta = build_roles_manifest(src, workdir, args.roles_manifest_ref)
     apply_roles_meta = apply_roles_manifest(tgt, manifest_sql, workdir)
-
     target_roles = [r for r in sql(tgt, 'SELECT rolname FROM pg_roles ORDER BY 1').splitlines() if r]
-    _source_role_names_cache.clear()
-    _source_role_names_cache.update(
-        r for r in sql(src, "SELECT rolname FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1").splitlines() if r)
     kept_schemas = set(cat['schemas']) - PLATFORM_EXCLUDED_SCHEMAS   # includes 'public'
 
     # ---- TOC + restore ----
@@ -858,7 +874,9 @@ def main(argv=None, authorized_local=None):
             'source_catalog_capture': round(t_catalog_end - t_backup_end, 1),
             'restore': round(t_restore_end - t_restore_start, 1),
         },
-        'rpo_anchor': 'backup_utc (completion of production read-only dump)',
+        'rpo_anchor': ('source snapshot observation; not a durable recovery point' if scoped else
+                       'backup_utc (completion of legacy synthetic dump)'),
+        'source_snapshot': snapshot_meta,
         'rto_measurement_scope': 'dump->restore->verify wall clock on isolated target',
         'roles_manifest': manifest_meta,
         'roles_apply': apply_roles_meta,
@@ -868,12 +886,17 @@ def main(argv=None, authorized_local=None):
         'excluded_platform_schemas': sorted(PLATFORM_EXCLUDED_SCHEMAS),
         'limitations': [
             'metadata-only evidence; no row data leaves the runner',
-            'row-count parity uses planner estimates (ESTIMATED, 10% tolerance)',
+            ('scoped row multiset uses canonical PostgreSQL text and salted SHA-256; sequences are separately observed, not MVCC' if scoped else
+             'legacy synthetic row-count parity uses planner estimates (ESTIMATED, 10% tolerance)'),
             'platform schema exclusions are reviewer-approved and may change only via PR review',
             'not a durable backup; custody and key ownership are separate workstreams',
             'PASS is NOT a G1 certification and authorizes no production action',
         ],
     }
+    if scoped:
+        with integrity.exported(tgt) as (target_read, _):
+            restored_integrity = integrity.collect(target_read, schemas, salt)
+            evidence['row_integrity'] = integrity.compare(source_integrity, restored_integrity)
     deltas = verify(tgt, cat, evidence)
     evidence['count_estimate_deltas_sample'] = deltas[:20]
     t_verify_end = time.time()
