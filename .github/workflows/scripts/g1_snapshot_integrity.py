@@ -14,6 +14,7 @@ import re
 import secrets
 import select
 import subprocess
+import time
 from datetime import datetime, timezone
 
 PSQL = ["psql", "-X", "-q", "-A", "-t", "-w", "-v", "ON_ERROR_STOP=1"]
@@ -114,6 +115,27 @@ def inventory(conn, schemas):
     actual = query(conn, "SELECT coalesce(json_agg(nspname ORDER BY nspname),'[]')::text "
                    "FROM pg_namespace WHERE nspname IN (" + selection + ")")
     require(set(json.loads(actual)) == set(schemas), "INTEGRITY_SCHEMA_SET_MISMATCH")
+    # Custom type output functions can be lossy or execute arbitrary code.
+    # Reject unreviewed types before invoking any row serialization. Arrays
+    # are accepted only for explicitly reviewed built-in scalar element types.
+    scalar = ("'bool','int2','int4','int8','numeric','float4','float8','text',"
+              "'varchar','bpchar','bytea','uuid','json','jsonb','date','timestamp',"
+              "'timestamptz','time','timetz','interval','inet','cidr','macaddr',"
+              "'macaddr8','bit','varbit','oid'")
+    unsupported = query(conn, """
+        SELECT count(*)
+        FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        JOIN pg_type t ON t.oid=a.atttypid
+        LEFT JOIN pg_type e ON e.oid=t.typelem
+        WHERE a.attnum>0 AND NOT a.attisdropped
+          AND c.relkind IN ('r','p','m','S') AND n.nspname IN (""" + selection + """)
+          AND NOT (t.typnamespace='pg_catalog'::regnamespace AND t.typtype='b'
+              AND (t.typname IN (""" + scalar + """)
+                   OR (t.typcategory='A' AND e.typnamespace='pg_catalog'::regnamespace
+                       AND e.typtype='b' AND e.typname IN (""" + scalar + """))))
+    """)
+    require(unsupported == "0", "INTEGRITY_UNREVIEWED_TYPE_UNSUPPORTED")
     data = json.loads(query(conn, """
         SELECT coalesce(json_agg(json_build_array(n.nspname,c.relname,c.relkind,
           c.relispopulated,coalesce((
@@ -146,10 +168,23 @@ def stream_table(conn, schema, relation, salt, kind):
     count = 0
     digest = hashlib.sha256()
     try:
-        for line in p.stdout:
-            require(DIGEST_RE.fullmatch(line), "INTEGRITY_DIGEST_STREAM_INVALID")
-            digest.update(bytes.fromhex(line.decode("ascii").strip()))
-            count += 1
+        deadline = time.monotonic() + 330
+        pending = b""
+        while True:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0 and bool(select.select([p.stdout], [], [], remaining)[0]),
+                    "INTEGRITY_ROW_STREAM_TIMEOUT")
+            chunk = os.read(p.stdout.fileno(), 65536)
+            if not chunk:
+                require(not pending, "INTEGRITY_DIGEST_STREAM_TRUNCATED")
+                break
+            lines = (pending + chunk).split(b"\n")
+            pending = lines.pop()
+            require(len(pending) <= 64, "INTEGRITY_DIGEST_STREAM_INVALID")
+            for line in lines:
+                require(DIGEST_RE.fullmatch(line + b"\n"), "INTEGRITY_DIGEST_STREAM_INVALID")
+                digest.update(bytes.fromhex(line.decode("ascii")))
+                count += 1
         require(p.wait(timeout=15) == 0, "INTEGRITY_ROW_READ_FAILED")
     finally:
         if p.poll() is None:
