@@ -316,6 +316,22 @@ def main():
                             PGOPTIONS="-c default_transaction_read_only=on -c search_path=pg_catalog")
         metadata_env.pop("PGPASSWORD",None)
         metadata_conn = {"env":metadata_env}
+        # Fixture-only diagnostic: the shared production query helper suppresses
+        # stderr. Preserve the original failure and expose the real SQLSTATE on
+        # this explicitly synthetic local source, never on a production source.
+        original_query = integrity.query
+        def diagnosed_query(conn, statement):
+            try:
+                return original_query(conn, statement)
+            except SystemExit as exc:
+                if str(exc) == "SNAPSHOT_QUERY_FAILED" and conn.get("env",{}).get("PGUSER") == "g1_metadata_fixture":
+                    probe = subprocess.run(integrity.import_args(conn,statement)[:1] +
+                        ["-v","VERBOSITY=verbose"] + integrity.import_args(conn,statement)[1:],
+                        env=integrity.env_for(conn),capture_output=True,text=True,timeout=30)
+                    print("METADATA_FIXTURE_FAILED_QUERY=" + " ".join(statement.split())[:1600],flush=True)
+                    print("METADATA_FIXTURE_POSTGRES_ERROR=" + probe.stderr[:2000],flush=True)
+                raise
+        integrity.query = diagnosed_query
         signing = RecoveryPolicyTests("test_valid_signature_and_run_binding")
         RecoveryPolicyTests.setUpClass()
         try:
@@ -363,6 +379,7 @@ def main():
             finally:
                 fixture.sql("REVOKE SELECT(name) ON public.tenants FROM g1_metadata_fixture",db="syn_source")
         finally:
+            integrity.query = original_query
             RecoveryPolicyTests.tearDownClass()
             fixture.sql("REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM g1_metadata_fixture; "
                         "DROP ROLE g1_metadata_fixture;",db="syn_source")
