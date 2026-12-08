@@ -14,6 +14,7 @@ import sys
 from urllib.parse import quote
 
 import g1_fullscope_restore_pipeline as pipeline
+import g1_snapshot_integrity as integrity
 import test_fullscope_rehearsal as fixture
 
 PG_BIN = "/usr/lib/postgresql/17/bin"
@@ -23,6 +24,79 @@ HERE = Path(__file__).resolve().parent
 def require(condition, token):
     if not condition:
         raise SystemExit(token)
+
+
+def test_snapshot_integrity(src, tgt, root):
+    # Only synthetic local fixtures. A concurrent source commit occurs AFTER
+    # exporting the snapshot and BEFORE pg_dump. Verify what was actually
+    # restored, not merely what the source query returned.
+    scope = ["snapshot_fixture"]
+    salt = integrity.fresh_salt()
+    pipeline.sql(src, """
+        CREATE SCHEMA snapshot_fixture;
+        CREATE TABLE snapshot_fixture.rows (id int, payload text, raw bytea, tags text[]);
+        INSERT INTO snapshot_fixture.rows VALUES
+          (1, NULL, decode('00ff','hex'), ARRAY['x','y']),
+          (2, '', NULL, ARRAY['x,y',NULL]),
+          (3, E'line\nbreak', decode('20','hex'), ARRAY['"','\\']),
+          (3, E'line\nbreak', decode('20','hex'), ARRAY['"','\\']);
+        CREATE TABLE snapshot_fixture.empty (id int);
+        CREATE TABLE snapshot_fixture.parts (id int, value text) PARTITION BY RANGE (id);
+        CREATE TABLE snapshot_fixture.part1 PARTITION OF snapshot_fixture.parts FOR VALUES FROM (0) TO (10);
+        INSERT INTO snapshot_fixture.parts VALUES (1,'partition');
+        CREATE SEQUENCE snapshot_fixture.counter START 11;
+        SELECT nextval('snapshot_fixture.counter');
+    """)
+    archive = root / "snapshot-test.dump"
+    try:
+        with integrity.exported(src) as (snap, _):
+            before = integrity.collect(snap, scope, salt)
+            pipeline.sql(src, "UPDATE snapshot_fixture.rows SET payload='concurrent change' WHERE id=1")
+            require(integrity.collect(snap, scope, salt) == before, "SNAPSHOT_CONCURRENT_WRITE_LEAKED")
+            pipeline.must(["pg_dump", "-Fc", "--schema=snapshot_fixture",
+                           "--snapshot=" + snap["snapshot"], "-f", str(archive)],
+                          "SNAPSHOT_FIXTURE_DUMP_FAILED", env=src["env"])
+        with integrity.exported(src) as (now, _):
+            after = integrity.collect(now, scope, salt)
+        require(before["rows"] != after["rows"], "SNAPSHOT_CONCURRENT_WRITE_NOT_OBSERVED")
+        pipeline.must(["pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
+                       "-d", tgt["dbname"], str(archive)],
+                      "SNAPSHOT_FIXTURE_RESTORE_FAILED", env=tgt["env"])
+        def read_target():
+            with integrity.exported(tgt) as (read, _):
+                return integrity.collect(read, scope, salt)
+
+        report = integrity.compare(before, read_target())
+        require(report["rows_compared"] == 5 and report["tables_compared"] == 3,
+                "SNAPSHOT_PARTITION_OR_DUPLICATE_COUNT_WRONG")
+        print("SNAPSHOT_CONCURRENT_COMMIT_EXCLUDED_FROM_REAL_DUMP=PASS")
+
+        def expect_mismatch(token):
+            try:
+                integrity.compare(before, read_target())
+            except SystemExit as exc:
+                require(str(exc) == token, "SNAPSHOT_WRONG_FAILURE_TOKEN")
+            else:
+                raise SystemExit("SNAPSHOT_MUTATION_NOT_DETECTED")
+
+        pipeline.sql(tgt, "UPDATE snapshot_fixture.rows SET payload='same-count mutation' WHERE id=1")
+        expect_mismatch("INTEGRITY_ROW_CONTENT_MISMATCH")
+        pipeline.sql(tgt, "UPDATE snapshot_fixture.rows SET payload=NULL WHERE id=1")
+        integrity.compare(before, read_target())
+        print("SNAPSHOT_SAME_COUNT_CONTENT_MUTATION=PASS")
+        pipeline.sql(tgt, "DELETE FROM snapshot_fixture.rows WHERE ctid IN (SELECT ctid FROM snapshot_fixture.rows WHERE id=3 LIMIT 1)")
+        expect_mismatch("INTEGRITY_EXACT_ROW_COUNT_MISMATCH")
+        pipeline.sql(tgt, "INSERT INTO snapshot_fixture.rows SELECT * FROM snapshot_fixture.rows WHERE id=3 LIMIT 1")
+        integrity.compare(before, read_target())
+        print("SNAPSHOT_DUPLICATE_MULTIPLICITY_AND_DELETE=PASS")
+        pipeline.sql(tgt, "SELECT nextval('snapshot_fixture.counter')")
+        expect_mismatch("INTEGRITY_SEQUENCE_OBSERVATION_MISMATCH")
+        print("SNAPSHOT_NON_MVCC_SEQUENCE_MISMATCH=PASS")
+    finally:
+        archive.unlink(missing_ok=True)
+        pipeline.sql(tgt, "DROP SCHEMA IF EXISTS snapshot_fixture CASCADE")
+        pipeline.sql(src, "DROP SCHEMA IF EXISTS snapshot_fixture CASCADE")
+    pipeline.assert_target_empty(tgt)
 
 
 def main():
@@ -76,6 +150,7 @@ def main():
         require(pipeline.assert_isolated_target_cluster(src, tgt) == "DISTINCT_AND_APPROVED",
                 "INTEGRATION_CLUSTER_SEPARATION_FAILED")
         pipeline.assert_target_empty(tgt)
+        test_snapshot_integrity(src, tgt, source_root)
         require(fixture.sql("SELECT count(*) FROM auth.users", db="syn_source")
                 .stdout.decode().strip() == "1", "INTEGRATION_EXCLUDED_FIXTURE_MISSING")
 
@@ -118,6 +193,11 @@ def main():
         fixture.sql("SELECT lo_unlink(oid) FROM pg_largeobject_metadata", db="syn_source")
 
         result = run_case("scoped-restore", "public,audit")
+        require(result["row_integrity"]["result"] == "MATCH"
+                and result["row_integrity"]["row_counts"] == "EXACT"
+                and result["source_snapshot"]["snapshot_observed_utc"],
+                "INTEGRATION_SNAPSHOT_INTEGRITY_UNVERIFIED")
+        print("SCOPED_PIPELINE_TRANSACTION_CONSISTENT_INTEGRITY=PASS")
         require(result["archive_scope"]["selection"] == "explicit_schema_allowlist_at_dump"
                 and result["archive_scope"]["schema_count"] == 2
                 and result["toc_dropped"]["platform_schema_object"] == 0,
