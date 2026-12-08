@@ -19,10 +19,16 @@ stage=MODE_AND_UID
 test "$(id -u)" -ne 0
 # The supervisory process must be running before target creation.
 control="${G1_RECOVERY_METRICS_CONTROL:-}"
-[[ "$control" =~ ^/tmp/g1-metrics-[A-Za-z0-9_]{8}$ ]]
+[[ "$control" =~ ^/tmp/g1-metrics-[1-9][0-9]*-[1-9][0-9]*$ ]]
 test -d "$control"
 test "$(stat -c '%a:%u' "$control")" = "700:$(id -u)"
 test ! -e "$control/mount" && test ! -e "$control/ready"
+# No privileged mutation before the supervisor records our process identity.
+for ((i=0;i<100;i++)); do
+  test -f "$control/worker.json" && break
+  sleep 0.1
+done
+test -f "$control/worker.json"
 case "$mode" in
   isolation-preflight)
     for key in PRODUCTION_DATABASE_URL ISOLATED_RESTORE_DATABASE_URL G1_SOURCE_DATABASE_URL G1_TARGET_DATABASE_URL G1_RECOVERY_READONLY_DATABASE_URL G1_RECOVERY_POLICY_B64; do
@@ -47,8 +53,17 @@ printf 'RECOVERY_HOST_PREFLIGHT swap_entries=%s mem_available_kib=%s required_ki
 test "$swap_lines" -eq 1 || { echo "RECOVERY_HOST_SWAP_ACTIVE_OR_UNKNOWN"; exit 1; }
 test "$avail" -ge "$(( (capacity + 2048) * 1024 ))" || { echo "RECOVERY_RUNNER_MEMORY_LIMIT"; exit 1; }
 stage=TEMP_ROOT_CREATION
-root="$(mktemp -d /tmp/g1-target.XXXXXXXX)"
-account="g1pg$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-12)"
+read -r root account < <(python3 - "$control" <<'PY'
+import json, sys
+from pathlib import Path
+p = json.loads((Path(sys.argv[1]) / "plan.json").read_text())
+print(p["root"], p["account"])
+PY
+)
+[[ "$root" =~ ^/tmp/g1-target\.[a-f0-9]{8}$ && "$account" =~ ^g1pg[a-f0-9]{12}$ ]]
+test -d "$root" && test ! -L "$root"
+test "$(stat -c '%a:%u' "$root")" = "700:$(id -u)"
+test "$(find "$root" -mindepth 1 -print -quit)" = ""
 target="$root/target"
 created=0
 started=0
@@ -68,37 +83,14 @@ cleanup() {
   trap - EXIT ERR
   set +e
   cleanup_start_ns="$(python3 -c 'import time; print(time.monotonic_ns())')" || rc=1
-  if [[ "$created" = 1 ]]; then
+  if [[ "$created" = 1 && -n "$target_uid" ]]; then
     if [[ "$started" = 1 ]] || sudo -n test -f "$target/data/postmaster.pid"; then
-      as_pg "$pgbin/pg_ctl" -D "$target/data" -m fast -w -t 30 stop >/dev/null 2>&1 || rc=1
-    fi
-    if pgrep -u "$target_uid" >/dev/null; then
-      echo "RECOVERY_TARGET_PROCESSES_REMAIN"
-      # Keep firewall restrictions if shutdown was not proved.
-      exit 1
+      as_pg "$pgbin/pg_ctl" -D "$target/data" -m fast -w -t 10 stop >/dev/null 2>&1 || rc=1
     fi
   fi
-  if mountpoint -q "$root"; then
-    sudo -n rm -rf -- "$root/target" "$root/private" "$root/pgpass" || rc=1
-    if [[ -n "$(sudo -n find "$root" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-      echo "RECOVERY_TARGET_STORAGE_RESIDUE"
-      rc=1
-    fi
-    sudo -n umount "$root" || rc=1
-  fi
-  if mountpoint -q "$root"; then exit 1; fi
-  rmdir "$root" || rc=1
-  if [[ "$v6" = 1 ]]; then
-    sudo -n ip6tables -w -D OUTPUT -m owner --uid-owner "$target_uid" -j REJECT || rc=1
-  fi
-  if [[ "$v4" = 1 ]]; then
-    sudo -n iptables -w -D OUTPUT -m owner --uid-owner "$target_uid" -m conntrack --ctstate ESTABLISHED -j ACCEPT || rc=1
-    sudo -n iptables -w -D OUTPUT -m owner --uid-owner "$target_uid" -j REJECT || rc=1
-  fi
-  if [[ "$created" = 1 ]]; then
-    sudo -n userdel "$account" || rc=1
-    if id "$account" >/dev/null 2>&1; then rc=1; fi
-  fi
+  # The journal-backed cleanup verifies process absence before removing any
+  # firewall rules; errors are not mistaken for an empty process list.
+  python3 "$here/g1_recovery_cleanup.py" --normal "$control" || rc=1
   if [[ "$rc" = 0 && "$verified" = 1 ]]; then
     python3 - "$report" "$mode" "$production_result" "$fixture_result" "$provision_start_ns" "$cleanup_start_ns" <<'PY'
 import json, sys, time
@@ -154,6 +146,8 @@ sudo -n useradd --system --user-group --no-create-home --home-dir "$target" --sh
 created=1
 target_uid="$(id -u "$account")"
 [[ "$target_uid" =~ ^[0-9]+$ && "$target_uid" != 0 && "$target_uid" != "$(id -u)" ]]
+printf '%s\n' "$target_uid" > "$control/uid.tmp"
+mv -- "$control/uid.tmp" "$control/uid"
 test "$(id -G "$account" | wc -w)" -eq 1
 sudo -n install -d -m 700 -o "$account" -g "$account" "$target"
 as_pg mkdir -m 700 "$target/socket"
@@ -225,6 +219,15 @@ fi
 test "$(query 'SELECT 1')" = 1
 echo "PROTECTED_TARGET_DISTINCT_UID_AND_PRIVATE_READ_AND_EGRESS_TEST=PASS"
 stage=SHARED_TARGET_RECHECK_OR_AUTHORIZED_REHEARSAL
+# Test-only fault injection pauses with actual PostgreSQL and firewall rules.
+if [[ -n "${G1_RECOVERY_TEST_PAUSE:-}" ]]; then
+  test "$mode" = isolation-preflight
+  test "$GITHUB_EVENT_NAME" = pull_request
+  test "$G1_RECOVERY_TEST_PAUSE" = 1
+  touch "$control/fault-ready"
+  sleep 90
+  exit 1
+fi
 if [[ "$mode" = authorized-production-rehearsal ]]; then
   production_result="$(PYTHONDONTWRITEBYTECODE=1 python3 "$here/g1_authorized_ephemeral_restore.py" "$root" "$live_id" "$account")"
   test -n "$production_result"
