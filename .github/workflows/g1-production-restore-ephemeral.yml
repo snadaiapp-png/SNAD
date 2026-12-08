@@ -17,6 +17,8 @@ on:
       - '.github/workflows/scripts/g1_recovery_sandbox.c'
       - '.github/workflows/scripts/g1_sandbox_probe.py'
       - '.github/workflows/scripts/g1_executable_catalog.py'
+      - '.github/workflows/scripts/g1_catalog_review_intake.py'
+      - '.github/workflows/scripts/test_g1_catalog_review_intake.py'
       - '.github/workflows/scripts/test_g1_executable_catalog.py'
       - '.github/workflows/scripts/g1_recovery_metrics.py'
       - '.github/workflows/scripts/g1_metrics_fixture.py'
@@ -59,6 +61,8 @@ jobs:
           python3 test_g1_recovery_metrics.py
           python3 -m py_compile g1_executable_catalog.py g1_sandbox_probe.py test_g1_executable_catalog.py
           python3 test_g1_executable_catalog.py
+          python3 -m py_compile g1_catalog_review_intake.py test_g1_catalog_review_intake.py
+          python3 test_g1_catalog_review_intake.py
       - name: Reject production mode from unapproved PR context
         shell: bash
         run: |
