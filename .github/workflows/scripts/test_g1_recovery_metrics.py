@@ -2,13 +2,15 @@
 """Deterministic budget checks plus a real subprocess deadline test."""
 import os
 import sys
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from g1_recovery_metrics import MIB, FIXTURE_LIMITS, Measurements, MetricsError, supervise
+from g1_recovery_metrics import MIB, FIXTURE_LIMITS, Measurements, MetricsError, supervise, stop_process
+from g1_recovery_cleanup import group_live
 
 
 class MetricsTests(unittest.TestCase):
@@ -40,6 +42,30 @@ class MetricsTests(unittest.TestCase):
     def test_deadline(self):
         with self.assertRaisesRegex(MetricsError, "RECOVERY_REHEARSAL_DEADLINE_EXCEEDED"):
             self.measurements.observe(11, 5000*MIB)
+
+    def test_sample_gap_rejected(self):
+        self.measurements.observe(0, 5000*MIB)
+        with self.assertRaisesRegex(MetricsError, "RECOVERY_METRICS_SAMPLE_GAP_EXCEEDED"):
+            self.measurements.observe(3, 5000*MIB)
+
+    def test_real_orphan_worker_group_terminated(self):
+        # A child remains in the worker's process group after its leader exits.
+        # The marker proves the descendant actually started before leader exit.
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / "started"
+            code = ("import pathlib,subprocess,sys,time;"
+                    "subprocess.Popen([sys.executable,'-c',"
+                    "'import pathlib,sys,time;pathlib.Path(sys.argv[1]).touch();time.sleep(30)',sys.argv[1]]);"
+                    "deadline=time.monotonic()+5\n"
+                    "while not pathlib.Path(sys.argv[1]).exists() and time.monotonic()<deadline: time.sleep(.02)\n")
+            p = subprocess.Popen([sys.executable, "-c", code, str(marker)], start_new_session=True)
+            try:
+                p.wait(timeout=8)
+                self.assertTrue(marker.exists())
+                self.assertTrue(group_live(p.pid))
+            finally:
+                stop_process(p)
+            self.assertFalse(group_live(p.pid))
 
     def test_no_mount_samples_cannot_pass(self):
         self.measurements.observe(0, 5000*MIB)
