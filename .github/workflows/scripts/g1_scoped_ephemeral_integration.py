@@ -306,6 +306,102 @@ def main():
         finally:
             pipeline.sql(src, "ALTER FUNCTION public.g1_review_fixture() SET search_path=pg_catalog")
         print("SCOPED_REAL_DEFINER_ACL_SEARCH_PATH_MEMBERSHIP_AND_REVIEW_MUTATIONS=PASS")
+        # A real catalog-only role, not the privileged restore fixture reader.
+        import g1_catalog_review_intake as intake
+        from test_g1_recovery_policy import RecoveryPolicyTests
+        fixture.sql("CREATE ROLE g1_metadata_fixture LOGIN; "
+                    "GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO g1_metadata_fixture;",
+                    db="syn_source")
+        metadata_env = dict(src["env"], PGUSER="g1_metadata_fixture",
+                            PGOPTIONS="-c default_transaction_read_only=on -c search_path=pg_catalog")
+        metadata_env.pop("PGPASSWORD",None)
+        metadata_conn = {"env":metadata_env}
+        # Fixture-only diagnostic: the shared production query helper suppresses
+        # stderr. Preserve the original failure and expose the real SQLSTATE on
+        # this explicitly synthetic local source, never on a production source.
+        original_query = integrity.query
+        def diagnosed_query(conn, statement):
+            try:
+                return original_query(conn, statement)
+            except SystemExit as exc:
+                if str(exc) == "SNAPSHOT_QUERY_FAILED" and conn.get("env",{}).get("PGUSER") == "g1_metadata_fixture":
+                    probe = subprocess.run(integrity.import_args(conn,statement)[:1] +
+                        ["-v","VERBOSITY=verbose"] + integrity.import_args(conn,statement)[1:],
+                        env=integrity.env_for(conn),capture_output=True,text=True,timeout=30)
+                    print("METADATA_FIXTURE_FAILED_QUERY=" + " ".join(statement.split())[:1600],flush=True)
+                    print("METADATA_FIXTURE_POSTGRES_ERROR=" + probe.stderr[:2000],flush=True)
+                raise
+        integrity.query = diagnosed_query
+        signing = RecoveryPolicyTests("test_valid_signature_and_run_binding")
+        RecoveryPolicyTests.setUpClass()
+        try:
+            signing.setUp()
+            signing.policy.update(source_host=src["host"],source_port=int(src["port"]),
+                                  source_database=src["dbname"],
+                                  source_system_id=pipeline.sql(src,"SELECT system_identifier::text FROM pg_control_system()"),
+                                  schemas=scope)
+            request = {**signing.policy,"source_user":"g1_metadata_fixture"}
+            # A fixture-only local trust connection is deliberately not TLS;
+            # the production CLI always requires verify-full.
+            bundle = intake.collect(metadata_conn,request,require_tls=False,enforce_window=False)
+            with integrity.exported(src) as (snap,_):
+                require(bundle["summary"]["executable_catalog_sha256"] ==
+                        catalog.digest(catalog.executable(snap,scope)) and
+                        bundle["summary"]["role_catalog_sha256"] ==
+                        catalog.digest(catalog.role_catalog(snap)),
+                        "INTAKE_READER_CANONICAL_DIGEST_MISMATCH")
+            try:
+                integrity.query(metadata_conn,"SELECT * FROM public.tenants")
+            except SystemExit as exc:
+                require(str(exc)=="SNAPSHOT_QUERY_FAILED","INTAKE_READ_DENIAL_WRONG_TOKEN")
+            else:
+                raise SystemExit("INTAKE_READER_APPLICATION_ROWS_ACCESSIBLE")
+            try:
+                intake.collect(metadata_conn,request,require_tls=True,enforce_window=False)
+            except SystemExit as exc:
+                require(str(exc)=="CATALOG_INTAKE_SESSION_IDENTITY_MISMATCH","INTAKE_TLS_DENIAL_WRONG_TOKEN")
+            else:
+                raise SystemExit("INTAKE_UNENCRYPTED_CONNECTION_ACCEPTED")
+            for key in ("executable_catalog_sha256","role_catalog_sha256"):
+                signing.policy[key] = bundle["summary"][key]
+            signing.sign()
+            result_v4=intake.verify_v4(bundle,signing.env,signing.now)
+            require(result_v4["result"]=="V4_SIGNATURE_AND_CATALOG_BINDING_VALID_NOT_AUTHORIZATION"
+                    and not result_v4["restore_authorized"],"INTAKE_V4_RESULT_INVALID")
+            # Grant a single column read: the real metadata-only guard must fail.
+            fixture.sql("GRANT SELECT(name) ON public.tenants TO g1_metadata_fixture",db="syn_source")
+            try:
+                intake.collect(metadata_conn,request,require_tls=False,enforce_window=False)
+            except SystemExit as exc:
+                require(str(exc)=="CATALOG_INTAKE_APPLICATION_TABLE_PRIVILEGE","INTAKE_PRIVILEGE_DENIAL_WRONG_TOKEN")
+            else:
+                raise SystemExit("INTAKE_COLUMN_READ_PRIVILEGE_ACCEPTED")
+            finally:
+                fixture.sql("REVOKE SELECT(name) ON public.tenants FROM g1_metadata_fixture",db="syn_source")
+            # Ensure the corrected type-filtered query still rejects real
+            # sequence rights; fixtures contain tables, indexes and TOAST too.
+            fixture.sql("GRANT USAGE ON SEQUENCE public.system_events_id_seq TO g1_metadata_fixture",db="syn_source")
+            try:
+                intake.collect(metadata_conn,request,require_tls=False,enforce_window=False)
+            except SystemExit as exc:
+                require(str(exc)=="CATALOG_INTAKE_APPLICATION_SEQUENCE_PRIVILEGE","INTAKE_SEQUENCE_DENIAL_WRONG_TOKEN")
+            else:
+                raise SystemExit("INTAKE_SEQUENCE_PRIVILEGE_ACCEPTED")
+            finally:
+                fixture.sql("REVOKE USAGE ON SEQUENCE public.system_events_id_seq FROM g1_metadata_fixture",db="syn_source")
+            restored_bundle=intake.collect(metadata_conn,request,require_tls=False,enforce_window=False)
+            require(restored_bundle["summary"]["executable_catalog_sha256"]==bundle["summary"]["executable_catalog_sha256"]
+                    and restored_bundle["summary"]["role_catalog_sha256"]==bundle["summary"]["role_catalog_sha256"],
+                    "INTAKE_SEQUENCE_REVOKE_RECOVERY_MISMATCH")
+            print("SCOPED_METADATA_SEQUENCE_PRIVILEGE_REJECTED_AND_REVOKE_RECOVERED=PASS")
+        finally:
+            integrity.query = original_query
+            RecoveryPolicyTests.tearDownClass()
+            fixture.sql("REVOKE EXECUTE ON FUNCTION pg_catalog.pg_control_system() FROM g1_metadata_fixture; "
+                        "DROP ROLE g1_metadata_fixture;",db="syn_source")
+        print("SCOPED_METADATA_ONLY_READER_REAL_CATALOG_HASHES_AND_V4_SIGNATURE=PASS")
+        print("SCOPED_METADATA_READER_COLUMN_ACCESS_AND_NON_TLS_REJECTED=PASS")
+
         require(pipeline.sql(tgt, "SELECT count(*) FROM public.tenants") == "2",
                 "INTEGRATION_RESTORED_ROWS_MISMATCH")
         require(pipeline.sql(tgt, "SELECT count(*) FROM pg_namespace "
