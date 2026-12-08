@@ -11,7 +11,7 @@ import re
 import signal
 import subprocess
 import sys
-import tempfile
+import g1_recovery_cleanup as lifecycle
 import time
 from pathlib import Path
 
@@ -19,6 +19,7 @@ from g1_recovery_policy import load_policy, utc
 
 MIB = 1024 * 1024
 INTERVAL = 0.1
+MAX_SAMPLE_GAP = 2.0
 FIXTURE_LIMITS = {
     "tmpfs_mib": 512, "max_tmpfs_used_bytes": 480 * MIB,
     "min_host_available_bytes": 2048 * MIB, "max_rehearsal_seconds": 180,
@@ -79,7 +80,9 @@ class Measurements:
 
     def observe(self, now, available, used=None):
         require(now >= self.last, "RECOVERY_METRICS_CLOCK_INVALID")
-        self.max_gap = max(self.max_gap, now - self.last)
+        gap = now - self.last
+        require(gap <= MAX_SAMPLE_GAP, "RECOVERY_METRICS_SAMPLE_GAP_EXCEEDED")
+        self.max_gap = max(self.max_gap, gap)
         self.last = now
         self.samples += 1
         self.minimum = available if self.minimum is None else min(self.minimum, available)
@@ -108,6 +111,7 @@ class Measurements:
             "sample_count": self.samples, "tmpfs_sample_count": self.mount_samples,
             "requested_sample_interval_seconds": INTERVAL,
             "max_observed_sample_gap_seconds": round(self.max_gap, 6),
+            "max_permitted_sample_gap_seconds": MAX_SAMPLE_GAP,
             "all_observed_samples_within_limits": True,
             "continuous_peak_certified": False,
             "per_process_memory_measured": False,
@@ -116,26 +120,35 @@ class Measurements:
 
 
 def stop_process(p):
-    if p.poll() is not None:
-        return
-    # Ask the shell to run its normal cleanup. Never certify forced cleanup.
-    p.terminate()
-    try:
-        p.wait(timeout=12)
-    except subprocess.TimeoutExpired:
+    # Never assume the leader's exit means its process group is gone.
+    p.poll()
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not lifecycle.group_live(p.pid):
+            break
         try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
             pass
-        try:
-            p.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            p.kill()
-            p.wait()
+        end = time.monotonic() + 1
+        while lifecycle.group_live(p.pid) and time.monotonic() < end:
+            p.poll()
+            time.sleep(0.05)
+    if p.poll() is None:
+        p.wait(timeout=2)
+    # Privileged/detached target processes are checked by journal rescue.
+    require(not lifecycle.group_live(p.pid), "RECOVERY_WORKER_GROUP_REMAINS")
+
+
+def mount_identity(root):
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        parts = line.split()
+        if len(parts) > 7 and parts[4] == str(root):
+            sep = parts.index("-")
+            require(parts[sep+1] == "tmpfs", "RECOVERY_METRICS_MOUNT_TYPE_CHANGED")
+            require({"nodev", "nosuid", "noexec"} <= set(parts[5].split(",")),
+                    "RECOVERY_METRICS_MOUNT_FLAGS_CHANGED")
+            return parts[0]
+    return None
 
 
 def supervise(command, control, limits, env, expiry=None):
@@ -143,7 +156,10 @@ def supervise(command, control, limits, env, expiry=None):
     measurements.observe(time.monotonic(), host_sample())
     child = subprocess.Popen(command, env=env, start_new_session=True)
     root = None
+    mount_id = None
     try:
+        if (control / 'plan.json').is_file():
+            lifecycle.register_worker(control, child.pid)
         while True:
             marker = control / "mount"
             if root is None and marker.is_file():
@@ -153,6 +169,10 @@ def supervise(command, control, limits, env, expiry=None):
                 root = Path(value)
                 require(root.stat().st_uid == os.getuid() and os.path.ismount(root),
                         "RECOVERY_METRICS_ROOT_NOT_MOUNTED")
+                mount_id = mount_identity(root)
+                require(mount_id is not None, "RECOVERY_METRICS_ROOT_NOT_MOUNTED")
+                if (control / "plan.json").exists():
+                    require(root == lifecycle.plan(control)[0], "RECOVERY_METRICS_ROOT_PLAN_MISMATCH")
                 used = mount_sample(root, limits)
                 require(used is not None, "RECOVERY_METRICS_ROOT_NOT_MOUNTED")
                 measurements.observe(time.monotonic(), host_sample(), used)
@@ -161,12 +181,20 @@ def supervise(command, control, limits, env, expiry=None):
                 from datetime import datetime, timezone
                 require(datetime.now(timezone.utc) < expiry, "RECOVERY_POLICY_EXPIRED_DURING_RUN")
             used = mount_sample(root, limits) if root is not None else None
+            if root is not None:
+                current_mount = mount_identity(root)
+                if current_mount is None or used is None:
+                    require((control / "unmounting").is_file(), "RECOVERY_METRICS_UNEXPECTED_UNMOUNT")
+                else:
+                    require(current_mount == mount_id, "RECOVERY_METRICS_MOUNT_REPLACED")
             measurements.observe(time.monotonic(), host_sample(), used)
             rc = child.poll()
             if rc is not None:
                 require(rc == 0, "RECOVERY_MONITORED_CHILD_FAILED")
+                require(not lifecycle.group_live(child.pid), "RECOVERY_WORKER_GROUP_REMAINS")
                 require(root is not None and not root.exists(),
                         "RECOVERY_MONITORED_ROOT_REMAINS")
+                require((control / "cleanup-verified").is_file(), "RECOVERY_CLEANUP_NOT_VERIFIED")
                 return measurements.report()
             time.sleep(INTERVAL)
     finally:
@@ -196,9 +224,11 @@ def main():
         expiry = None
     script = Path(__file__).resolve().with_name("g1_provision_protected_pg17.sh")
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(prefix="g1-metrics-", dir="/tmp") as folder:
-        control = Path(folder)
-        env = dict(os.environ, G1_RECOVERY_METRICS_CONTROL=folder)
+    control = lifecycle.control_path()
+    require(not control.exists(), "RECOVERY_METRICS_PENDING_JOURNAL")
+    lifecycle.create_plan(control)
+    try:
+        env = dict(os.environ, G1_RECOVERY_METRICS_CONTROL=str(control))
         child_report = control / "child.json"
         metrics = supervise(["bash", str(script), str(child_report), mode],
                             control, limits, env, expiry)
@@ -211,9 +241,21 @@ def main():
         result["lifecycle_metrics"] = metrics
         result["rto"] = "MEASURED_REHEARSAL_NOT_BUSINESS_RTO_CERTIFIED"
         result["rpo"] = "NOT_DURABLE_RPO_CERTIFIED"
+        # Independently confirm journal resource absence before publishing.
+        lifecycle.cleanup(control)
+        lifecycle.remove_control(control)
         with output.open("x") as stream:
-            json.dump(result, stream, indent=2)
+            json.dump(result, stream, indent=2, allow_nan=False)
         print("RECOVERY_MONITORED_LIFECYCLE_AND_LIMITS=PASS_NOT_G1_CERTIFIED")
+    except BaseException:
+        # No PASS on interruption, even if emergency cleanup succeeds.
+        # Journal survives if cleanup cannot be proved; workflow has rescue.
+        if control.exists():
+            try:
+                lifecycle.rescue()
+            except (Exception, SystemExit):
+                print("RECOVERY_EMERGENCY_CLEANUP_UNVERIFIED", file=sys.stderr)
+        raise
 
 
 def interrupted(signum, frame):
@@ -225,7 +267,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, interrupted)
     try:
         main()
-    except MetricsError as exc:
+    except (MetricsError, lifecycle.CleanupError) as exc:
         raise SystemExit(str(exc)) from None
     except (Exception, SystemExit):
         raise SystemExit("RECOVERY_METRICS_FAILED_CLOSED") from None
