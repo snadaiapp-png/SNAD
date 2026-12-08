@@ -184,10 +184,16 @@ def main():
                       authorized_local={"source": src, "target": tgt,
                                         "source_system_id": policy["source_system_id"],
                                         "local_system_id": local_id,
-                                        "max_archive_bytes": policy["max_archive_bytes"]})
+                                        "max_archive_bytes": policy["max_archive_bytes"],
+                                        "max_snapshot_age_seconds": policy["max_snapshot_age_seconds"]})
     result = json.loads(evidence.read_text())
-    elapsed = round(time.monotonic() - start, 2)
-    require(elapsed <= policy["max_rto_seconds"], "RECOVERY_RTO_LIMIT_EXCEEDED")
+    elapsed = time.monotonic() - start
+    require(elapsed <= policy["max_rehearsal_seconds"], "RECOVERY_REHEARSAL_DEADLINE_EXCEEDED")
+    age = result.get("snapshot_age", {})
+    require(age.get("method") == "MONOTONIC_BEFORE_EXPORT_TO_VERIFIED_TARGET"
+            and type(age.get("upper_bound_seconds_at_verification")) in (float, int)
+            and 0 <= age["upper_bound_seconds_at_verification"] <= policy["max_snapshot_age_seconds"],
+            "RECOVERY_SNAPSHOT_AGE_LIMIT_EXCEEDED")
     load_policy()  # Reject a rehearsal that ran beyond the approved window.
     require(result["teardown"]["archive_destroyed"] is True, "RECOVERY_ARCHIVE_NOT_REMOVED")
     row_integrity = result.get("row_integrity", {})
@@ -208,8 +214,11 @@ def main():
         "source_target_identity": "DISTINCT_LOCAL_ID_VERIFIED_UNDER_SIGNED_PROCEDURE",
         "archive_scope": result["archive_scope"],
         "archive_size_bytes": result["archive_size_bytes"],
-        "elapsed_seconds_before_target_teardown": elapsed,
-        "rto_limit_seconds": policy["max_rto_seconds"],
+        "elapsed_seconds_before_target_teardown": round(elapsed, 6),
+        "phase_timings_seconds": result["timings_seconds"],
+        "snapshot_age": age,
+        "snapshot_age_limit_seconds": policy["max_snapshot_age_seconds"],
+        "rehearsal_limit_seconds": policy["max_rehearsal_seconds"],
         "row_integrity": row_integrity,
         "source_snapshot": result["source_snapshot"],
         "rpo": "SNAPSHOT_OBSERVED_NOT_DURABLE_RPO_CERTIFIED",

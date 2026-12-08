@@ -789,7 +789,8 @@ def main(argv=None, authorized_local=None):
     workdir = os.path.abspath(args.workdir)
     os.chmod(workdir, 0o711)
 
-    t_backup_start = time.time()
+    t_backup_start = time.monotonic()
+    t_snapshot_requested = t_backup_start
     ext_allowlist = [e.strip() for e in args.extensions_allowlist.split(',') if e.strip()]
 
     scoped = args.mode == 'fullscope' or args.scoped_dump
@@ -800,6 +801,7 @@ def main(argv=None, authorized_local=None):
     # All scoped source reads and pg_dump share the live exported transaction.
     # Global role metadata and sequences have additional non-MVCC limitations.
     with source_context as (source_read, snapshot_meta):
+        t_snapshot_ready = time.monotonic()
         head = sql(source_read, "SELECT version FROM public.flyway_schema_history WHERE success AND version IS NOT NULL "
                                 "ORDER BY installed_rank DESC LIMIT 1")
         if head != args.expected_flyway:
@@ -812,7 +814,9 @@ def main(argv=None, authorized_local=None):
             schemas = os.environ['G1_APPROVED_DUMP_SCHEMAS'].split(',')
             source_integrity = integrity.collect(source_read, schemas, salt)
             dump_args += ['--snapshot=' + source_read['snapshot']]
+        t_dump_start = time.monotonic()
         must(dump_args, 'BACKUP_FAILED', env=source_read['env'], capture=False)
+        t_dump_end = time.monotonic()
         if os.path.getsize(archive) == 0:
             fail('EMPTY_BACKUP')
         if authorized_local is not None and os.path.getsize(archive) > authorized_local['max_archive_bytes']:
@@ -820,7 +824,7 @@ def main(argv=None, authorized_local=None):
         with open(archive, 'rb') as stream:
             sha = hashlib.file_digest(stream, 'sha256').hexdigest()
         backup_utc = datetime.now(timezone.utc).isoformat(timespec='seconds')
-        t_backup_end = time.time()
+        t_backup_end = time.monotonic()
 
         cat = capture_source_catalog(source_read, workdir)
         manifest_sql, manifest_meta = build_roles_manifest(source_read, workdir, args.roles_manifest_ref)
@@ -829,7 +833,7 @@ def main(argv=None, authorized_local=None):
             r for r in sql(source_read, "SELECT rolname FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 1").splitlines() if r)
         if scoped and source_integrity['sequences'] != integrity.sequence_observations(source_read, source_integrity['inventory']):
             fail('INTEGRITY_SEQUENCE_CHANGED_DURING_SOURCE_CAPTURE')
-    t_catalog_end = time.time()
+    t_catalog_end = time.monotonic()
 
     # ---- target preparation ----
     assert_target_empty(tgt)
@@ -843,9 +847,9 @@ def main(argv=None, authorized_local=None):
     if scoped and dropped['platform_schema_object']:
         fail('DUMP_SCOPE_UNEXPECTED_PLATFORM_OBJECT')
     toc_path = write_toc(kept, workdir)
-    t_restore_start = time.time()
+    t_restore_start = time.monotonic()
     restore(tgt, archive, toc_path, ext_allowlist)
-    t_restore_end = time.time()
+    t_restore_end = time.monotonic()
 
     # Normalize schema ownership to source values (public exists on the target
     # with a platform-default owner; user schemas come with their dump owner).
@@ -859,7 +863,7 @@ def main(argv=None, authorized_local=None):
              env=tgt['env'], capture=True)
 
     # ---- verification ----
-    t_verify_start = time.time()
+    t_verify_start = time.monotonic()
     evidence = {
         'result': 'FULL_SCOPE_RESTORE_REHEARSAL_PASS_NOT_G1_CERTIFIED',
         'mode': args.mode,
@@ -870,9 +874,15 @@ def main(argv=None, authorized_local=None):
         'archive_size_bytes': os.path.getsize(archive),
         'backup_utc': backup_utc,
         'timings_seconds': {
-            'backup': round(t_backup_end - t_backup_start, 1),
-            'source_catalog_capture': round(t_catalog_end - t_backup_end, 1),
-            'restore': round(t_restore_end - t_restore_start, 1),
+            'backup': round(t_backup_end - t_backup_start, 6),
+            'snapshot_handshake_upper_bound': round(t_snapshot_ready - t_snapshot_requested, 6),
+            'source_pre_dump_checks_and_integrity': round(t_dump_start - t_snapshot_ready, 6),
+            'pg_dump': round(t_dump_end - t_dump_start, 6),
+            'archive_size_and_hash': round(t_backup_end - t_dump_end, 6),
+            'target_preparation': round(t_restore_start - t_catalog_end, 6),
+            'source_catalog_capture': round(t_catalog_end - t_backup_end, 6),
+            'restore': round(t_restore_end - t_restore_start, 6),
+            'target_owner_normalization': round(t_verify_start - t_restore_end, 6),
         },
         'rpo_anchor': ('source snapshot observation; not a durable recovery point' if scoped else
                        'backup_utc (completion of legacy synthetic dump)'),
@@ -899,11 +909,25 @@ def main(argv=None, authorized_local=None):
             evidence['row_integrity'] = integrity.compare(source_integrity, restored_integrity)
     deltas = verify(tgt, cat, evidence)
     evidence['count_estimate_deltas_sample'] = deltas[:20]
-    t_verify_end = time.time()
-    evidence['timings_seconds']['verify'] = round(t_verify_end - t_verify_start, 1)
-    evidence['timings_seconds']['rto_total_measured'] = round(t_verify_end - t_backup_start, 1)
+    t_verify_end = time.monotonic()
+    evidence['timings_seconds']['verify'] = round(t_verify_end - t_verify_start, 6)
+    evidence['timings_seconds']['rto_total_measured'] = round(t_verify_end - t_backup_start, 6)
+    if scoped:
+        # Measured on one runner clock, NOT by subtracting source wall clock.
+        # Before-export request to verified target is a conservative upper
+        # bound on snapshot age at verification, not business data-loss RPO.
+        age = t_verify_end - t_snapshot_requested
+        evidence['snapshot_age'] = {
+            'upper_bound_seconds_at_verification': round(age, 6),
+            'method': 'MONOTONIC_BEFORE_EXPORT_TO_VERIFIED_TARGET',
+            'durable_rpo_certified': False,
+        }
+        if authorized_local is not None and age > authorized_local['max_snapshot_age_seconds']:
+            fail('AUTHORIZED_SNAPSHOT_AGE_LIMIT_EXCEEDED')
 
+    t_archive_cleanup_start = time.monotonic()
     td = teardown(workdir)
+    evidence['timings_seconds']['archive_cleanup'] = round(time.monotonic() - t_archive_cleanup_start, 6)
     if authorized_local is not None and not td['archive_destroyed']:
         fail('AUTHORIZED_ARCHIVE_CLEANUP_FAILED')
     evidence['teardown'] = td

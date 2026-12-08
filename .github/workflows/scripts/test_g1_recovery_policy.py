@@ -45,7 +45,7 @@ class RecoveryPolicyTests(unittest.TestCase):
             "G1_RECOVERY_SIGNER_KEY_SHA256": hashlib.sha256(self.pub.read_bytes()).hexdigest(),
         }
         self.policy = {
-            "version": 2, "purpose": "LIMITED_RESTORE_REHEARSAL",
+            "version": 3, "purpose": "LIMITED_RESTORE_REHEARSAL",
             "change_ticket": "G1-CHG-101", "repository": "snadaiapp-png/SNAD",
             "sha": "a" * 40, "run_id": "123", "run_attempt": "1",
             "not_before": "2026-12-07T11:00:00Z", "expires": "2026-12-07T13:00:00Z",
@@ -57,11 +57,14 @@ class RecoveryPolicyTests(unittest.TestCase):
             "schemas": ["public", "audit"], "flyway": "20261111.1",
             "extensions": ["btree_gist", "pgcrypto"], "tmpfs_mib": 512,
             "max_source_bytes": 50000000, "max_archive_bytes": 10000000,
-            "max_rto_seconds": 600,
+            "max_rehearsal_seconds": 600, "max_snapshot_age_seconds": 300,
+            "max_tmpfs_used_bytes": 480 * 1024 * 1024,
+            "min_host_available_bytes": 2048 * 1024 * 1024,
             "limitations_accepted": [
                 "NO_DURABLE_BACKUP", "NO_G1_CERTIFICATION",
                 "LOGICAL_ROW_HASH_PARITY_NOT_PHYSICAL_OR_DURABLE_PROOF", "NO_SECURE_ERASE_ATTESTATION",
-                "NON_MVCC_SEQUENCE_OBSERVATIONS_NOT_QUIESCENCE_PROOF", "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS"],
+                "NON_MVCC_SEQUENCE_OBSERVATIONS_NOT_QUIESCENCE_PROOF", "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS",
+                "SAMPLED_RESOURCE_LIMITS_NOT_CONTINUOUS_PEAK_PROOF", "REHEARSAL_TIME_NOT_BUSINESS_RTO_OR_DURABLE_RPO"],
         }
 
     def sign(self, raw=None):
@@ -128,6 +131,23 @@ class RecoveryPolicyTests(unittest.TestCase):
         self.policy["max_archive_bytes"] = 999999999
         self.sign()
         self.rejected("RECOVERY_POLICY_CAPACITY_INVALID")
+
+    def test_invalid_signed_resource_and_time_budgets(self):
+        for key, value in (("max_tmpfs_used_bytes", 513*1024*1024),
+                           ("min_host_available_bytes", 1),
+                           ("max_snapshot_age_seconds", 601),
+                           ("max_rehearsal_seconds", 5401)):
+            with self.subTest(key=key):
+                old = self.policy[key]
+                self.policy[key] = value
+                self.sign()
+                self.rejected("RECOVERY_POLICY_CAPACITY_INVALID")
+                self.policy[key] = old
+
+    def test_v2_policy_not_reusable(self):
+        self.policy["version"] = 2
+        self.sign()
+        self.rejected("RECOVERY_POLICY_RUN_BINDING_MISMATCH")
 
     def test_scope_limitation_must_be_explicit(self):
         self.policy["limitations_accepted"] = []

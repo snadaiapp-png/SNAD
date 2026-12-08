@@ -198,6 +198,25 @@ def main():
                 and result["source_snapshot"]["snapshot_observed_utc"],
                 "INTEGRATION_SNAPSHOT_INTEGRITY_UNVERIFIED")
         print("SCOPED_PIPELINE_TRANSACTION_CONSISTENT_INTEGRITY=PASS")
+        age = result["snapshot_age"]
+        phases = result["timings_seconds"]
+        require(age["method"] == "MONOTONIC_BEFORE_EXPORT_TO_VERIFIED_TARGET"
+                and age["upper_bound_seconds_at_verification"] > 0
+                and not age["durable_rpo_certified"]
+                and age["upper_bound_seconds_at_verification"] == phases["rto_total_measured"],
+                "INTEGRATION_SNAPSHOT_AGE_EVIDENCE_INVALID")
+        require(all(phases[key] >= 0 for key in ("snapshot_handshake_upper_bound",
+                "source_pre_dump_checks_and_integrity", "pg_dump", "archive_size_and_hash",
+                "source_catalog_capture", "target_preparation", "restore",
+                "target_owner_normalization", "verify", "archive_cleanup")),
+                "INTEGRATION_PHASE_EVIDENCE_INVALID")
+        require(abs(sum(phases[key] for key in ("snapshot_handshake_upper_bound",
+                "source_pre_dump_checks_and_integrity", "pg_dump", "archive_size_and_hash",
+                "source_catalog_capture", "target_preparation", "restore",
+                "target_owner_normalization", "verify")) - phases["rto_total_measured"]) < 0.001,
+                "INTEGRATION_PHASE_TOTAL_MISMATCH")
+        print("SCOPED_PIPELINE_MONOTONIC_PHASE_AND_SNAPSHOT_AGE_EVIDENCE=PASS")
+        print(json.dumps({"timings_seconds": phases, "snapshot_age": age}, sort_keys=True))
         require(result["archive_scope"]["selection"] == "explicit_schema_allowlist_at_dump"
                 and result["archive_scope"]["schema_count"] == 2
                 and result["toc_dropped"]["platform_schema_object"] == 0,
