@@ -24,6 +24,7 @@ class IntakeTests(fixture.RecoveryPolicyTests):
             "version":1,"purpose":intake.PURPOSE,"repository":intake.REPO,
             "sha":self.policy["sha"],"change_ticket":"G1-CHG-101",
             "decision_ref":"fixture-metadata-read-123",
+            "data_custody":"APPROVED_ENCRYPTED_LOCAL_REVIEW_STORAGE",
             **{k:self.policy[k] for k in ("not_before","expires","source_host",
                 "source_port","source_database","source_user","source_system_id",
                 "source_ca_sha256","schemas")}}
