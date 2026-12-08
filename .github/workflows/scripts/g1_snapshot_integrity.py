@@ -122,7 +122,7 @@ def inventory(conn, schemas):
         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE c.relkind IN ('r','p','m','f','S') AND n.nspname IN (""" + selection + ")"))
     require(not any(row[2] == "f" for row in data), "INTEGRITY_FOREIGN_TABLE_UNSUPPORTED")
-    return data
+    return sorted(data, key=lambda row: (row[0], row[1]))
 
 
 def stream_table(conn, schema, relation, salt, kind):
