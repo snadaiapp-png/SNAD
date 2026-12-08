@@ -11,6 +11,7 @@ on:
       - '.github/workflows/scripts/test_g1_recovery_policy.py'
       - '.github/workflows/scripts/g1_authorized_ephemeral_restore.py'
       - '.github/workflows/scripts/g1_provision_protected_pg17.sh'
+      - '.github/workflows/scripts/g1_prepare_no_swap_runner.sh'
       - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
   workflow_dispatch:
     inputs:
@@ -38,6 +39,10 @@ jobs:
           set -euo pipefail
           cd .github/workflows/scripts
           bash -n g1_provision_protected_pg17.sh
+          bash -n g1_prepare_no_swap_runner.sh
+          # Prove a self-hosted context fails before any privileged action.
+          if output="$(RUNNER_ENVIRONMENT=self-hosted bash g1_prepare_no_swap_runner.sh 2>&1)"; then exit 1; fi
+          grep -q 'RECOVERY_SWAP_PREP_REQUIRES_DISPOSABLE_HOSTED_RUNNER' <<< "$output"
           python3 -m py_compile g1_recovery_policy.py g1_authorized_ephemeral_restore.py g1_fullscope_restore_pipeline.py
           python3 test_g1_recovery_policy.py
       - name: Reject production mode from unapproved PR context
@@ -67,6 +72,9 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
+      - name: Prepare and verify disposable runner with swap disabled (no source credentials)
+        shell: bash
+        run: bash .github/workflows/scripts/g1_prepare_no_swap_runner.sh
       - name: Run real separate-UID and outbound network isolation preflight
         run: bash .github/workflows/scripts/g1_provision_protected_pg17.sh g1-protected-target-isolation.json isolation-preflight
       - name: Upload isolation metadata only
@@ -107,6 +115,9 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y -qq postgresql-17 postgresql-client-17
+      - name: Prepare and verify disposable runner with swap disabled (no source credentials)
+        shell: bash
+        run: bash .github/workflows/scripts/g1_prepare_no_swap_runner.sh
       - name: Authorized same-job limited production-derived rehearsal
         shell: bash
         env:
