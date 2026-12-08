@@ -14,6 +14,9 @@ on:
       - '.github/workflows/scripts/g1_prepare_no_swap_runner.sh'
       - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
       - '.github/workflows/scripts/g1_snapshot_integrity.py'
+      - '.github/workflows/scripts/g1_recovery_metrics.py'
+      - '.github/workflows/scripts/g1_metrics_fixture.py'
+      - '.github/workflows/scripts/test_g1_recovery_metrics.py'
   workflow_dispatch:
     inputs:
       change_ticket:
@@ -45,7 +48,9 @@ jobs:
           if output="$(RUNNER_ENVIRONMENT=self-hosted bash g1_prepare_no_swap_runner.sh 2>&1)"; then exit 1; fi
           grep -q 'RECOVERY_SWAP_PREP_REQUIRES_DISPOSABLE_HOSTED_RUNNER' <<< "$output"
           python3 -m py_compile g1_recovery_policy.py g1_authorized_ephemeral_restore.py g1_fullscope_restore_pipeline.py g1_snapshot_integrity.py
+          python3 -m py_compile g1_recovery_metrics.py g1_metrics_fixture.py
           python3 test_g1_recovery_policy.py
+          python3 test_g1_recovery_metrics.py
       - name: Reject production mode from unapproved PR context
         shell: bash
         run: |
@@ -76,8 +81,32 @@ jobs:
       - name: Prepare and verify disposable runner with swap disabled (no source credentials)
         shell: bash
         run: bash .github/workflows/scripts/g1_prepare_no_swap_runner.sh
-      - name: Run real separate-UID and outbound network isolation preflight
-        run: bash .github/workflows/scripts/g1_provision_protected_pg17.sh g1-protected-target-isolation.json isolation-preflight
+      - name: Run monitored isolation and synthetic dump/restore lifecycle
+        run: python3 .github/workflows/scripts/g1_recovery_metrics.py g1-protected-target-isolation.json isolation-preflight
+      - name: Verify measured fixture and lifecycle evidence
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          r = json.loads(Path("g1-protected-target-isolation.json").read_text())
+          m, f = r["lifecycle_metrics"], r["synthetic_fixture_recovery"]
+          assert r["result"] == "PASS_NOT_G1_CERTIFIED"
+          assert r["target_shutdown_storage_removal_firewall_account_cleanup_verified"]
+          assert m["tmpfs_sample_count"] >= 1 and m["sample_count"] >= 2
+          assert 0 < m["tmpfs_peak_used_bytes_sampled"] <= m["tmpfs_used_bytes_limit"]
+          assert m["host_min_available_bytes_sampled"] >= m["host_min_available_bytes_limit"]
+          assert 0 < m["elapsed_seconds"] <= m["elapsed_limit_seconds"]
+          assert 0 < r["cleanup_seconds"] <= m["elapsed_seconds"]
+          assert f["rows_compared"] == 4096 and f["result"] == "MATCH"
+          assert f["archive_size_bytes"] > 0
+          assert all(v >= 0 for v in f["phase_timings_seconds"].values())
+          assert f["snapshot_age_upper_bound_seconds"] > 0
+          assert not m["business_rto_certified"] and not m["durable_rpo_certified"]
+          print("RECOVERY_SYNTHETIC_PHASES_AND_RESOURCE_EVIDENCE=PASS")
+          print(json.dumps({"lifecycle_metrics":m,"synthetic_fixture_recovery":f,
+                            "cleanup_seconds":r["cleanup_seconds"]},sort_keys=True))
+          PY
       - name: Upload isolation metadata only
         uses: actions/upload-artifact@v4
         with:
@@ -134,7 +163,7 @@ jobs:
           umask 077
           ulimit -c 0
           export PATH="/usr/lib/postgresql/17/bin:$PATH"
-          bash .github/workflows/scripts/g1_provision_protected_pg17.sh g1-authorized-recovery-metadata.json authorized-production-rehearsal
+          python3 .github/workflows/scripts/g1_recovery_metrics.py g1-authorized-recovery-metadata.json authorized-production-rehearsal
       - name: Upload only post-teardown whitelisted metadata
         if: success()
         uses: actions/upload-artifact@v4
