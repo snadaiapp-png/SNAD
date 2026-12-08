@@ -11,6 +11,8 @@ on:
       - '.github/workflows/scripts/g1_scoped_ephemeral_integration.py'
       - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
       - '.github/workflows/scripts/g1_snapshot_integrity.py'
+      - '.github/workflows/scripts/g1_executable_catalog.py'
+      - '.github/workflows/scripts/test_g1_executable_catalog.py'
       - '.github/workflows/scripts/test_fullscope_rehearsal.py'
   workflow_dispatch:
     inputs:

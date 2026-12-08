@@ -45,7 +45,7 @@ class RecoveryPolicyTests(unittest.TestCase):
             "G1_RECOVERY_SIGNER_KEY_SHA256": hashlib.sha256(self.pub.read_bytes()).hexdigest(),
         }
         self.policy = {
-            "version": 3, "purpose": "LIMITED_RESTORE_REHEARSAL",
+            "version": 4, "purpose": "LIMITED_RESTORE_REHEARSAL",
             "change_ticket": "G1-CHG-101", "repository": "snadaiapp-png/SNAD",
             "sha": "a" * 40, "run_id": "123", "run_attempt": "1",
             "not_before": "2026-12-07T11:00:00Z", "expires": "2026-12-07T13:00:00Z",
@@ -58,13 +58,17 @@ class RecoveryPolicyTests(unittest.TestCase):
             "extensions": ["btree_gist", "pgcrypto"], "tmpfs_mib": 512,
             "max_source_bytes": 50000000, "max_archive_bytes": 10000000,
             "max_rehearsal_seconds": 600, "max_snapshot_age_seconds": 300,
+            "executable_catalog_sha256": "d"*64, "role_catalog_sha256": "e"*64,
             "max_tmpfs_used_bytes": 480 * 1024 * 1024,
             "min_host_available_bytes": 2048 * 1024 * 1024,
             "limitations_accepted": [
                 "NO_DURABLE_BACKUP", "NO_G1_CERTIFICATION",
                 "LOGICAL_ROW_HASH_PARITY_NOT_PHYSICAL_OR_DURABLE_PROOF", "NO_SECURE_ERASE_ATTESTATION",
                 "NON_MVCC_SEQUENCE_OBSERVATIONS_NOT_QUIESCENCE_PROOF", "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS",
-                "SAMPLED_RESOURCE_LIMITS_NOT_CONTINUOUS_PEAK_PROOF", "REHEARSAL_TIME_NOT_BUSINESS_RTO_OR_DURABLE_RPO"],
+                "SAMPLED_RESOURCE_LIMITS_NOT_CONTINUOUS_PEAK_PROOF", "REHEARSAL_TIME_NOT_BUSINESS_RTO_OR_DURABLE_RPO",
+                "EXECUTION_SANDBOX_NOT_VM_CUSTODY_ATTESTATION",
+                "SIGNED_CATALOG_REVIEW_NOT_SEMANTIC_SAFETY_PROOF",
+                "TARGET_ROLE_ATTRIBUTES_AND_GRANTOR_NORMALIZED"],
         }
 
     def sign(self, raw=None):
@@ -148,6 +152,22 @@ class RecoveryPolicyTests(unittest.TestCase):
         self.policy["version"] = 2
         self.sign()
         self.rejected("RECOVERY_POLICY_RUN_BINDING_MISMATCH")
+
+    def test_v3_policy_not_reusable(self):
+        self.policy["version"] = 3
+        self.sign()
+        self.rejected("RECOVERY_POLICY_RUN_BINDING_MISMATCH")
+
+    def test_catalog_digest_required_and_valid(self):
+        for field in ("executable_catalog_sha256","role_catalog_sha256"):
+            with self.subTest(field=field):
+                original = self.policy.pop(field)
+                self.sign()
+                self.rejected("RECOVERY_POLICY_FIELDS_INVALID")
+                self.policy[field] = "not-a-digest"
+                self.sign()
+                self.rejected("RECOVERY_POLICY_CATALOG_DIGEST_INVALID")
+                self.policy[field] = original
 
     def test_scope_limitation_must_be_explicit(self):
         self.policy["limitations_accepted"] = []

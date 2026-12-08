@@ -99,6 +99,7 @@ if mode == "isolation-preflight":
     evidence = {"scope":"ISOLATION_PREFLIGHT_NO_PRODUCTION", "result":"PASS_NOT_G1_CERTIFIED",
                 "distinct_os_uid":True, "runner_private_read_rejected":True,
                 "new_target_tcp_connections_rejected":True, "source_access":False,
+                "execution_sandbox_live_probe":"PASS",
                 "synthetic_fixture_recovery":json.loads(sys.argv[4])}
 else:
     evidence = json.loads(sys.argv[3])
@@ -185,7 +186,8 @@ as_pg "$pgbin/initdb" -D "$target/data" -U g1_restore_admin --auth-local=scram-s
 sudo -n rm -- "$target/pw"
 rm -- "$root/private/pw"
 stage=TARGET_START
-as_pg "$pgbin/pg_ctl" -D "$target/data" -o "-p 55439 -k $target/socket -c listen_addresses=127.0.0.1 -c unix_socket_permissions=0700 -c password_encryption=scram-sha-256 -c logging_collector=off -c log_statement=none" -l "$target/server.log" -w -t 30 start >/dev/null 2>&1
+test "$(stat -c '%u:%a' /usr/local/bin/g1-recovery-sandbox)" = "0:755"
+as_pg /usr/local/bin/g1-recovery-sandbox "$target" -- "$pgbin/pg_ctl" -D "$target/data" -o "-p 55439 -c unix_socket_directories= -c listen_addresses=127.0.0.1 -c dynamic_shared_memory_type=mmap -c password_encryption=scram-sha-256 -c logging_collector=off -c log_statement=none" -l "$target/server.log" -w -t 30 start >/dev/null 2>&1
 started=1
 stage=TARGET_SQL_IDENTITY
 query() {
@@ -193,6 +195,7 @@ query() {
 }
 test "$(query "SELECT current_setting('server_version_num')::int/10000")" = 17
 test "$(query "SELECT current_setting('listen_addresses')")" = 127.0.0.1
+test -z "$(query "SHOW unix_socket_directories")"
 test "$(query "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL OR auth_method IS DISTINCT FROM 'scram-sha-256'")" = 0
 test "$(query "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','S','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema','pg_toast')")" = 0
 live_id="$(query 'SELECT system_identifier::text FROM pg_control_system()')"
@@ -219,6 +222,8 @@ fi
 test "$(query 'SELECT 1')" = 1
 echo "PROTECTED_TARGET_DISTINCT_UID_AND_PRIVATE_READ_AND_EGRESS_TEST=PASS"
 stage=SHARED_TARGET_RECHECK_OR_AUTHORIZED_REHEARSAL
+# Exercise the inherited controls in a real server-side child before source access.
+PYTHONDONTWRITEBYTECODE=1 python3 "$here/g1_sandbox_probe.py" "$root" "$account"
 # Test-only fault injection pauses with actual PostgreSQL and firewall rules.
 if [[ -n "${G1_RECOVERY_TEST_PAUSE:-}" ]]; then
   test "$mode" = isolation-preflight
