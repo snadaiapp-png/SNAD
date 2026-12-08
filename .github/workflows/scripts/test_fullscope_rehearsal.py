@@ -324,6 +324,20 @@ def main():
             finally:
                 sql("REVOKE SELECT ON audit.access_log FROM authenticated", db='syn_target')
 
+            # The old verifier ignored is_grantable and all column ACLs.
+            sql("GRANT SELECT ON public.crm_contacts TO sanad WITH GRANT OPTION", db='syn_target')
+            try:
+                all_ok &= expect_catalog_mismatch('T16_grant_option_escalation_rejected',
+                                                  'GRANTS_PARITY_MISMATCH')
+            finally:
+                sql("REVOKE GRANT OPTION FOR SELECT ON public.crm_contacts FROM sanad", db='syn_target')
+            sql("GRANT SELECT (email) ON public.crm_contacts TO authenticated", db='syn_target')
+            try:
+                all_ok &= expect_catalog_mismatch('T17_column_acl_escalation_rejected',
+                                                  'GRANTS_PARITY_MISMATCH')
+            finally:
+                sql("REVOKE SELECT (email) ON public.crm_contacts FROM authenticated", db='syn_target')
+
             # Changing only future-object grants must fail, even if current
             # table grants match exactly.
             sql("ALTER DEFAULT PRIVILEGES FOR ROLE supabase_admin IN SCHEMA public "
