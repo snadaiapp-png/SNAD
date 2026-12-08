@@ -11,6 +11,8 @@ on:
       - '.github/workflows/g1-production-restore-fullscope.yml'
       - '.github/workflows/scripts/g1_fullscope_restore_pipeline.py'
       - '.github/workflows/scripts/g1_snapshot_integrity.py'
+      - '.github/workflows/scripts/g1_executable_catalog.py'
+      - '.github/workflows/scripts/test_g1_executable_catalog.py'
       - '.github/workflows/scripts/test_fullscope_rehearsal.py'
   workflow_dispatch:
     inputs:
