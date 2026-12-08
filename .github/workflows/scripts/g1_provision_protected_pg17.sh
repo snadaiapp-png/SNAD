@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # G1-CHG-101: separate OS identity and restricted network for a transient target.
 # Isolation preflight has no secrets. Production mode requires signed policy.
-set -euo pipefail
+set -Eeuo pipefail
+stage=INITIAL_ARGUMENTS
+# Report only controlled stage/line/status; never BASH_COMMAND or shell xtrace.
+trap 'rc=$?; printf "RECOVERY_PREFLIGHT_FAILURE stage=%s line=%s rc=%s\n" "$stage" "$LINENO" "$rc" >&2' ERR
 umask 077
 export LC_ALL=C
 ulimit -c 0
@@ -12,6 +15,7 @@ test ! -e "$report"
 here="$(cd "$(dirname "$0")" && pwd)"
 pgbin=/usr/lib/postgresql/17/bin
 export PATH="$pgbin:/usr/bin:/bin:/usr/sbin:/sbin"
+stage=MODE_AND_UID
 test "$(id -u)" -ne 0
 case "$mode" in
   isolation-preflight)
@@ -27,11 +31,16 @@ case "$mode" in
   *) exit 1 ;;
 esac
 [[ "$capacity" =~ ^[0-9]+$ && "$capacity" -ge 512 && "$capacity" -le 8192 ]]
-# Fail closed if process memory could be swapped. Never change the host swap policy.
-test "$(wc -l < /proc/swaps)" -eq 1
+# Fail closed if process memory could be swapped. Never change host swap policy.
+stage=HOST_MEMORY_PREFLIGHT
+test -r /proc/swaps
+swap_lines="$(wc -l < /proc/swaps)"
 avail="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
-[[ "$avail" =~ ^[0-9]+$ ]]
-test "$avail" -ge "$(( (capacity + 2048) * 1024 ))"
+[[ "$swap_lines" =~ ^[0-9]+$ && "$avail" =~ ^[0-9]+$ ]]
+printf 'RECOVERY_HOST_PREFLIGHT swap_entries=%s mem_available_kib=%s required_kib=%s\n' "$((swap_lines - 1))" "$avail" "$(( (capacity + 2048) * 1024 ))"
+test "$swap_lines" -eq 1 || { echo "RECOVERY_HOST_SWAP_ACTIVE_OR_UNKNOWN"; exit 1; }
+test "$avail" -ge "$(( (capacity + 2048) * 1024 ))" || { echo "RECOVERY_RUNNER_MEMORY_LIMIT"; exit 1; }
+stage=TEMP_ROOT_CREATION
 root="$(mktemp -d /tmp/g1-target.XXXXXXXX)"
 account="g1pg$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-12)"
 target="$root/target"
@@ -47,7 +56,7 @@ as_pg() {
 }
 cleanup() {
   local rc=$?
-  trap - EXIT
+  trap - EXIT ERR
   set +e
   if [[ "$created" = 1 ]]; then
     if [[ "$started" = 1 ]] || sudo -n test -f "$target/data/postmaster.pid"; then
@@ -105,6 +114,7 @@ PY
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+stage=PRIVATE_TMPFS_MOUNT
 # Traversal only: separate private directories below the memory-backed mount.
 sudo -n mount -t tmpfs -o "size=${capacity}m,noswap,nodev,nosuid,noexec,mode=0711,uid=$(id -u),gid=$(id -g)" tmpfs "$root"
 test "$(findmnt -n -o FSTYPE --mountpoint "$root")" = tmpfs
@@ -113,6 +123,7 @@ for opt in noswap nodev nosuid noexec; do
   case ",$opts," in *,"$opt",*) ;; *) exit 1 ;; esac
 done
 test "$(stat -c '%a:%u:%g' "$root")" = "711:$(id -u):$(id -g)"
+stage=TARGET_OS_ACCOUNT
 mkdir -m 700 "$root/private"
 test ! "$(id "$account" 2>/dev/null || true)"
 sudo -n useradd --system --user-group --no-create-home --home-dir "$target" --shell /usr/sbin/nologin "$account"
@@ -122,6 +133,7 @@ target_uid="$(id -u "$account")"
 test "$(id -G "$account" | wc -w)" -eq 1
 sudo -n install -d -m 700 -o "$account" -g "$account" "$target"
 as_pg mkdir -m 700 "$target/socket"
+stage=TARGET_FIREWALL
 # New outbound IPv4 connections are refused for the target account; only
 # replies on established connections are allowed. All IPv6 is refused.
 sudo -n iptables -w -I OUTPUT 1 -m owner --uid-owner "$target_uid" -j REJECT
@@ -132,12 +144,14 @@ v6=1
 sudo -n iptables -w -C OUTPUT -m owner --uid-owner "$target_uid" -j REJECT
 sudo -n iptables -w -C OUTPUT -m owner --uid-owner "$target_uid" -m conntrack --ctstate ESTABLISHED -j ACCEPT
 sudo -n ip6tables -w -C OUTPUT -m owner --uid-owner "$target_uid" -j REJECT
+stage=TARGET_PRIVATE_READ_TEST
 # Real negative filesystem test from the target account.
 printf '%s\n' 'runner-private-fixture-not-a-secret' > "$root/private/sentinel"
 if as_pg cat "$root/private/sentinel" >/dev/null 2>&1; then
   echo "RECOVERY_TARGET_PRIVATE_READ_ACCEPTED"; exit 1
 fi
 rm -- "$root/private/sentinel"
+stage=TARGET_INITDB
 # Password is generated into a runner-only file, copied only for initdb,
 # and never inherited from the production source or passed in argv.
 python3 - "$root" <<'PY'
@@ -152,8 +166,10 @@ sudo -n install -m 600 -o "$account" -g "$account" "$root/private/pw" "$target/p
 as_pg "$pgbin/initdb" -D "$target/data" -U g1_restore_admin --auth-local=scram-sha-256 --auth-host=scram-sha-256 --pwfile="$target/pw" --encoding=UTF8 --locale=C > "$root/private/init.log" 2>&1
 sudo -n rm -- "$target/pw"
 rm -- "$root/private/pw"
+stage=TARGET_START
 as_pg "$pgbin/pg_ctl" -D "$target/data" -o "-p 55439 -k $target/socket -c listen_addresses=127.0.0.1 -c unix_socket_permissions=0700 -c password_encryption=scram-sha-256 -c logging_collector=off -c log_statement=none" -l "$target/server.log" -w -t 30 start >/dev/null 2>&1
 started=1
+stage=TARGET_SQL_IDENTITY
 query() {
   env -i PATH="$pgbin:/usr/bin:/bin" HOME="$root/private" LC_ALL=C PGHOST=127.0.0.1 PGPORT=55439 PGUSER=g1_restore_admin PGDATABASE=postgres PGPASSFILE="$root/pgpass" PGSSLMODE=disable PGCONNECT_TIMEOUT=5 "$pgbin/psql" -X -A -t -w -v ON_ERROR_STOP=1 -c "$1" 2>/dev/null
 }
@@ -167,6 +183,7 @@ local_id="$(as_pg "$pgbin/pg_controldata" "$target/data" | awk -F: '/^Database s
 pid="$(as_pg head -n1 "$target/data/postmaster.pid")"
 [[ "$pid" =~ ^[1-9][0-9]*$ ]]
 test "$(stat -c %u "/proc/$pid")" = "$target_uid"
+stage=TARGET_EGRESS_TEST
 # An actual target-originated TCP connection to its listening local server
 # must fail, while the runner can connect. No external endpoint is contacted.
 as_pg python3 - <<'PY'
@@ -183,6 +200,7 @@ if env -i PATH="$pgbin:/usr/bin:/bin" HOME="$root/private" LC_ALL=C PGHOST=127.0
 fi
 test "$(query 'SELECT 1')" = 1
 echo "PROTECTED_TARGET_DISTINCT_UID_AND_PRIVATE_READ_AND_EGRESS_TEST=PASS"
+stage=SHARED_TARGET_RECHECK_OR_AUTHORIZED_REHEARSAL
 if [[ "$mode" = authorized-production-rehearsal ]]; then
   production_result="$(PYTHONDONTWRITEBYTECODE=1 python3 "$here/g1_authorized_ephemeral_restore.py" "$root" "$live_id" "$account")"
   test -n "$production_result"
