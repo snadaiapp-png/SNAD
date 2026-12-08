@@ -730,7 +730,7 @@ def teardown(workdir):
 
 
 # ---------------------------------------------------------------- main
-def main():
+def main(argv=None, authorized_local=None):
     global REDACT_DB_ERRORS
     ap = argparse.ArgumentParser()
     ap.add_argument('--scoped-dump', action='store_true', help='exercise protected dump scope in synthetic integration')
@@ -740,21 +740,37 @@ def main():
     ap.add_argument('--expected-flyway', required=True)
     ap.add_argument('--roles-manifest-ref', default='')
     ap.add_argument('--extensions-allowlist', default='btree_gist,pgcrypto')
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     REDACT_DB_ERRORS = args.mode == 'fullscope'
 
-    src_raw = os.environ.get('G1_SOURCE_DATABASE_URL', '')
-    tgt_raw = os.environ.get('G1_TARGET_DATABASE_URL', '')
-    if not src_raw or not tgt_raw:
-        fail('MISSING_CONNECTION_VARIABLES')
+    if authorized_local is None:
+        src_raw = os.environ.get('G1_SOURCE_DATABASE_URL', '')
+        tgt_raw = os.environ.get('G1_TARGET_DATABASE_URL', '')
+        if not src_raw or not tgt_raw:
+            fail('MISSING_CONNECTION_VARIABLES')
 
-    synthetic_precheck(args.mode, src_raw, tgt_raw)
-    sslmode = 'disable' if args.mode == 'synthetic' else 'require'
-    src = parse_db_url(src_raw, 'source', sslmode=sslmode)
-    tgt = parse_db_url(tgt_raw, 'target', sslmode=sslmode)
-    connection_guards(args.mode, src, tgt)
-    target_isolation = ('SYNTHETIC_SAME_CLUSTER_ALLOWED' if args.mode == 'synthetic'
-                        else assert_isolated_target_cluster(src, tgt))
+        synthetic_precheck(args.mode, src_raw, tgt_raw)
+        sslmode = 'disable' if args.mode == 'synthetic' else 'require'
+        src = parse_db_url(src_raw, 'source', sslmode=sslmode)
+        tgt = parse_db_url(tgt_raw, 'target', sslmode=sslmode)
+        connection_guards(args.mode, src, tgt)
+        target_isolation = ('SYNTHETIC_SAME_CLUSTER_ALLOWED' if args.mode == 'synthetic'
+                            else assert_isolated_target_cluster(src, tgt))
+    else:
+        # Only the protected, signature-verifying launcher supplies this
+        # in-process context. No CLI switch or generated "approved target ID".
+        if args.mode != 'fullscope':
+            fail('AUTHORIZED_LOCAL_MODE_INVALID')
+        src, tgt = authorized_local['source'], authorized_local['target']
+        connection_guards(args.mode, src, tgt)
+        source_id = sql(src, 'SELECT system_identifier::text FROM pg_control_system()')
+        target_id = sql(tgt, 'SELECT system_identifier::text FROM pg_control_system()')
+        if (source_id != authorized_local['source_system_id']
+                or target_id != authorized_local['local_system_id']
+                or not target_id.isdecimal() or source_id == target_id
+                or tgt['host'] != '127.0.0.1' or tgt['port'] != '55439'):
+            fail('AUTHORIZED_LOCAL_CLUSTER_IDENTITY_MISMATCH')
+        target_isolation = 'DISTINCT_LOCAL_ID_VERIFIED_UNDER_SIGNED_PROCEDURE'
 
     # Reject managed or otherwise non-empty targets *before* accessing source
     # data for a backup. Repeat immediately before the restore to fail closed
@@ -783,6 +799,8 @@ def main():
     must(dump_args, 'BACKUP_FAILED', env=src['env'], capture=False)
     if os.path.getsize(archive) == 0:
         fail('EMPTY_BACKUP')
+    if authorized_local is not None and os.path.getsize(archive) > authorized_local['max_archive_bytes']:
+        fail('AUTHORIZED_ARCHIVE_SIZE_LIMIT_EXCEEDED')
     with open(archive, 'rb') as stream:
         sha = hashlib.file_digest(stream, 'sha256').hexdigest()
     backup_utc = datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -863,6 +881,8 @@ def main():
     evidence['timings_seconds']['rto_total_measured'] = round(t_verify_end - t_backup_start, 1)
 
     td = teardown(workdir)
+    if authorized_local is not None and not td['archive_destroyed']:
+        fail('AUTHORIZED_ARCHIVE_CLEANUP_FAILED')
     evidence['teardown'] = td
     with open(args.evidence, 'w') as f:
         json.dump(evidence, f, indent=2)
