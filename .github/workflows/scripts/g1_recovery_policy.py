@@ -91,10 +91,11 @@ def load_policy(env=None, now=None):
               "data_custody", "source_host", "source_port", "source_database",
               "source_user", "source_system_id", "source_ca_sha256", "schemas",
               "flyway", "extensions", "tmpfs_mib", "max_source_bytes",
-              "max_archive_bytes", "max_rto_seconds", "limitations_accepted"}
+              "max_archive_bytes", "max_rehearsal_seconds", "max_snapshot_age_seconds",
+              "max_tmpfs_used_bytes", "min_host_available_bytes", "limitations_accepted"}
     require(type(policy) is dict and set(policy) == fields,
             "RECOVERY_POLICY_FIELDS_INVALID")
-    require(type(policy["version"]) is int and policy["version"] == 2 and policy["purpose"] == "LIMITED_RESTORE_REHEARSAL"
+    require(type(policy["version"]) is int and policy["version"] == 3 and policy["purpose"] == "LIMITED_RESTORE_REHEARSAL"
             and policy["change_ticket"] == "G1-CHG-101"
             and policy["repository"] == env.get("GITHUB_REPOSITORY")
             and isinstance(policy["sha"], str)
@@ -115,7 +116,8 @@ def load_policy(env=None, now=None):
             and policy["limitations_accepted"] == [
                 "NO_DURABLE_BACKUP", "NO_G1_CERTIFICATION",
                 "LOGICAL_ROW_HASH_PARITY_NOT_PHYSICAL_OR_DURABLE_PROOF", "NO_SECURE_ERASE_ATTESTATION",
-                "NON_MVCC_SEQUENCE_OBSERVATIONS_NOT_QUIESCENCE_PROOF", "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS"],
+                "NON_MVCC_SEQUENCE_OBSERVATIONS_NOT_QUIESCENCE_PROOF", "LOCAL_LOOPBACK_SCRAM_WITHOUT_TLS",
+                "SAMPLED_RESOURCE_LIMITS_NOT_CONTINUOUS_PEAK_PROOF", "REHEARSAL_TIME_NOT_BUSINESS_RTO_OR_DURABLE_RPO"],
             "RECOVERY_POLICY_SCOPE_NOT_AUTHORIZED")
     require(isinstance(policy["source_host"], str)
             and re.fullmatch(r"[a-z0-9.-]{1,253}", policy["source_host"])
@@ -141,9 +143,13 @@ def load_policy(env=None, now=None):
             and re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", policy["flyway"]),
             "RECOVERY_POLICY_SELECTION_INVALID")
     require(all(type(policy[k]) is int and policy[k] > 0 for k in
-                ("tmpfs_mib", "max_source_bytes", "max_archive_bytes", "max_rto_seconds"))
+                ("tmpfs_mib", "max_source_bytes", "max_archive_bytes", "max_rehearsal_seconds",
+                 "max_snapshot_age_seconds", "max_tmpfs_used_bytes", "min_host_available_bytes"))
             and 512 <= policy["tmpfs_mib"] <= 8192
-            and policy["max_rto_seconds"] <= 5400
+            and policy["max_snapshot_age_seconds"] <= policy["max_rehearsal_seconds"] <= 5400
+            and 2048 * 1024 * 1024 <= policy["min_host_available_bytes"]
+            and policy["max_source_bytes"] + policy["max_archive_bytes"] <= policy["max_tmpfs_used_bytes"]
+            and policy["max_tmpfs_used_bytes"] <= policy["tmpfs_mib"] * 1024 * 1024
             and policy["max_source_bytes"] + policy["max_archive_bytes"] <=
                 policy["tmpfs_mib"] * 1024 * 1024 // 2,
             "RECOVERY_POLICY_CAPACITY_INVALID")
