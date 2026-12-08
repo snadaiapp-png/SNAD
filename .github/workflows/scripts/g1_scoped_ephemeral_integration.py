@@ -47,6 +47,30 @@ def test_snapshot_integrity(src, tgt, root):
         CREATE SEQUENCE snapshot_fixture.counter START 11;
         SELECT nextval('snapshot_fixture.counter');
     """)
+    # Reject an unreviewed type before any serialization. No row data needed.
+    pipeline.sql(src, "CREATE TYPE snapshot_fixture.custom_state AS ENUM ('fixture'); "
+                      "CREATE TABLE snapshot_fixture.unsupported (v snapshot_fixture.custom_state)")
+    try:
+        with integrity.exported(src) as (snap, _):
+            try:
+                integrity.collect(snap, scope, salt)
+            except SystemExit as exc:
+                require(str(exc) == "INTEGRITY_UNREVIEWED_TYPE_UNSUPPORTED",
+                        "SNAPSHOT_UNREVIEWED_TYPE_WRONG_FAILURE")
+            else:
+                raise SystemExit("SNAPSHOT_UNREVIEWED_TYPE_ACCEPTED")
+        print("SNAPSHOT_UNREVIEWED_TYPE_REJECTED=PASS")
+    finally:
+        pipeline.sql(src, "DROP TABLE snapshot_fixture.unsupported; DROP TYPE snapshot_fixture.custom_state")
+    # Actual pg_dump must be stopped by the kernel file-size limit.
+    capped = root / "capped-test.dump"
+    result = subprocess.run(["/usr/bin/prlimit", "--fsize=64:64", "--", "pg_dump",
+                             "-Fc", "--schema=snapshot_fixture", "-f", str(capped)],
+                            env=src["env"], capture_output=True, timeout=30)
+    require(result.returncode != 0 and (not capped.exists() or capped.stat().st_size <= 64),
+            "SNAPSHOT_ARCHIVE_LIMIT_NOT_ENFORCED")
+    capped.unlink(missing_ok=True)
+    print("SNAPSHOT_REAL_ARCHIVE_SIZE_LIMIT=PASS")
     archive = root / "snapshot-test.dump"
     try:
         with integrity.exported(src) as (snap, _):
