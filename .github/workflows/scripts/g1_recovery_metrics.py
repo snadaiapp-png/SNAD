@@ -140,15 +140,18 @@ def stop_process(p):
 
 
 def mount_identity(root):
+    found = []
     for line in Path("/proc/self/mountinfo").read_text().splitlines():
         parts = line.split()
         if len(parts) > 7 and parts[4] == str(root):
             sep = parts.index("-")
             require(parts[sep+1] == "tmpfs", "RECOVERY_METRICS_MOUNT_TYPE_CHANGED")
-            require({"nodev", "nosuid", "noexec"} <= set(parts[5].split(",")),
+            flags = set(parts[5].split(",")) | set(parts[sep+3].split(","))
+            require({"nodev", "nosuid", "noexec", "noswap"} <= flags,
                     "RECOVERY_METRICS_MOUNT_FLAGS_CHANGED")
-            return parts[0]
-    return None
+            found.append(parts[0])
+    require(len(found) <= 1, "RECOVERY_METRICS_OVERMOUNT_DETECTED")
+    return found[0] if found else None
 
 
 def supervise(command, control, limits, env, expiry=None):
@@ -210,6 +213,7 @@ def main():
             "RECOVERY_METRICS_MODE_INVALID")
     require(not os.environ.get("G1_RECOVERY_METRICS_CONTROL"), "RECOVERY_METRICS_CONTEXT_PREEXISTS")
     if mode == "authorized-production-rehearsal":
+        require(not os.environ.get("G1_RECOVERY_TEST_PAUSE"), "RECOVERY_FAULT_INJECTION_FORBIDDEN")
         policy, _ = load_policy()
         limits = policy
         expiry = utc(policy["expires"])
@@ -226,8 +230,8 @@ def main():
     os.umask(0o077)
     control = lifecycle.control_path()
     require(not control.exists(), "RECOVERY_METRICS_PENDING_JOURNAL")
-    lifecycle.create_plan(control)
     try:
+        lifecycle.create_plan(control)
         env = dict(os.environ, G1_RECOVERY_METRICS_CONTROL=str(control))
         child_report = control / "child.json"
         metrics = supervise(["bash", str(script), str(child_report), mode],
