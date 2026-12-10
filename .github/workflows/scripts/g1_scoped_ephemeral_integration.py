@@ -344,6 +344,36 @@ def main():
             # A fixture-only local trust connection is deliberately not TLS;
             # the production CLI always requires verify-full.
             bundle = intake.collect(metadata_conn,request,require_tls=False,enforce_window=False)
+            # Exercise the V2 backend guard against a real PostgreSQL 17
+            # snapshot; this local fixture is NOT a Supavisor network proxy.
+            pooler_fixture_request = {**request, "version": 2,
+                "connection_mode": "SUPAVISOR_SESSION",
+                "connection_host": "aws-0-eu-central-1.pooler.supabase.com",
+                "connection_user": "g1_metadata_fixture.abcdefghijklmnopqrst"}
+            transport_bundle = intake.collect(metadata_conn,pooler_fixture_request,
+                                               require_tls=False,enforce_window=False)
+            require(transport_bundle["summary"]["source_host"] == request["source_host"]
+                    and transport_bundle["summary"]["metadata_reader"] == request["source_user"]
+                    and transport_bundle["summary"]["connection_user"] ==
+                        pooler_fixture_request["connection_user"]
+                    and transport_bundle["summary"]["connection_host"] ==
+                        pooler_fixture_request["connection_host"]
+                    and transport_bundle["summary"]["executable_catalog_sha256"] ==
+                        bundle["summary"]["executable_catalog_sha256"]
+                    and transport_bundle["summary"]["role_catalog_sha256"] ==
+                        bundle["summary"]["role_catalog_sha256"],
+                    "INTAKE_TRANSPORT_SUMMARY_OR_DIGEST_MISMATCH")
+            for wrong in ({"source_user":pooler_fixture_request["connection_user"]},
+                          {"source_system_id":"1"}):
+                try:
+                    intake.collect(metadata_conn,{**pooler_fixture_request,**wrong},
+                                   require_tls=False,enforce_window=False)
+                except SystemExit as exc:
+                    require(str(exc)=="CATALOG_INTAKE_SESSION_IDENTITY_MISMATCH",
+                            "INTAKE_BACKEND_IDENTITY_DENIAL_WRONG_TOKEN")
+                else:
+                    raise SystemExit("INTAKE_WRONG_BACKEND_IDENTITY_ACCEPTED")
+            print("SCOPED_METADATA_REAL_PG17_BACKEND_IDENTITY_GUARD=PASS")
             with integrity.exported(src) as (snap,_):
                 require(bundle["summary"]["executable_catalog_sha256"] ==
                         catalog.digest(catalog.executable(snap,scope)) and

@@ -38,6 +38,27 @@ FIELDS = {"version", "purpose", "repository", "sha", "change_ticket",
           "decision_ref", "not_before", "expires", "source_host", "source_port",
           "source_database", "source_user", "source_system_id", "source_ca_sha256",
           "schemas", "data_custody"}
+POOLER_FIELDS = FIELDS | {"connection_mode", "connection_host", "connection_user"}
+DIRECT_HOST = re.compile(r"db\.([a-z0-9]{20})\.supabase\.co")
+POOLER_HOST = re.compile(r"aws-[0-9]+-[a-z]{2}-[a-z]+-[0-9]+\.pooler\.supabase\.com")
+
+
+def connection_parameters(request):
+    """V1 direct; V2 signed Session Pooler transport, distinct backend identity."""
+    if request["version"] == 1:
+        return request["source_host"], request["source_port"], request["source_user"]
+    direct = DIRECT_HOST.fullmatch(request["source_host"])
+    require(request["version"] == 2
+            and request["connection_mode"] == "SUPAVISOR_SESSION"
+            and direct is not None
+            and request["source_port"] == 5432
+            and request["source_user"] == "sanad_g1_metadata_reader"
+            and isinstance(request["connection_host"], str)
+            and POOLER_HOST.fullmatch(request["connection_host"])
+            and isinstance(request["connection_user"], str)
+            and request["connection_user"] == request["source_user"] + "." + direct.group(1),
+            "CATALOG_INTAKE_POOLER_BINDING_INVALID")
+    return request["connection_host"], 5432, request["connection_user"]
 
 
 def require(ok, token):
@@ -97,8 +118,9 @@ def scope(schemas):
 def permit(raw, sig, key, pin, checkout_sha, now=None):
     signature(raw, sig, key, pin)
     r = json_object(raw)
-    require(type(r) is dict and set(r) == FIELDS
-            and type(r["version"]) is int and r["version"] == 1
+    require(type(r) is dict and type(r.get("version")) is int
+            and ((r["version"] == 1 and set(r) == FIELDS)
+                 or (r["version"] == 2 and set(r) == POOLER_FIELDS))
             and r["purpose"] == PURPOSE and r["repository"] == REPO
             and r["change_ticket"] == "G1-CHG-101"
             and r["data_custody"] == "APPROVED_ENCRYPTED_LOCAL_REVIEW_STORAGE"
@@ -112,6 +134,7 @@ def permit(raw, sig, key, pin, checkout_sha, now=None):
             and isinstance(r["source_system_id"], str) and re.fullmatch(r"[1-9][0-9]{0,19}",r["source_system_id"])
             and isinstance(r["source_ca_sha256"], str) and HEX64.fullmatch(r["source_ca_sha256"]),
             "CATALOG_INTAKE_SOURCE_INVALID")
+    connection_parameters(r)
     scope(r["schemas"])
     window(r, datetime.now(timezone.utc) if now is None else now)
     return r
@@ -213,6 +236,11 @@ def collect(conn, request, require_tls=True, enforce_window=True):
                "semantic_safety_certified":False, "independent_review_complete":False,
                "restore_authorized":False, "application_rows_read":False,
                **hashes, "risk_indicators":indicators}
+    if request.get("version") == 2:
+        summary.update(connection_mode=request["connection_mode"],
+                       connection_host=request["connection_host"],
+                       connection_user=request["connection_user"],
+                       connection_port=5432)
     return {"summary":summary,"executable_catalog":executable,"role_catalog":roles}
 
 
@@ -286,8 +314,9 @@ def main():
             p=Path(temp)
             (p/"pgpass").write_bytes(password_file)
             (p/"ca.pem").write_bytes(ca)
-            env=dict(CLEAN,HOME=temp,PGHOST=r["source_host"],PGPORT=str(r["source_port"]),
-                     PGDATABASE=r["source_database"],PGUSER=r["source_user"],
+            host, port, user = connection_parameters(r)
+            env=dict(CLEAN,HOME=temp,PGHOST=host,PGPORT=str(port),
+                     PGDATABASE=r["source_database"],PGUSER=user,
                      PGPASSFILE=str(p/"pgpass"),PGSSLROOTCERT=str(p/"ca.pem"),
                      PGSSLMODE="verify-full",PGCONNECT_TIMEOUT="10",
                      PGOPTIONS="-c default_transaction_read_only=on -c search_path=pg_catalog",
