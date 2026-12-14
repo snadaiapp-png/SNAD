@@ -384,6 +384,7 @@ class CrmFlywayHistoryAssertionTest {
             , "20261124.1"   // HMAC signed tenant-context binding protocol
             , "20261124.2"   // signed policy enforcement
             , "20261124.3"   // WS7 referential integrity completion
+            , "20261214.1"   // C4 reference catalog ACL
     );
 
 

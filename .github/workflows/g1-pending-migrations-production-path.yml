@@ -6,13 +6,13 @@
 #            production state (read-only authorized catalog query confirmed
 #            production Flyway = 20261111.1 on 2026-11-14 / 2026-12-01).
 #   Stage B  migrate with -target=20261124.1  -> applies the first 9 of the
-#            11 migrations pending in production.
+#            12 migrations from the historical production baseline (not a fresh live census).
 #   Operator boundary: provision an ephemeral HMAC tenant-context key into
 #            platform_tenant_ctx_keys + insert the platform_ctx_enforce flag
 #            (the documented change-window control, scripts/ops/tenant-ctx/
 #            provision-ctx-key.sql) — the key is a disposable per-run value,
 #            NEVER a production key-custody certification.
-#   Stage C  migrate to head                  -> applies 20261124.2 + 20261124.3.
+#   Stage C  migrate to head                  -> applies 20261124.2 + 20261124.3 + 20261214.1.
 #   Assertions per the production-gap order:
 #     1. sanad_control_plane role separation (ORDER 11 contract).
 #     2. platform_audit_logs append-only protection (effective + live DML).
@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   production-path-test:
-    name: 20261111.1 -> 11 pending -> 20261124.3 on isolated PG17 (separated topology)
+    name: 20261111.1 -> 12 pending -> 20261214.1 on isolated PG17 (separated topology)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -236,7 +236,7 @@ jobs:
           test "$f" = "1" || { echo "::error::enforce flag precondition failed"; exit 1; }
           echo "OPERATOR_BOUNDARY=PASS (ephemeral per-run key; NOT key-custody certification)"
 
-      - name: "Stage C — Flyway applies final 2 pending migrations to head 20261124.3"
+      - name: "Stage C — Flyway applies final 3 pending migrations to head 20261214.1"
         shell: bash
         run: |
           set -euo pipefail
@@ -250,13 +250,13 @@ jobs:
             -user=sanad_migrator -locations="$LOCS" validate \
             > /tmp/stageC-validate.log 2>&1 || { tail -40 /tmp/stageC-validate.log; exit 1; }
           head_c=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT version FROM flyway_schema_history WHERE success=true AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1")
-          test "$head_c" = "20261124.3" || { echo "::error::Stage C head=$head_c expected=20261124.3"; exit 1; }
+          test "$head_c" = "20261214.1" || { echo "::error::Stage C head=$head_c expected=20261214.1"; exit 1; }
           failed=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM flyway_schema_history WHERE NOT success")
           test "$failed" = "0" || { echo "::error::$failed failed flyway rows"; exit 1; }
           echo "STAGE_C_HEAD=$head_c FAILED_ROWS=$failed VALIDATE=PASS"
-          echo "PENDING_APPLIED_TOTAL=11" >> "$GITHUB_ENV"
+          echo "PENDING_APPLIED_TOTAL=12" >> "$GITHUB_ENV"
           sudo -u postgres psql -d "$SEP_DB" -At -F"|" -c \
-            "SELECT installed_rank, version, description, checksum, success, execution_time FROM flyway_schema_history WHERE version IN ('20261113.1','20261115.1','20261116.1','20261116.2','20261117.1','20261117.2','20261118.1','20261118.2','20261124.1','20261124.2','20261124.3') ORDER BY installed_rank" \
+            "SELECT installed_rank, version, description, checksum, success, execution_time FROM flyway_schema_history WHERE version IN ('20261113.1','20261115.1','20261116.1','20261116.2','20261117.1','20261117.2','20261118.1','20261118.2','20261124.1','20261124.2','20261124.3','20261214.1') ORDER BY installed_rank" \
             > /tmp/pending-flyway-rows.tsv
           cat /tmp/pending-flyway-rows.tsv
 
@@ -509,15 +509,15 @@ jobs:
           set -euo pipefail
           failed=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM flyway_schema_history WHERE NOT success")
           test "$failed" = "0" || { echo "::error::$failed failed rows"; exit 1; }
-          checksums=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM flyway_schema_history WHERE version IN ('20261113.1','20261115.1','20261116.1','20261116.2','20261117.1','20261117.2','20261118.1','20261118.2','20261124.1','20261124.2','20261124.3') AND success=true AND checksum IS NOT NULL")
-          test "$checksums" = "11" || { echo "::error::checksum records=$checksums expected=11"; exit 1; }
+          checksums=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM flyway_schema_history WHERE version IN ('20261113.1','20261115.1','20261116.1','20261116.2','20261117.1','20261117.2','20261118.1','20261118.2','20261124.1','20261124.2','20261124.3','20261214.1') AND success=true AND checksum IS NOT NULL")
+          test "$checksums" = "12" || { echo "::error::checksum records=$checksums expected=12"; exit 1; }
           {
             echo "## G1 pending-migrations production-path rollback plan"
-            echo "- Source SHA: $GITHUB_SHA; chain head 20261124.3; 11/11 pending applied as sanad_migrator, 0 failed rows, 11 checksums recorded."
+            echo "- Source SHA: $GITHUB_SHA; chain head 20261214.1; 12/12 pending applied as sanad_migrator, 0 failed rows, 12 checksums recorded."
             echo "- Rollback policy: the chain is FORWARD-ONLY (documented chain discipline); no destructive down-migrations exist."
             echo "- Recovery path on failed migration: stop Flyway, do NOT repair-delete production history by hand; restore the pre-change-window state from the durable backup (Supabase PITR / g1-durable-backup), re-verify Flyway history, then re-run after fix."
             echo "- Pre-migration checkpoint required by runbook: successful g1-durable-backup + recorded production Flyway version (20261111.1 today)."
-            echo "- Staging proof: this run replicates 20261111.1 -> 11 pending -> 20261124.3 on an isolated PG17 cluster with separated topology."
+            echo "- Staging proof: this run replicates 20261111.1 -> 12 pending -> 20261214.1 on an isolated PG17 cluster with separated topology."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "ROLLBACK_PLAN=RECORDED"
 

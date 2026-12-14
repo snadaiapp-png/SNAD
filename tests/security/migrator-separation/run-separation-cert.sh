@@ -63,7 +63,8 @@ LOCS="filesystem:$MIG_LOC,filesystem:$VEN_LOC"
 # control-plane ACL) + V20261118_2 (access_capabilities control-plane ACL)
 # advance the watermark 20261117.2 -> 20261118.2. Recorded per watermark
 # policy; no silent value bump.
-EXPECTED_HEAD="20261124.3"
+# C4 reference-catalog ACL migration (2026-12-14); exact new head.
+EXPECTED_HEAD="20261214.1"
 ART="${SEP_ARTIFACTS:-/tmp/separation-cert-artifacts}"
 # Evidence must be isolated to this run; never follow an existing symlink
 # or overwrite previous certification evidence on a reused host.
