@@ -296,22 +296,28 @@ jobs:
           test "$(grep -c 'C4_SIGNED_FOREIGN_PASS function=' /tmp/c4-catalog-artifacts/hr-positive-synthetic-scope.log)" -eq 10
           echo 'C4_SIGNED_FOREIGN_SCOPE=PASS 10/10 (isolated PostgreSQL; scope guard only)'
 
-      - name: G1 C4 — reference catalog least-privilege rehearsal (rollback only)
+      - name: G1 C4 — permanent reference catalog ACL verification (isolated real runtime login)
         if: success()
         shell: bash
         run: |
           set -euo pipefail
+          test -n "$SEP_RUN_PW"
+          test "$(sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d separation_cert -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()")" = 'sanad_migrator'
+          test "$(sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d postgres -c "SELECT count(*) FROM pg_database WHERE datistemplate=false AND datname NOT IN ('postgres','separation_cert')")" = '0'
           sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d separation_cert \
-            -f tests/security/g1-c4/reference-catalog-acl-rehearsal.sql \
-            > /tmp/c4-catalog-artifacts/reference-catalog-acl-rehearsal.log 2>&1 || {
-              cat /tmp/c4-catalog-artifacts/reference-catalog-acl-rehearsal.log
+            -c 'BEGIN; SET LOCAL ROLE sanad_migrator; UPDATE public.country_currencies SET country_code=country_code WHERE false; UPDATE public.platform_countries SET country_code=country_code WHERE false; ROLLBACK;' \
+            > /tmp/c4-catalog-artifacts/reference-catalog-owner.log 2>&1
+          env -u PGOPTIONS -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -v ON_ERROR_STOP=1 -d separation_cert \
+            -f tests/security/g1-c4/reference-catalog-acl-permanent.sql \
+            > /tmp/c4-catalog-artifacts/reference-catalog-acl-permanent.log 2>&1 || {
+              cat /tmp/c4-catalog-artifacts/reference-catalog-acl-permanent.log
               exit 1
             }
-          grep -q 'C4_REFERENCE_READS=PASS 2/2' /tmp/c4-catalog-artifacts/reference-catalog-acl-rehearsal.log
-          grep -q 'C4_REFERENCE_DENIALS=PASS 6/6' /tmp/c4-catalog-artifacts/reference-catalog-acl-rehearsal.log
-          test "$(grep -c 'C4_REFERENCE_DENIAL_PASS table=' /tmp/c4-catalog-artifacts/reference-catalog-acl-rehearsal.log)" -eq 6
-          grep -Fxq 'C4_REFERENCE_ACL_REHEARSAL=PASS_ROLLED_BACK' /tmp/c4-catalog-artifacts/reference-catalog-acl-rehearsal.log
-          echo 'C4_REFERENCE_ACL_REHEARSAL=PASS_ROLLED_BACK (isolated candidate; not production mitigation)'
+          grep -q 'C4_REFERENCE_READS=PASS 4/4' /tmp/c4-catalog-artifacts/reference-catalog-acl-permanent.log
+          grep -q 'C4_REFERENCE_DENIALS=PASS 6/6' /tmp/c4-catalog-artifacts/reference-catalog-acl-permanent.log
+          test "$(grep -c 'C4_REFERENCE_DENIAL_PASS table=' /tmp/c4-catalog-artifacts/reference-catalog-acl-permanent.log)" -eq 6
+          grep -Fxq 'C4_REFERENCE_PERMANENT_ACL=PASS' /tmp/c4-catalog-artifacts/reference-catalog-acl-permanent.log
+          echo 'C4_REFERENCE_PERMANENT_ACL=PASS (isolated migrated schema; no production claim)'
 
       - name: G1 C4 — external action token rotation trigger regression (7 cases)
         if: success()
