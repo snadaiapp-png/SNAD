@@ -187,7 +187,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
+      - name: Restore isolated Maven CI cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/snad-ci-central-v1
+          key: snad-ci-central-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/pom.xml', 'scripts/ci/prepare-maven-central.sh', 'tests/ci/test_maven_central_transport.py') }}
+          restore-keys: |
+            snad-ci-central-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+      - name: Configure Maven Central transport
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          python3 tests/ci/test_maven_central_transport.py
+          bash scripts/ci/prepare-maven-central.sh
 
       - name: Run G4 T1 RED contract
         working-directory: apps/sanad-platform
