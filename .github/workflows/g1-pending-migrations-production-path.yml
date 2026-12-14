@@ -254,6 +254,10 @@ jobs:
           failed=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM flyway_schema_history WHERE NOT success")
           test "$failed" = "0" || { echo "::error::$failed failed flyway rows"; exit 1; }
           echo "STAGE_C_HEAD=$head_c FAILED_ROWS=$failed VALIDATE=PASS"
+          # Check the actual new ACL on the isolated historical upgrade path.
+          reference_acl=$(sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d "$SEP_DB" -c "SELECT count(*) FROM (VALUES ('public.country_currencies'),('public.platform_countries')) AS t(name) WHERE has_table_privilege('sanad',name,'SELECT') AND NOT has_any_column_privilege('sanad',name,'INSERT') AND NOT has_any_column_privilege('sanad',name,'UPDATE') AND NOT has_table_privilege('sanad',name,'DELETE') AND NOT has_table_privilege('sanad',name,'TRUNCATE')")
+          test "$reference_acl" = "2" || { echo "::error::reference ACL upgrade count=$reference_acl expected=2"; exit 1; }
+          echo "C4_REFERENCE_ACL_HISTORICAL_UPGRADE=PASS"
           echo "PENDING_APPLIED_TOTAL=12" >> "$GITHUB_ENV"
           sudo -u postgres psql -d "$SEP_DB" -At -F"|" -c \
             "SELECT installed_rank, version, description, checksum, success, execution_time FROM flyway_schema_history WHERE version IN ('20261113.1','20261115.1','20261116.1','20261116.2','20261117.1','20261117.2','20261118.1','20261118.2','20261124.1','20261124.2','20261124.3','20261214.1') ORDER BY installed_rank" \

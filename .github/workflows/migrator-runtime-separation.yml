@@ -307,7 +307,7 @@ jobs:
           sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d separation_cert \
             -c 'BEGIN; SET LOCAL ROLE sanad_migrator; UPDATE public.country_currencies SET country_code=country_code WHERE false; UPDATE public.platform_countries SET country_code=country_code WHERE false; ROLLBACK;' \
             > /tmp/c4-catalog-artifacts/reference-catalog-owner.log 2>&1
-          PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -v ON_ERROR_STOP=1 -d separation_cert \
+          env -u PGOPTIONS -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -v ON_ERROR_STOP=1 -d separation_cert \
             -f tests/security/g1-c4/reference-catalog-acl-permanent.sql \
             > /tmp/c4-catalog-artifacts/reference-catalog-acl-permanent.log 2>&1 || {
               cat /tmp/c4-catalog-artifacts/reference-catalog-acl-permanent.log

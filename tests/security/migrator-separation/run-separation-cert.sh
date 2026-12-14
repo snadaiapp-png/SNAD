@@ -319,6 +319,16 @@ env -u PGOPTIONS PGPASSWORD="$SEP_MIG_PW" \
   > "$ART/S1-enforce-approval.log" 2>&1 || die S1 "operator enforcement approval failed"
 [ "$(admin postgres "$SEP_DB" "SELECT count(*) FROM public.platform_tenant_ctx_keys WHERE status='ACTIVE'")" = 1 ] || die S1 "ACTIVE key precondition failed"
 [ "$(admin postgres "$SEP_DB" "SELECT count(*) FROM public.platform_ctx_enforce WHERE flag='ON'")" = 1 ] || die S1 "enforcement flag precondition failed"
+# C4: prove the exact old-head ACL baseline, then the forward-only upgrade.
+# No ACL changes are made by the test harness itself.
+env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
+  -user=sanad_migrator -locations="$LOCS" -target=20261124.3 migrate > "$ART/S1-reference-baseline-migrate.log" 2>&1 \
+  || die S1 "reference ACL baseline migration failed"
+[ "$(admin postgres "$SEP_DB" "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1")" = "20261124.3" ] \
+  || die S1 "reference ACL baseline head mismatch"
+baseline_acl=$(admin postgres "$SEP_DB" "SELECT count(*) FROM (VALUES ('public.country_currencies'),('public.platform_countries')) AS t(name) WHERE has_table_privilege('sanad',name,'SELECT') AND has_table_privilege('sanad',name,'INSERT') AND has_table_privilege('sanad',name,'UPDATE') AND has_table_privilege('sanad',name,'DELETE')") || die S1 "reference ACL baseline query failed"
+[ "$baseline_acl" = 2 ] || die S1 "reference ACL baseline did not contain both broad grants"
+echo "C4_REFERENCE_ACL_UPGRADE_BASELINE=PASS head=20261124.3 tables=2" | tee "$ART/S1-reference-baseline-acl.log"
 env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
   -user=sanad_migrator -locations="$LOCS" migrate > "$ART/S1-migrate.log" 2>&1 \
   || die S1 "post-operator migration failed (see S1-migrate.log)"
