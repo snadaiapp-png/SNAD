@@ -266,7 +266,7 @@ jobs:
           echo 'C4_HR_RUNTIME_TENANT_DENIAL=PASS 20/20 (isolated PostgreSQL)'
           # Raw test transcript is uploaded by the following always() artifact step.
 
-      - name: G1 C4 — HR synthetic authorized-positive scope (2 safe read-only calls)
+      - name: G1 C4 — HR signed scope (2 positive and 10 foreign-tenant denials)
         if: success()
         shell: bash
         run: |
@@ -282,6 +282,9 @@ jobs:
             }
           grep -q 'C4_HR_POSITIVE_SYNTHETIC=PASS 2/2' /tmp/c4-catalog-artifacts/hr-positive-synthetic-scope.log
           echo 'C4_HR_POSITIVE_SYNTHETIC=PASS 2/2 (isolated PostgreSQL; not business-flow acceptance)'
+          grep -q 'C4_SIGNED_FOREIGN_MATRIX=PASS 10/10' /tmp/c4-catalog-artifacts/hr-positive-synthetic-scope.log
+          test "$(grep -c 'C4_SIGNED_FOREIGN_PASS function=' /tmp/c4-catalog-artifacts/hr-positive-synthetic-scope.log)" -eq 10
+          echo 'C4_SIGNED_FOREIGN_SCOPE=PASS 10/10 (isolated PostgreSQL; scope guard only)'
 
       - name: G1 C4 — external action token rotation trigger regression (7 cases)
         if: success()
