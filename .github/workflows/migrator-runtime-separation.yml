@@ -71,15 +71,25 @@ jobs:
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt-archive.postgresql.org/pub/repos/apt noble-pgdg-archive main" \
             | sudo tee /etc/apt/sources.list.d/pgdg-archive.list >/dev/null
           echo "RUNNER_OS_RELEASE=$(cat /etc/os-release | grep VERSION_ID | head -1)"
-          sudo apt-get update -qq
+          # Scope APT to the signed Ubuntu and PGDG sources needed for PG17.
+          # Unrelated preinstalled runner repositories (e.g. Microsoft) must
+          # not block PostgreSQL installation. Keep signature checks enabled.
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          apt_sources="$(mktemp -d "$RUNNER_TEMP/snad-pg-apt.XXXXXXXX")"
+          chmod 755 "$apt_sources"
+          trap 'rm -rf -- "$apt_sources"' EXIT
+          cp /etc/apt/sources.list.d/ubuntu.sources "$apt_sources/"
+          cp /etc/apt/sources.list.d/pgdg.list /etc/apt/sources.list.d/pgdg-archive.list "$apt_sources/"
+          apt_scope=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$apt_sources" -o Acquire::Retries=3 -o APT::Update::Error-Mode=any)
+          sudo apt-get "${apt_scope[@]}" update -qq
           PG_OK=no
           for v in "17.6-1.pgdg24.04+1" "17.6-*"; do
-            if sudo apt-get install -y -qq --allow-downgrades "postgresql-17=$v" "postgresql-client-17=$v"; then PG_OK=yes; break; fi
+            if sudo apt-get "${apt_scope[@]}" install -y -qq --allow-downgrades "postgresql-17=$v" "postgresql-client-17=$v"; then PG_OK=yes; break; fi
           done
           if [ "$PG_OK" != "yes" ]; then
             echo '::warning::PostgreSQL 17.6 exact package unavailable; testing fallback 17.x, NOT 17.6 certification'
             echo "GATE_NOTE=PG_17_6_UNAVAILABLE_DEVIATION_TO_LATEST_17X_DOCUMENTED" >> "$GITHUB_ENV"
-            sudo apt-get install -y -qq postgresql-17 postgresql-client-17
+            sudo apt-get "${apt_scope[@]}" install -y -qq postgresql-17 postgresql-client-17
           fi
           sudo pg_dropcluster 16 main --stop 2>/dev/null || true
           sudo pg_dropcluster 17 main --stop 2>/dev/null || true
