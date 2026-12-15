@@ -525,6 +525,20 @@ jobs:
               diff -u "$evidence/separation_cert.$suffix" "$evidence/c4_owner_restore.$suffix"
             fi
           done
+          # Database-level ACLs are also outside a restore without --create.
+          # Replay only the exact observed source contract, as the original
+          # grantor, on the disposable target. Reject all other ACL shapes.
+          db_acl() {
+            admin -d postgres -At -c "SELECT pg_get_userbyid(datdba),coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(datacl,acldefault('d',datdba))) a),'') FROM pg_database WHERE datname='$1'"
+          }
+          db_acl separation_cert > "$evidence/separation_cert.database-acl.before"
+          db_acl c4_owner_restore > "$evidence/c4_owner_restore.database-acl.before"
+          test "$(cat "$evidence/separation_cert.database-acl.before")" = 'sanad_migrator|=Tc/sanad_migrator,sanad_control_plane=c/sanad_migrator,sanad_migrator=CTc/sanad_migrator'
+          test "$(cat "$evidence/c4_owner_restore.database-acl.before")" = 'sanad_migrator|=Tc/sanad_migrator,sanad_migrator=CTc/sanad_migrator'
+          admin -d postgres -c 'BEGIN; SET LOCAL ROLE sanad_migrator; GRANT CONNECT ON DATABASE c4_owner_restore TO sanad_control_plane; COMMIT;'
+          db_acl c4_owner_restore > "$evidence/c4_owner_restore.database-acl.replayed"
+          diff -u "$evidence/separation_cert.database-acl.before" "$evidence/c4_owner_restore.database-acl.replayed"
+          echo 'C4_OWNER_DATABASE_ACL_REPLAY=PASS'
           # pg_restore without --create does not restore database-level GUCs.
           # Only the known disposable topology setting may be replayed; fail
           # closed if the source has any other per-database or per-role settings.
