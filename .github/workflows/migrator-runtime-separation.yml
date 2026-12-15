@@ -119,6 +119,82 @@ jobs:
           test -s /tmp/flyway/drivers/postgresql-42.7.2.jar
           /tmp/flyway/flyway -v | head -2
 
+      - name: C4-ACL-03 — reproduce PG17.6 forced-RLS FK validation and test fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(sudo -u postgres psql -X -Atqc "SELECT current_setting('server_version_num')")" = '170006'
+          test "$(sudo -u postgres psql -X -Atqc "SELECT count(*) FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'")" = '0'
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+          BEGIN;
+          CREATE ROLE c4_ri_probe NOLOGIN NOSUPERUSER NOBYPASSRLS;
+          CREATE SCHEMA c4_ri_probe AUTHORIZATION c4_ri_probe;
+          SET LOCAL ROLE c4_ri_probe;
+          CREATE TABLE c4_ri_probe.src (tenant_id int NOT NULL, id int NOT NULL, PRIMARY KEY(tenant_id,id));
+          CREATE TABLE c4_ri_probe.dst (tenant_id int NOT NULL, id int NOT NULL, PRIMARY KEY(tenant_id,id));
+          INSERT INTO c4_ri_probe.src VALUES (1,1);
+          INSERT INTO c4_ri_probe.dst VALUES (1,1);
+          ALTER TABLE c4_ri_probe.src ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE c4_ri_probe.src FORCE ROW LEVEL SECURITY;
+          CREATE POLICY hidden ON c4_ri_probe.src USING (false) WITH CHECK (false);
+          DO $probe$
+          BEGIN
+            IF (SELECT count(*) FROM c4_ri_probe.src) <> 0 THEN
+              RAISE EXCEPTION 'probe source unexpectedly visible';
+            END IF;
+            BEGIN
+              ALTER TABLE c4_ri_probe.dst ADD CONSTRAINT baseline_fk FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.src(tenant_id,id);
+              RAISE EXCEPTION 'expected baseline false rejection not reproduced';
+            EXCEPTION WHEN foreign_key_violation THEN
+              RAISE NOTICE 'C4_RI_BASELINE_FALSE_REJECTION=REPRODUCED';
+            END;
+          END $probe$;
+          RESET ROLE;
+          DO $physical$
+          BEGIN
+            IF (SELECT count(*) FROM c4_ri_probe.src) <> 1 THEN RAISE EXCEPTION 'physical source missing'; END IF;
+          END $physical$;
+          SET LOCAL ROLE c4_ri_probe;
+          -- Candidate workaround only on synthetic tables: deny SELECT to the
+          -- owner so RI_Initial_Check must use native per-row FK validation.
+          REVOKE SELECT ON c4_ri_probe.dst FROM c4_ri_probe;
+          ALTER TABLE c4_ri_probe.dst ADD CONSTRAINT valid_fk FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.src(tenant_id,id) DEFERRABLE INITIALLY DEFERRED;
+          GRANT SELECT ON c4_ri_probe.dst TO c4_ri_probe;
+          ALTER TABLE c4_ri_probe.dst DROP CONSTRAINT valid_fk;
+          INSERT INTO c4_ri_probe.dst VALUES (2,2);
+          REVOKE SELECT ON c4_ri_probe.dst FROM c4_ri_probe;
+          DO $orphan$
+          BEGIN
+            BEGIN
+              ALTER TABLE c4_ri_probe.dst ADD CONSTRAINT orphan_fk FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.src(tenant_id,id);
+              RAISE EXCEPTION 'orphan accepted';
+            EXCEPTION WHEN foreign_key_violation THEN
+              RAISE NOTICE 'C4_RI_FALLBACK_ORPHAN_DENIED=PASS';
+            END;
+          END $orphan$;
+          GRANT SELECT ON c4_ri_probe.dst TO c4_ri_probe;
+          DELETE FROM c4_ri_probe.dst WHERE tenant_id=2;
+          -- Reverse direction: the referencing table itself is hidden.
+          REVOKE SELECT ON c4_ri_probe.src FROM c4_ri_probe;
+          ALTER TABLE c4_ri_probe.src ADD CONSTRAINT reverse_fk FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.dst(tenant_id,id) DEFERRABLE INITIALLY DEFERRED;
+          GRANT SELECT ON c4_ri_probe.src TO c4_ri_probe;
+          ALTER TABLE c4_ri_probe.src DROP CONSTRAINT reverse_fk;
+          DELETE FROM c4_ri_probe.dst;
+          REVOKE SELECT ON c4_ri_probe.src FROM c4_ri_probe;
+          DO $reverse$
+          BEGIN
+            BEGIN
+              ALTER TABLE c4_ri_probe.src ADD CONSTRAINT reverse_orphan FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.dst(tenant_id,id);
+              RAISE EXCEPTION 'hidden referencing orphan accepted';
+            EXCEPTION WHEN foreign_key_violation THEN
+              RAISE NOTICE 'C4_RI_REVERSE_HIDDEN_ORPHAN_DENIED=PASS';
+            END;
+          END $reverse$;
+          RESET ROLE;
+          ROLLBACK;
+          SQL
+          echo 'C4_RI_SYNTHETIC_REPRODUCTION=PASS (not migration or production proof)'
+
       - name: Run separation acceptance matrix
         shell: bash
         env:
