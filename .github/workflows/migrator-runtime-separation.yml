@@ -343,6 +343,25 @@ jobs:
           grep -q 'C4_CATALOG02_USAGE_SQL=PASS_13_OF_13' /tmp/separation-run.log
           echo 'C4_CATALOG02_PERMANENT_ACL=PASS (isolated migrated schema; no production claim)'
 
+      - name: G1 C4 — subscription owner integrity and trigger confinement
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SEP_RUN_PW"
+          test "$(sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d postgres -c "SELECT count(*) FROM pg_database WHERE datistemplate=false AND datname NOT IN ('postgres','separation_cert')")" = '0'
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d separation_cert \
+            -f tests/security/g1-c4/subscription-owner-integrity.sql \
+            > /tmp/c4-catalog-artifacts/subscription-owner-integrity.log 2>&1 || {
+              cat /tmp/c4-catalog-artifacts/subscription-owner-integrity.log
+              exit 1
+            }
+          grep -q 'C4_OWNER_UPGRADE_BASELINE=PASS head=20261215.1 populated=1' /tmp/separation-run.log
+          grep -q 'C4_OWNER_POPULATED_UPGRADE=PASS' /tmp/separation-run.log
+          grep -q 'C4_OWNER_LIFECYCLE=PASS_19_OF_19' /tmp/separation-run.log
+          grep -Fxq 'C4_OWNER_CONSTRAINT_AND_TRIGGER_GUARDS=PASS' /tmp/c4-catalog-artifacts/subscription-owner-integrity.log
+          echo 'C4_OWNER_INTEGRITY=PASS (isolated migrated schema; not production authorization)'
+
       - name: G1 C4 — external action token rotation trigger regression (7 cases)
         if: success()
         shell: bash
