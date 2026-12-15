@@ -73,7 +73,7 @@ LOCS="filesystem:$MIG_LOC,filesystem:$VEN_LOC"
 # (P1.6, 265/265). Recorded per watermark policy; no silent value bump.
 # ORDER 11 (2026-11-21, doc 21) advances the recorded head to 20261118.2: V20261118_1 (tenants control-plane ACL) + V20261118_2 (access_capabilities control-plane ACL) deliver the dedicated sanad_control_plane LOGIN connection identity (no runtime membership in any direction). Recorded per watermark policy; no silent value bump.
 # C4 reference-catalog ACL migration (2026-12-14); exact new head.
-EXPECTED_HEAD="20261214.1"
+EXPECTED_HEAD="20261215.1"
 ART="${CRL_ARTIFACTS:-/tmp/callback-replay-rls-cert-artifacts}"
 umask 077
 [ ! -L "$ART" ] || { echo "::error::Evidence directory is a symlink" >&2; exit 1; }

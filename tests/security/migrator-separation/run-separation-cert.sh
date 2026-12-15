@@ -64,7 +64,7 @@ LOCS="filesystem:$MIG_LOC,filesystem:$VEN_LOC"
 # advance the watermark 20261117.2 -> 20261118.2. Recorded per watermark
 # policy; no silent value bump.
 # C4 reference-catalog ACL migration (2026-12-14); exact new head.
-EXPECTED_HEAD="20261214.1"
+EXPECTED_HEAD="20261215.1"
 ART="${SEP_ARTIFACTS:-/tmp/separation-cert-artifacts}"
 # Evidence must be isolated to this run; never follow an existing symlink
 # or overwrite previous certification evidence on a reused host.
@@ -329,6 +329,16 @@ env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGH
 baseline_acl=$(admin postgres "$SEP_DB" "SELECT count(*) FROM (VALUES ('public.country_currencies'),('public.platform_countries')) AS t(name) WHERE has_table_privilege('sanad',name,'SELECT') AND has_table_privilege('sanad',name,'INSERT') AND has_table_privilege('sanad',name,'UPDATE') AND has_table_privilege('sanad',name,'DELETE')") || die S1 "reference ACL baseline query failed"
 [ "$baseline_acl" = 2 ] || die S1 "reference ACL baseline did not contain both broad grants"
 echo "C4_REFERENCE_ACL_UPGRADE_BASELINE=PASS head=20261124.3 tables=2" | tee "$ART/S1-reference-baseline-acl.log"
+# C4-ACL-02: retain the previous reference ACL proof and establish the new
+# two-table baseline on the exact previous release head.
+env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
+  -user=sanad_migrator -locations="$LOCS" -target=20261214.1 migrate > "$ART/S1-catalog02-baseline-migrate.log" 2>&1 \
+  || die S1 "C4-ACL-02 baseline migration failed"
+[ "$(admin postgres "$SEP_DB" "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1")" = "20261214.1" ] \
+  || die S1 "C4-ACL-02 baseline head mismatch"
+catalog02_baseline=$(admin postgres "$SEP_DB" "SELECT count(*) FROM (VALUES ('public.protected_system_roles'),('public.usage_metrics')) AS t(name) WHERE has_table_privilege('sanad',name,'SELECT') AND has_table_privilege('sanad',name,'INSERT') AND has_table_privilege('sanad',name,'UPDATE') AND has_table_privilege('sanad',name,'DELETE')") || die S1 "C4-ACL-02 baseline query failed"
+[ "$catalog02_baseline" = 2 ] || die S1 "C4-ACL-02 baseline lacks both broad grants"
+echo "C4_CATALOG02_UPGRADE_BASELINE=PASS head=20261214.1 tables=2" | tee "$ART/S1-catalog02-baseline-acl.log"
 env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
   -user=sanad_migrator -locations="$LOCS" migrate > "$ART/S1-migrate.log" 2>&1 \
   || die S1 "post-operator migration failed (see S1-migrate.log)"
@@ -480,6 +490,28 @@ s4_integrity=$(admin postgres "$SEP_DB" "SELECT
   (SELECT count(*) FROM public.users WHERE id IN ('66666666-6666-6666-6666-666666666666','bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'))") || die S4 "admin integrity inventory failed"
 [ "$s4_integrity" = "1|1|0" ] || die S4 "admin row-integrity mismatch: $s4_integrity (expected 1|1|0)"
 record S4_ADMIN_ROW_INTEGRITY "1|1|0" "$s4_integrity" "admin-confirmed ownership and no injected rows"
+# C4-ACL-02: metric catalog is read-only, but the real runtime retains
+# usage ingestion/rollup DML in the signed A/B tenant transactions.
+# This is a SQL compatibility probe, not a replacement for Java service tests.
+expect_value C4_USAGE_EVENT_A "$SEP_DB" "WITH ins AS (INSERT INTO public.usage_events (id,tenant_id,organization_id,metric_code,quantity,source,idempotency_key,occurred_at,created_at) VALUES (gen_random_uuid(),'$TA',NULL,'ai_tokens',7,'c4-acl02-cert','c4-acl02-a','2026-12-01T00:00:00Z',now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$TA"
+expect_value C4_USAGE_EVENT_B "$SEP_DB" "WITH ins AS (INSERT INTO public.usage_events (id,tenant_id,organization_id,metric_code,quantity,source,idempotency_key,occurred_at,created_at) VALUES (gen_random_uuid(),'$TB',NULL,'ai_tokens',11,'c4-acl02-cert','c4-acl02-b','2026-12-01T00:00:00Z',now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$TB"
+expect_value C4_USAGE_ROLLUP_A "$SEP_DB" "WITH ins AS (INSERT INTO public.usage_aggregates (id,tenant_id,metric_code,period_type,period_start,total,updated_at) VALUES (gen_random_uuid(),'$TA','ai_tokens','MONTHLY','2026-12-01T00:00:00Z',7,now()) ON CONFLICT (tenant_id,metric_code,period_type,period_start) DO UPDATE SET total=usage_aggregates.total+EXCLUDED.total,updated_at=now() RETURNING total) SELECT total FROM ins" "7" "$TA"
+expect_value C4_USAGE_ROLLUP_B "$SEP_DB" "WITH ins AS (INSERT INTO public.usage_aggregates (id,tenant_id,metric_code,period_type,period_start,total,updated_at) VALUES (gen_random_uuid(),'$TB','ai_tokens','MONTHLY','2026-12-01T00:00:00Z',11,now()) ON CONFLICT (tenant_id,metric_code,period_type,period_start) DO UPDATE SET total=usage_aggregates.total+EXCLUDED.total,updated_at=now() RETURNING total) SELECT total FROM ins" "11" "$TB"
+expect_value C4_USAGE_EVENT_A_SECOND "$SEP_DB" "WITH ins AS (INSERT INTO public.usage_events (id,tenant_id,organization_id,metric_code,quantity,source,idempotency_key,occurred_at,created_at) VALUES (gen_random_uuid(),'$TA',NULL,'ai_tokens',3,'c4-acl02-cert','c4-acl02-a-second','2026-12-01T00:00:00Z',now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$TA"
+expect_value C4_USAGE_ROLLUP_UPDATE_A "$SEP_DB" "WITH ins AS (INSERT INTO public.usage_aggregates (id,tenant_id,metric_code,period_type,period_start,total,updated_at) VALUES (gen_random_uuid(),'$TA','ai_tokens','MONTHLY','2026-12-01T00:00:00Z',3,now()) ON CONFLICT (tenant_id,metric_code,period_type,period_start) DO UPDATE SET total=usage_aggregates.total+EXCLUDED.total,updated_at=now() RETURNING total) SELECT total FROM ins" "10" "$TA"
+expect_value C4_USAGE_A_READ "$SEP_DB" "SELECT total FROM public.usage_aggregates WHERE tenant_id='$TA' AND metric_code='ai_tokens' AND period_type='MONTHLY' AND period_start='2026-12-01T00:00:00Z'" "10" "$TA"
+expect_value C4_USAGE_B_READ "$SEP_DB" "SELECT total FROM public.usage_aggregates WHERE tenant_id='$TB' AND metric_code='ai_tokens' AND period_type='MONTHLY' AND period_start='2026-12-01T00:00:00Z'" "11" "$TB"
+expect_value C4_USAGE_A_EVENT_TOTAL "$SEP_DB" "SELECT coalesce(sum(quantity),0) FROM public.usage_events WHERE tenant_id='$TA' AND source='c4-acl02-cert'" "10" "$TA"
+expect_value C4_USAGE_B_EVENT_TOTAL "$SEP_DB" "SELECT coalesce(sum(quantity),0) FROM public.usage_events WHERE tenant_id='$TB' AND source='c4-acl02-cert'" "11" "$TB"
+expect_value C4_USAGE_A_CROSS_READ "$SEP_DB" "SELECT (SELECT count(*) FROM public.usage_events WHERE tenant_id='$TB' AND source='c4-acl02-cert')+(SELECT count(*) FROM public.usage_aggregates WHERE tenant_id='$TB' AND metric_code='ai_tokens' AND period_start='2026-12-01T00:00:00Z')" "0" "$TA"
+expect_value C4_USAGE_B_CROSS_READ "$SEP_DB" "SELECT (SELECT count(*) FROM public.usage_events WHERE tenant_id='$TA' AND source='c4-acl02-cert')+(SELECT count(*) FROM public.usage_aggregates WHERE tenant_id='$TA' AND metric_code='ai_tokens' AND period_start='2026-12-01T00:00:00Z')" "0" "$TB"
+expect_value C4_USAGE_UNSIGNED_READ "$SEP_DB" "SELECT (SELECT count(*) FROM public.usage_events WHERE source='c4-acl02-cert')+(SELECT count(*) FROM public.usage_aggregates WHERE tenant_id IN ('$TA','$TB') AND metric_code='ai_tokens' AND period_start='2026-12-01T00:00:00Z')" "0"
+[ $FAILURES -eq 0 ] || die S4 "C4-ACL-02 usage SQL compatibility failed"
+# Remove only the deterministic disposable probe rows; confirm physical cleanup.
+admin postgres "$SEP_DB" "DELETE FROM public.usage_events WHERE tenant_id IN ('$TA','$TB') AND source='c4-acl02-cert' AND idempotency_key IN ('c4-acl02-a','c4-acl02-b','c4-acl02-a-second'); DELETE FROM public.usage_aggregates WHERE tenant_id IN ('$TA','$TB') AND metric_code='ai_tokens' AND period_type='MONTHLY' AND period_start='2026-12-01T00:00:00Z'" >/dev/null || die S4 "C4 usage fixture cleanup failed"
+usage_remaining=$(admin postgres "$SEP_DB" "SELECT (SELECT count(*) FROM public.usage_events WHERE source='c4-acl02-cert')+(SELECT count(*) FROM public.usage_aggregates WHERE tenant_id IN ('$TA','$TB') AND metric_code='ai_tokens' AND period_start='2026-12-01T00:00:00Z')") || die S4 "C4 usage cleanup query failed"
+[ "$usage_remaining" = 0 ] || die S4 "C4 usage fixture cleanup incomplete"
+echo "C4_CATALOG02_USAGE_SQL=PASS_13_OF_13 (isolated signed A/B transactions)"
 [ $FAILURES -eq 0 ] || die S4 "tenant isolation matrix failed"
 gate S4 "PASS: Tenant A sees 1 (own) / 0 cross-tenant; cross-tenant INSERT 42501; no-GUC and empty-GUC fail-closed (0 rows)"
 
