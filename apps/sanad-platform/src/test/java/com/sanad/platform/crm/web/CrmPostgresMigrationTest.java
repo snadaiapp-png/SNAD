@@ -319,7 +319,7 @@ class CrmPostgresMigrationTest {
     // and RT-12/13/14 red-team exposures via the sanad_control_plane dedicated
     // LOGIN connection identity (NO membership with the runtime in any
     // direction). Recorded per watermark policy; no silent value bump.
-    private static final String LATEST_MIGRATION_VERSION = "20261214.1"; // C4 reference catalog ACL
+    private static final String LATEST_MIGRATION_VERSION = "20261215.1"; // C4-ACL-02 protected roles and usage metrics
 
     private static final List<String> CRM_CORE_TABLES = List.of(
             "crm_accounts", "crm_contacts", "crm_leads", "crm_pipelines",
@@ -650,7 +650,8 @@ class CrmPostgresMigrationTest {
                         MigrationVersion.fromVersion("20261124.1"), // forward-only G1 migration
                         MigrationVersion.fromVersion("20261124.2"), // forward-only G1 migration
                         MigrationVersion.fromVersion("20261124.3"), // WS7 referential integrity completion
-                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // current candidate head (20261214.1)
+                        MigrationVersion.fromVersion("20261214.1"), // C4-ACL-01 reference catalog ACL
+                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4-ACL-02 head (20261215.1)
         upgrade.migrate();
         upgrade.validate();
         assertCompletedSchema(jdbc);
@@ -923,7 +924,8 @@ class CrmPostgresMigrationTest {
                         MigrationVersion.fromVersion("20261124.1"), // forward-only G1 migration
                         MigrationVersion.fromVersion("20261124.2"), // forward-only G1 migration
                         MigrationVersion.fromVersion("20261124.3"), // WS7 referential integrity completion
-                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // current candidate head (20261214.1)
+                        MigrationVersion.fromVersion("20261214.1"), // C4-ACL-01 reference catalog ACL
+                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4-ACL-02 head (20261215.1)
         completion.migrate();
         completion.validate();
         assertCompletedSchema(jdbc);
