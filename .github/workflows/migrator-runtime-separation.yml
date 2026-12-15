@@ -525,6 +525,23 @@ jobs:
               diff -u "$evidence/separation_cert.$suffix" "$evidence/c4_owner_restore.$suffix"
             fi
           done
+          # pg_restore without --create does not restore database-level GUCs.
+          # Only the known disposable topology setting may be replayed; fail
+          # closed if the source has any other per-database or per-role settings.
+          for db in separation_cert c4_owner_restore; do
+            admin -d postgres -At -c "SELECT setrole,unnest(setconfig) FROM pg_db_role_setting WHERE setdatabase=(SELECT oid FROM pg_database WHERE datname='$db') ORDER BY 1,2" > "$evidence/$db.database-settings.before"
+          done
+          test "$(cat "$evidence/separation_cert.database-settings.before")" = '0|sanad.deployment_topology=separated'
+          test ! -s "$evidence/c4_owner_restore.database-settings.before"
+          admin -d postgres -c "ALTER DATABASE c4_owner_restore SET sanad.deployment_topology = 'separated'"
+          for db in separation_cert c4_owner_restore; do
+            admin -d postgres -At -c "SELECT setrole,unnest(setconfig) FROM pg_db_role_setting WHERE setdatabase=(SELECT oid FROM pg_database WHERE datname='$db') ORDER BY 1,2" > "$evidence/$db.database-settings.after"
+            admin -d postgres -At -c "SELECT pg_get_userbyid(datdba),coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(datacl,acldefault('d',datdba))) a),'') FROM pg_database WHERE datname='$db'" > "$evidence/$db.database-acl"
+            test "$(admin -d "$db" -Atc "SELECT current_setting('sanad.deployment_topology',true)")" = 'separated'
+          done
+          diff -u "$evidence/separation_cert.database-settings.after" "$evidence/c4_owner_restore.database-settings.after"
+          diff -u "$evidence/separation_cert.database-acl" "$evidence/c4_owner_restore.database-acl"
+          echo 'C4_OWNER_DATABASE_SETTINGS_AND_ACL_PARITY=PASS'
           # Re-run the existing security assertions on the restored database.
           admin -d c4_owner_restore -f tests/security/g1-c4/subscription-owner-integrity.sql > "$evidence/restored-integrity.log" 2>&1 || { cat "$evidence/restored-integrity.log"; exit 1; }
           grep -Fxq 'C4_OWNER_CONSTRAINT_AND_TRIGGER_GUARDS=PASS' "$evidence/restored-integrity.log"

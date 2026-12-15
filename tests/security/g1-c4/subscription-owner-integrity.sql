@@ -3,12 +3,22 @@
 BEGIN;
 DO $guard$
 BEGIN
-  IF current_database()<>'separation_cert' OR current_user<>'postgres'
+  IF current_database() NOT IN ('separation_cert','c4_owner_restore') OR current_user<>'postgres'
      OR session_user<>'postgres' OR inet_server_addr() IS NOT NULL
      OR current_setting('server_version_num')::int/10000<>17
      OR current_setting('sanad.deployment_topology',true) IS DISTINCT FROM 'separated'
      OR (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database())<>'sanad_migrator'
-     OR EXISTS (SELECT 1 FROM pg_database WHERE NOT datistemplate AND datname NOT IN ('postgres','separation_cert')) THEN
+     OR (current_database()='separation_cert' AND
+         (SELECT string_agg(datname,',' ORDER BY datname) FROM pg_database WHERE NOT datistemplate)
+           IS DISTINCT FROM 'postgres,separation_cert')
+     OR (current_database()='c4_owner_restore' AND (
+         (SELECT string_agg(datname,',' ORDER BY datname) FROM pg_database WHERE NOT datistemplate)
+           IS DISTINCT FROM 'c4_owner_restore,postgres,separation_cert'
+         OR NOT EXISTS (SELECT 1 FROM pg_database WHERE datname='separation_cert'
+                        AND pg_get_userbyid(datdba)='sanad_migrator')
+         OR (SELECT count(*) FROM pg_db_role_setting s JOIN pg_database d ON d.oid=s.setdatabase
+              WHERE d.datname IN ('separation_cert','c4_owner_restore') AND s.setrole=0
+                AND s.setconfig=ARRAY['sanad.deployment_topology=separated'])<>2)) THEN
     RAISE EXCEPTION 'C4_OWNER_TEST_ISOLATION_FAILED';
   END IF;
 END $guard$;
