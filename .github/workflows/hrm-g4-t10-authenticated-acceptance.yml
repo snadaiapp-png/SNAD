@@ -242,12 +242,61 @@ jobs:
           test "$role_guard" = 'false|false'
           echo 'G1_RLS_POLICY_ROLE_INHERITED=YES'
 
+      - name: Provision independent G1 control-plane identity before Flyway
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$DATABASE_URL" = 'jdbc:postgresql://127.0.0.1:5432/sanad_g3'
+          test "$DATABASE_NAME" = 'sanad_g3'
+          test "$DATABASE_USERNAME" = 'sanad_g3'
+          test "$(sudo -u postgres psql -X -Atqc "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='sanad_g3'")" = 'sanad_g3'
+          cp_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$cp_password"
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d sanad_g3 -v cp_password="$cp_password" <<'SQL'
+          SELECT 'CREATE ROLE sanad_control_plane LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='sanad_control_plane')\gexec
+          ALTER ROLE sanad_control_plane LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+          SELECT format('ALTER ROLE sanad_control_plane PASSWORD %L', :'cp_password')\gexec
+          GRANT CONNECT ON DATABASE sanad_g3 TO sanad_control_plane;
+          GRANT USAGE ON SCHEMA public TO sanad_control_plane;
+          DO $guard$
+          BEGIN
+            IF EXISTS (
+              SELECT 1 FROM pg_roles r
+              WHERE r.rolname IN ('sanad','sanad_g3','sanad_migrator')
+                AND (pg_has_role(r.rolname,'sanad_control_plane','MEMBER')
+                     OR pg_has_role('sanad_control_plane',r.rolname,'MEMBER'))
+            ) THEN
+              RAISE EXCEPTION 'CI_CONTROL_PLANE_MEMBERSHIP_FORBIDDEN';
+            END IF;
+          END $guard$;
+          SQL
+          test "$(PGPASSWORD="$cp_password" psql -X -h 127.0.0.1 -U sanad_control_plane -d sanad_g3 -At -v ON_ERROR_STOP=1 -c "SELECT current_user||'|'||session_user")" = 'sanad_control_plane|sanad_control_plane'
+          {
+            echo "SANAD_CONTROL_PLANE_DB_URL=$DATABASE_URL"
+            echo "SANAD_CONTROL_PLANE_DB_USERNAME=sanad_control_plane"
+            echo "SANAD_CONTROL_PLANE_DB_PASSWORD=$cp_password"
+          } >> "$GITHUB_ENV"
+          echo 'G1_CONTROL_PLANE_FIXTURE=PASS'
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           java-version: '21'
           distribution: 'temurin'
-          cache: 'maven'
+      - name: Restore isolated Maven CI cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/snad-ci-central-v1
+          key: snad-ci-central-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('**/pom.xml', 'scripts/ci/prepare-maven-central.sh', 'tests/ci/test_maven_central_transport.py') }}
+          restore-keys: |
+            snad-ci-central-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+      - name: Configure Maven Central transport
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          python3 tests/ci/test_maven_central_transport.py
+          bash scripts/ci/prepare-maven-central.sh
 
       - name: Build backend JAR
         run: |
@@ -298,11 +347,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for tenant in 44444444-4444-4444-8444-444444444441 55555555-5555-5555-8555-555555555541; do
+          # Match the exact UUID transformation in the governed foreign seed:
+          # only the first UUID group (44444444-) is replaced.
+          test "$DATABASE_URL" = 'jdbc:postgresql://127.0.0.1:5432/sanad_g3'
+          test "$DATABASE_NAME" = 'sanad_g3'
+          test "$DATABASE_USERNAME" = 'sanad_g3'
+          for tenant in 44444444-4444-4444-8444-444444444441 55555555-4444-4444-8444-444444444441; do
             role=G3_EMPLOYEE
-            if [[ "$tenant" == 5555* ]]; then role=G4_FOREIGN_EMPLOYEE; fi
-            PGPASSWORD="$DATABASE_PASSWORD" psql -h 127.0.0.1 -U "$DATABASE_USERNAME" -d "$DATABASE_NAME" \
-              -v ON_ERROR_STOP=1 -v tenant="$tenant" -v role="$role" <<'SQL'
+            operator_id=44444444-4444-4444-8444-444444444451
+            if [[ "$tenant" == 5555* ]]; then
+              role=G4_FOREIGN_EMPLOYEE
+              operator_id=55555555-4444-4444-8444-444444444451
+            fi
+            PGPASSWORD="$DATABASE_PASSWORD" psql -X -h 127.0.0.1 -U "$DATABASE_USERNAME" -d "$DATABASE_NAME" \
+              -v ON_ERROR_STOP=1 -v tenant="$tenant" -v role="$role" -v operator_id="$operator_id" <<'SQL'
           -- Isolated G4 acceptance catalog: canonical capability codes, no broad
           -- role bypass. Production catalog ownership is checked separately.
           INSERT INTO access_capabilities
@@ -326,10 +384,39 @@ jobs:
               RAISE EXCEPTION 'G4 acceptance payroll capability catalog incomplete';
             END IF;
           END $do$;
-          -- RLS is FORCE-enabled. Each tenant's grants must be written inside
-          -- a transaction with a transaction-local tenant context.
+          -- Match the existing G3 signed fixture contract. Raw app.tenant_id
+          -- is not an authorized context and silently hides the role rows.
+          -- The repository-published fixed key is for this disposable fixture only.
           BEGIN;
-          SELECT set_config('app.tenant_id', :'tenant', true);
+          SELECT public.app_bind_tenant_ctx(
+            :'tenant'::uuid,
+            encode(hmac(
+              convert_to(:'tenant' || ':' || txid_current()::text || ':' || pg_backend_pid()::text, 'UTF8'),
+              decode(repeat('0123456789abcdef', 4), 'hex'), 'sha256'), 'hex')
+          ) AS signed_ok
+          \gset
+          \if :signed_ok
+          \else
+          \echo G4_T10_SIGNED_FIXTURE_BIND_FAILED
+          SELECT 1 / 0;
+          \endif
+          SELECT public.app_tenant_ctx_text() = :'tenant' AS ctx_verified
+          \gset
+          \if :ctx_verified
+          \else
+          \echo G4_T10_SIGNED_FIXTURE_CONTEXT_MISMATCH
+          SELECT 1 / 0;
+          \endif
+          SELECT count(*) = 1 AS operator_role_ok
+          FROM roles r JOIN user_role_assignments ura ON ura.tenant_id=r.tenant_id AND ura.role_id=r.id
+          WHERE r.tenant_id=:'tenant'::uuid AND r.code=:'role' AND r.status='ACTIVE'
+            AND ura.user_id=:'operator_id'::uuid AND ura.status='ACTIVE'
+          \gset
+          \if :operator_role_ok
+          \else
+          \echo G4_T10_OPERATOR_ROLE_MISSING
+          SELECT 1 / 0;
+          \endif
           INSERT INTO role_capabilities(id,tenant_id,role_id,capability_id,created_at)
           SELECT gen_random_uuid(),r.tenant_id,r.id,c.id,NOW()
           FROM roles r CROSS JOIN access_capabilities c
@@ -349,6 +436,26 @@ jobs:
             AND NOT EXISTS(SELECT 1 FROM access_scope_grants g
               WHERE g.tenant_id=r.tenant_id AND g.role_id=r.id AND g.capability_id=c.id
                 AND g.scope_type='TENANT' AND g.status='ACTIVE');
+          -- Require all five intended capabilities AND active tenant-scoped
+          -- grants for the exact operator role, not just a successful INSERT.
+          SELECT count(DISTINCT c.code) = 5 AS payroll_grants_ok
+          FROM roles r
+          JOIN user_role_assignments ura ON ura.tenant_id=r.tenant_id AND ura.role_id=r.id
+          JOIN role_capabilities rc ON rc.tenant_id=r.tenant_id AND rc.role_id=r.id
+          JOIN access_capabilities c ON c.id=rc.capability_id
+          JOIN access_scope_grants g ON g.tenant_id=r.tenant_id AND g.role_id=r.id AND g.capability_id=c.id
+          WHERE r.tenant_id=:'tenant'::uuid AND r.code=:'role' AND r.status='ACTIVE'
+            AND ura.user_id=:'operator_id'::uuid AND ura.status='ACTIVE'
+            AND c.status='ACTIVE' AND g.scope_type='TENANT' AND g.status='ACTIVE'
+            AND c.code IN ('HRM.PAYROLL.VIEW','HRM.PAYROLL.CALCULATE',
+              'HRM.PAYROLL.REVIEW','HRM.PAYROLL.APPROVE','HRM.PAYROLL.EXPORT')
+          \gset
+          \if :payroll_grants_ok
+          \echo G4_T10_PAYROLL_GRANTS=PASS_5_OF_5 tenant=:tenant
+          \else
+          \echo G4_T10_PAYROLL_GRANTS_INCOMPLETE
+          SELECT 1 / 0;
+          \endif
           COMMIT;
           SQL
           done
