@@ -119,6 +119,82 @@ jobs:
           test -s /tmp/flyway/drivers/postgresql-42.7.2.jar
           /tmp/flyway/flyway -v | head -2
 
+      - name: C4-ACL-03 — reproduce PG17.6 forced-RLS FK validation and test fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(sudo -u postgres psql -X -Atqc "SELECT current_setting('server_version_num')")" = '170006'
+          test "$(sudo -u postgres psql -X -Atqc "SELECT count(*) FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'")" = '0'
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d postgres <<'SQL'
+          BEGIN;
+          CREATE ROLE c4_ri_probe NOLOGIN NOSUPERUSER NOBYPASSRLS;
+          CREATE SCHEMA c4_ri_probe AUTHORIZATION c4_ri_probe;
+          SET LOCAL ROLE c4_ri_probe;
+          CREATE TABLE c4_ri_probe.src (tenant_id int NOT NULL, id int NOT NULL, PRIMARY KEY(tenant_id,id));
+          CREATE TABLE c4_ri_probe.dst (tenant_id int NOT NULL, id int NOT NULL, PRIMARY KEY(tenant_id,id));
+          INSERT INTO c4_ri_probe.src VALUES (1,1);
+          INSERT INTO c4_ri_probe.dst VALUES (1,1);
+          ALTER TABLE c4_ri_probe.src ENABLE ROW LEVEL SECURITY;
+          ALTER TABLE c4_ri_probe.src FORCE ROW LEVEL SECURITY;
+          CREATE POLICY hidden ON c4_ri_probe.src USING (false) WITH CHECK (false);
+          DO $probe$
+          BEGIN
+            IF (SELECT count(*) FROM c4_ri_probe.src) <> 0 THEN
+              RAISE EXCEPTION 'probe source unexpectedly visible';
+            END IF;
+            BEGIN
+              ALTER TABLE c4_ri_probe.dst ADD CONSTRAINT baseline_fk FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.src(tenant_id,id);
+              RAISE EXCEPTION 'expected baseline false rejection not reproduced';
+            EXCEPTION WHEN foreign_key_violation THEN
+              RAISE NOTICE 'C4_RI_BASELINE_FALSE_REJECTION=REPRODUCED';
+            END;
+          END $probe$;
+          RESET ROLE;
+          DO $physical$
+          BEGIN
+            IF (SELECT count(*) FROM c4_ri_probe.src) <> 1 THEN RAISE EXCEPTION 'physical source missing'; END IF;
+          END $physical$;
+          SET LOCAL ROLE c4_ri_probe;
+          -- Candidate workaround only on synthetic tables: deny SELECT to the
+          -- owner so RI_Initial_Check must use native per-row FK validation.
+          REVOKE SELECT ON c4_ri_probe.dst FROM c4_ri_probe;
+          ALTER TABLE c4_ri_probe.dst ADD CONSTRAINT valid_fk FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.src(tenant_id,id) DEFERRABLE INITIALLY DEFERRED;
+          GRANT SELECT ON c4_ri_probe.dst TO c4_ri_probe;
+          ALTER TABLE c4_ri_probe.dst DROP CONSTRAINT valid_fk;
+          INSERT INTO c4_ri_probe.dst VALUES (2,2);
+          REVOKE SELECT ON c4_ri_probe.dst FROM c4_ri_probe;
+          DO $orphan$
+          BEGIN
+            BEGIN
+              ALTER TABLE c4_ri_probe.dst ADD CONSTRAINT orphan_fk FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.src(tenant_id,id);
+              RAISE EXCEPTION 'orphan accepted';
+            EXCEPTION WHEN foreign_key_violation THEN
+              RAISE NOTICE 'C4_RI_FALLBACK_ORPHAN_DENIED=PASS';
+            END;
+          END $orphan$;
+          GRANT SELECT ON c4_ri_probe.dst TO c4_ri_probe;
+          DELETE FROM c4_ri_probe.dst WHERE tenant_id=2;
+          -- Reverse direction: the referencing table itself is hidden.
+          REVOKE SELECT ON c4_ri_probe.src FROM c4_ri_probe;
+          ALTER TABLE c4_ri_probe.src ADD CONSTRAINT reverse_fk FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.dst(tenant_id,id) DEFERRABLE INITIALLY DEFERRED;
+          GRANT SELECT ON c4_ri_probe.src TO c4_ri_probe;
+          ALTER TABLE c4_ri_probe.src DROP CONSTRAINT reverse_fk;
+          DELETE FROM c4_ri_probe.dst;
+          REVOKE SELECT ON c4_ri_probe.src FROM c4_ri_probe;
+          DO $reverse$
+          BEGIN
+            BEGIN
+              ALTER TABLE c4_ri_probe.src ADD CONSTRAINT reverse_orphan FOREIGN KEY(tenant_id,id) REFERENCES c4_ri_probe.dst(tenant_id,id);
+              RAISE EXCEPTION 'hidden referencing orphan accepted';
+            EXCEPTION WHEN foreign_key_violation THEN
+              RAISE NOTICE 'C4_RI_REVERSE_HIDDEN_ORPHAN_DENIED=PASS';
+            END;
+          END $reverse$;
+          RESET ROLE;
+          ROLLBACK;
+          SQL
+          echo 'C4_RI_SYNTHETIC_REPRODUCTION=PASS (not migration or production proof)'
+
       - name: Run separation acceptance matrix
         shell: bash
         env:
@@ -342,6 +418,159 @@ jobs:
           grep -q 'C4_CATALOG02_UPGRADE_BASELINE=PASS head=20261214.1 tables=2' /tmp/separation-run.log
           grep -q 'C4_CATALOG02_USAGE_SQL=PASS_13_OF_13' /tmp/separation-run.log
           echo 'C4_CATALOG02_PERMANENT_ACL=PASS (isolated migrated schema; no production claim)'
+
+      - name: G1 C4 — subscription owner integrity and trigger confinement
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$SEP_RUN_PW"
+          test "$(sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d postgres -c "SELECT count(*) FROM pg_database WHERE datistemplate=false AND datname NOT IN ('postgres','separation_cert')")" = '0'
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d separation_cert \
+            -f tests/security/g1-c4/subscription-owner-integrity.sql \
+            > /tmp/c4-catalog-artifacts/subscription-owner-integrity.log 2>&1 || {
+              cat /tmp/c4-catalog-artifacts/subscription-owner-integrity.log
+              exit 1
+            }
+          grep -q 'C4_OWNER_UPGRADE_BASELINE=PASS head=20261215.1 populated=1' /tmp/separation-run.log
+          grep -q 'C4_OWNER_POPULATED_UPGRADE=PASS' /tmp/separation-run.log
+          grep -q 'C4_OWNER_LIFECYCLE=PASS_19_OF_19' /tmp/separation-run.log
+          grep -Fxq 'C4_OWNER_CONSTRAINT_AND_TRIGGER_GUARDS=PASS' /tmp/c4-catalog-artifacts/subscription-owner-integrity.log
+          echo 'C4_OWNER_INTEGRITY=PASS (isolated migrated schema; not production authorization)'
+
+      - name: C4-ACL-03 — populated separated topology logical backup and restore
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(sudo -u postgres psql -X -Atqc "SELECT current_setting('server_version_num')")" = '170006'
+          test "$(sudo -u postgres psql -X -Atqc "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database WHERE NOT datistemplate")" = 'postgres,separation_cert'
+          test "$(sudo -u postgres psql -X -Atqc "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='separation_cert'")" = 'sanad_migrator'
+          work="$(sudo -u postgres mktemp -d /tmp/c4-owner-restore.XXXXXXXX)"
+          evidence=/tmp/c4-catalog-artifacts/owner-restore
+          mkdir -p "$evidence"
+          created=0
+          cleanup() {
+            if [ "$created" = 1 ]; then
+              sudo -u postgres dropdb --if-exists c4_owner_restore || return 1
+            fi
+            sudo -u postgres rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          admin() { sudo -u postgres psql -X -v ON_ERROR_STOP=1 "$@"; }
+          # Full logical dump, including owners and ACL. Schema, data, and
+          # post-data constraints restored in native pg_restore order.
+          sudo -u postgres pg_dump -Fc -d separation_cert -f "$work/source.dump"
+          sudo -u postgres sha256sum "$work/source.dump" | awk '{print $1}' > "$evidence/archive.sha256"
+          sudo -u postgres createdb -T template0 -O sanad_migrator c4_owner_restore
+          created=1
+          sudo -u postgres pg_restore --exit-on-error --single-transaction -d c4_owner_restore "$work/source.dump" > "$evidence/restore.log" 2>&1 || { cat "$evidence/restore.log"; exit 1; }
+          # Compare every row of the two relevant relations including all
+          # fields; keep only hashes/counts in published evidence.
+          for db in separation_cert c4_owner_restore; do
+            for tbl in tenant_subscriptions platform_subscription_owners; do
+              admin -d "$db" -At -c "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum | awk '{print $1}' > "$evidence/$db.$tbl.sha256"
+              admin -d "$db" -At -c "SELECT count(*) FROM public.$tbl" > "$evidence/$db.$tbl.count"
+              test "$(cat "$evidence/$db.$tbl.count")" -gt 0
+            done
+            admin -d "$db" -At -c "SELECT version,checksum,success FROM public.flyway_schema_history ORDER BY installed_rank" > "$evidence/$db.flyway"
+            admin -d "$db" -At -c "SELECT relname,pg_get_userbyid(relowner),relrowsecurity,relforcerowsecurity,coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(relacl,acldefault('r',relowner))) a),'') FROM pg_class WHERE oid IN ('public.tenant_subscriptions'::regclass,'public.platform_subscription_owners'::regclass) ORDER BY relname" > "$evidence/$db.acl"
+            admin -d "$db" -At -c "SELECT conname,pg_get_constraintdef(oid),convalidated,condeferrable,condeferred FROM pg_constraint WHERE conrelid IN ('public.tenant_subscriptions'::regclass,'public.platform_subscription_owners'::regclass) ORDER BY conrelid::regclass::text,conname" > "$evidence/$db.constraints"
+            admin -d "$db" -At -c "SELECT polname,polcmd,polpermissive,polroles,pg_get_expr(polqual,polrelid),pg_get_expr(polwithcheck,polrelid) FROM pg_policy WHERE polrelid='public.tenant_subscriptions'::regclass ORDER BY polname" > "$evidence/$db.policies"
+            admin -d "$db" -At -c "SELECT proname,pg_get_userbyid(proowner),prosecdef,proconfig,coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(proacl,acldefault('f',proowner))) a),''),pg_get_functiondef(oid) FROM pg_proc WHERE oid IN ('public.fn_sync_subscription_owner()'::regprocedure,'public.fn_delete_subscription_owner()'::regprocedure) ORDER BY proname" > "$evidence/$db.functions"
+            admin -d "$db" -At -c "SELECT tgname,tgenabled,pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='public.tenant_subscriptions'::regclass AND NOT tgisinternal ORDER BY tgname" > "$evidence/$db.triggers"
+          done
+          for suffix in tenant_subscriptions.sha256 tenant_subscriptions.count platform_subscription_owners.sha256 platform_subscription_owners.count flyway acl constraints policies functions triggers; do
+            if [ "$suffix" = constraints ]; then
+              # pg_dump/restore reparses array casts in four legacy CHECKs.
+              # Preserve raw outputs; accept only the two exact known renderings
+              # of each named expression, with identical allowed values and flags.
+              python3 - "$evidence" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          cases = {
+              "ck_tenant_subscriptions_billing_state": ("billing_state", "TRIALING CURRENT PAST_DUE SUSPENDED CANCELLED", False),
+              "ck_tenant_subscriptions_cycle": ("billing_cycle", "MONTHLY ANNUAL", False),
+              "ck_tenant_subscriptions_pending_cycle": ("pending_billing_cycle", "MONTHLY ANNUAL", True),
+              "ck_tenant_subscriptions_status": ("status", "TRIALING ACTIVE PAST_DUE SUSPENDED CANCELLED DRAFT PENDING_ACTIVATION PENDING_PAYMENT TRIAL GRACE_PERIOD PAUSED EXPIRED TERMINATED", False),
+          }
+          def canonical(path):
+              result, seen = [], set()
+              for line in path.read_text().splitlines():
+                  name, sep, rest = line.partition("|")
+                  if name in cases:
+                      col, values, nullable = cases[name]
+                      raw = ", ".join(f"'{v}'::character varying" for v in values.split())
+                      cast = ", ".join(f"('{v}'::character varying)::text" for v in values.split())
+                      variants = []
+                      for rhs in (f"((ARRAY[{raw}])::text[])", f"(ARRAY[{cast}])"):
+                          expr = f"(({col})::text = ANY {rhs})"
+                          expr = f"(({col} IS NULL) OR {expr})" if nullable else expr
+                          variants.append(f"CHECK ({expr})|t|f|f")
+                      if rest not in variants or name in seen:
+                          raise SystemExit(f"Unexpected legacy CHECK definition: {name}: {rest}")
+                      seen.add(name)
+                      line = name + "|" + variants[0]
+                  result.append(line)
+              if seen != set(cases):
+                  raise SystemExit("Missing legacy CHECK constraints")
+              return result
+          src = canonical(root / "separation_cert.constraints")
+          dst = canonical(root / "c4_owner_restore.constraints")
+          if src != dst:
+              raise SystemExit("Constraint parity mismatch after exact legacy cast normalization")
+          print("C4_OWNER_CONSTRAINT_PARITY=PASS (four exact legacy CHECK renderings; all other definitions exact)")
+          PY
+            else
+              diff -u "$evidence/separation_cert.$suffix" "$evidence/c4_owner_restore.$suffix"
+            fi
+          done
+          # Database-level ACLs are also outside a restore without --create.
+          # Replay only the exact observed source contract, as the original
+          # grantor, on the disposable target. Reject all other ACL shapes.
+          db_acl() {
+            admin -d postgres -At -c "SELECT pg_get_userbyid(datdba),coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(datacl,acldefault('d',datdba))) a),'') FROM pg_database WHERE datname='$1'"
+          }
+          db_acl separation_cert > "$evidence/separation_cert.database-acl.before"
+          db_acl c4_owner_restore > "$evidence/c4_owner_restore.database-acl.before"
+          test "$(cat "$evidence/separation_cert.database-acl.before")" = 'sanad_migrator|=Tc/sanad_migrator,sanad_control_plane=c/sanad_migrator,sanad_migrator=CTc/sanad_migrator'
+          test "$(cat "$evidence/c4_owner_restore.database-acl.before")" = 'sanad_migrator|=Tc/sanad_migrator,sanad_migrator=CTc/sanad_migrator'
+          admin -d postgres -c 'BEGIN; SET LOCAL ROLE sanad_migrator; GRANT CONNECT ON DATABASE c4_owner_restore TO sanad_control_plane; COMMIT;'
+          db_acl c4_owner_restore > "$evidence/c4_owner_restore.database-acl.replayed"
+          diff -u "$evidence/separation_cert.database-acl.before" "$evidence/c4_owner_restore.database-acl.replayed"
+          echo 'C4_OWNER_DATABASE_ACL_REPLAY=PASS'
+          # pg_restore without --create does not restore database-level GUCs.
+          # Only the known disposable topology setting may be replayed; fail
+          # closed if the source has any other per-database or per-role settings.
+          for db in separation_cert c4_owner_restore; do
+            admin -d postgres -At -c "SELECT setrole,unnest(setconfig) FROM pg_db_role_setting WHERE setdatabase=(SELECT oid FROM pg_database WHERE datname='$db') ORDER BY 1,2" > "$evidence/$db.database-settings.before"
+          done
+          test "$(cat "$evidence/separation_cert.database-settings.before")" = '0|sanad.deployment_topology=separated'
+          test ! -s "$evidence/c4_owner_restore.database-settings.before"
+          admin -d postgres -c "ALTER DATABASE c4_owner_restore SET sanad.deployment_topology = 'separated'"
+          for db in separation_cert c4_owner_restore; do
+            admin -d postgres -At -c "SELECT setrole,unnest(setconfig) FROM pg_db_role_setting WHERE setdatabase=(SELECT oid FROM pg_database WHERE datname='$db') ORDER BY 1,2" > "$evidence/$db.database-settings.after"
+            admin -d postgres -At -c "SELECT pg_get_userbyid(datdba),coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(datacl,acldefault('d',datdba))) a),'') FROM pg_database WHERE datname='$db'" > "$evidence/$db.database-acl"
+            test "$(admin -d "$db" -Atc "SELECT current_setting('sanad.deployment_topology',true)")" = 'separated'
+          done
+          diff -u "$evidence/separation_cert.database-settings.after" "$evidence/c4_owner_restore.database-settings.after"
+          diff -u "$evidence/separation_cert.database-acl" "$evidence/c4_owner_restore.database-acl"
+          echo 'C4_OWNER_DATABASE_SETTINGS_AND_ACL_PARITY=PASS'
+          # Re-run the existing security assertions on the restored database.
+          admin -d c4_owner_restore -f tests/security/g1-c4/subscription-owner-integrity.sql > "$evidence/restored-integrity.log" 2>&1 || { cat "$evidence/restored-integrity.log"; exit 1; }
+          grep -Fxq 'C4_OWNER_CONSTRAINT_AND_TRIGGER_GUARDS=PASS' "$evidence/restored-integrity.log"
+          # Real restricted login must still be unable to modify the directory.
+          test -n "$SEP_RUN_PW"
+          env -u PGOPTIONS -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -d c4_owner_restore -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM public.platform_subscription_owners' > "$evidence/runtime-read.log"
+          if env -u PGOPTIONS -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -d c4_owner_restore -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c 'UPDATE public.platform_subscription_owners SET tenant_id=tenant_id WHERE false' > "$evidence/runtime-denial.log" 2>&1; then
+            echo 'unexpected runtime write permission'; exit 1
+          fi
+          grep -q '42501' "$evidence/runtime-denial.log"
+          cleanup
+          created=0
+          trap - EXIT
+          test "$(sudo -u postgres psql -X -Atqc "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database WHERE NOT datistemplate")" = 'postgres,separation_cert'
+          echo "C4_OWNER_SEPARATED_RESTORE=PASS sha=$GITHUB_SHA (same-cluster synthetic logical restore; no production or role recreation claim)" | tee "$evidence/result.log"
 
       - name: G1 C4 — external action token rotation trigger regression (7 cases)
         if: success()

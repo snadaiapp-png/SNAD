@@ -105,9 +105,9 @@ head=$(history_head sanad)
 # G1 F-INT candidate adds exact versions 20261124.1 (HMAC binder), 20261124.2
 # (signed policy enforcement), and 20261124.3 (WS7 referential integrity).
 # Fresh, upgrade and injected-failure retry heads remain exact asserted values.
-[ "$head" = "20261215.1" ] || die A "fresh-DB head=$head, expected 20261215.1"
+[ "$head" = "20261215.2" ] || die A "fresh-DB head=$head, expected 20261215.2"
 tables=$(psql -At -U sanad -d sanad -c "SELECT count(*) FROM pg_tables WHERE schemaname='public';")
-gate A "PASS: head=20261215.1, public tables=$tables, chain window $((T1-T0))s"
+gate A "PASS: head=20261215.2, public tables=$tables, chain window $((T1-T0))s"
 
 rls_fresh=$(psql -At -U sanad -d sanad -c "$sql_rls" | tee "$ART/A-rls-catalog.txt")
 echo "$rls_fresh" | grep -q '^refresh_tokens:11$' || die A "refresh_tokens not ENABLE+FORCE"
@@ -158,7 +158,7 @@ gate B "checksum join at watermark: 100% match with production ledger"
 fw upgrade_hist migrate | tee "$ART/B-migrate-upgrade.log"
 fw upgrade_hist validate | tee "$ART/B-validate-upgrade.log"
 head_b2=$(history_head upgrade_hist)
-[ "$head_b2" = "20261215.1" ] || die B "upgraded head=$head_b2, expected 20261215.1"
+[ "$head_b2" = "20261215.2" ] || die B "upgraded head=$head_b2, expected 20261215.2"
 applied_new=$(psql -At -U sanad -d upgrade_hist -c "SELECT string_agg(version, ',' ORDER BY installed_rank) FROM flyway_schema_history WHERE success=true AND version > '20261021.1';")
 gate B "PASS: upgrade applied [$applied_new], validate OK"
 
@@ -234,7 +234,7 @@ before_succ=$(success_rows injection)
 # 20261118.2 and REAL V20261118_1/V20261118_2 (control-plane ACL) now exist,
 # so the slot formerly used V20261119_1 under that head. Signed-context
 # V20261124_1..3 advanced the head to 20261124.3; the temporary slot is now
-# V20261216_1 (above the new C4-ACL-02 head V20261215_1; runtime-
+# V20261216_1 (above the new C4-ACL-03 head V20261215_2; runtime-
 # generated in the disposable chain copy; NEVER committed to the repository),
 # exactly as documented in the V20261117_2 header contract. Same governance
 # decision, no semantic change to the proof.
@@ -259,7 +259,7 @@ rm "$CHAIN_COPY/V20261216_1__inject_failure.sql"
 $FLYWAY -url="jdbc:postgresql://127.0.0.1:5432/injection" -user=sanad -password="$CERT_PW" \
      -locations="$INJ_LOC" migrate > "$ART/C3-retry.log" 2>&1 \
   || die C "c3: retry after clean failure failed (database left inconsistent)"
-[ "$(history_head injection)" = "20261215.1" ] || die C "c3: head changed after retry"
+[ "$(history_head injection)" = "20261215.2" ] || die C "c3: head changed after retry"
 gate C "c3 PASS: mid-chain failure -> migrate aborted, transaction rolled back (real DDL marker absent, no history pollution), clean retry without repair [Flyway PG-transactional: no success=false row by design]"
 
 gate C "c4 PASS: repair/baseline never invoked at any point (no repair artifacts; all failures stay failed)"

@@ -64,7 +64,7 @@ LOCS="filesystem:$MIG_LOC,filesystem:$VEN_LOC"
 # advance the watermark 20261117.2 -> 20261118.2. Recorded per watermark
 # policy; no silent value bump.
 # C4 reference-catalog ACL migration (2026-12-14); exact new head.
-EXPECTED_HEAD="20261215.1"
+EXPECTED_HEAD="20261215.2"
 ART="${SEP_ARTIFACTS:-/tmp/separation-cert-artifacts}"
 # Evidence must be isolated to this run; never follow an existing symlink
 # or overwrite previous certification evidence on a reused host.
@@ -339,6 +339,22 @@ env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGH
 catalog02_baseline=$(admin postgres "$SEP_DB" "SELECT count(*) FROM (VALUES ('public.protected_system_roles'),('public.usage_metrics')) AS t(name) WHERE has_table_privilege('sanad',name,'SELECT') AND has_table_privilege('sanad',name,'INSERT') AND has_table_privilege('sanad',name,'UPDATE') AND has_table_privilege('sanad',name,'DELETE')") || die S1 "C4-ACL-02 baseline query failed"
 [ "$catalog02_baseline" = 2 ] || die S1 "C4-ACL-02 baseline lacks both broad grants"
 echo "C4_CATALOG02_UPGRADE_BASELINE=PASS head=20261214.1 tables=2" | tee "$ART/S1-catalog02-baseline-acl.log"
+# C4-ACL-03: upgrade a populated previous-head fixture, not just an empty directory.
+env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
+  -user=sanad_migrator -locations="$LOCS" -target=20261215.1 migrate > "$ART/S1-owner-baseline-migrate.log" 2>&1 \
+  || die S1 "C4-ACL-03 baseline migration failed"
+[ "$(admin postgres "$SEP_DB" "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1")" = "20261215.1" ] || die S1 "C4-ACL-03 baseline head mismatch"
+[ "$(admin postgres "$SEP_DB" "SELECT has_table_privilege('sanad','public.platform_subscription_owners','SELECT') AND has_table_privilege('sanad','public.platform_subscription_owners','INSERT') AND has_table_privilege('sanad','public.platform_subscription_owners','UPDATE') AND has_table_privilege('sanad','public.platform_subscription_owners','DELETE')")" = t ] || die S1 "C4-ACL-03 old ACL missing"
+LEGACY_T=abababab-0000-4000-8000-000000000001
+LEGACY_SUB=abababab-0000-4000-8000-000000000002
+legacy_pair=$(admin postgres "$SEP_DB" "SELECT p.id||'|'||v.id FROM public.saas_plans p JOIN public.plan_versions v ON v.plan_id=p.id ORDER BY p.id,v.id LIMIT 1") || die S1 "C4-ACL-03 plan lookup"
+IFS='|' read -r legacy_plan legacy_ver <<<"$legacy_pair"
+[ -n "$legacy_plan" ] && [ -n "$legacy_ver" ] || die S1 "C4-ACL-03 plan missing"
+admin postgres "$SEP_DB" "INSERT INTO public.tenants (id,name,subdomain,status,created_at,updated_at) VALUES ('$LEGACY_T','C4 owner upgrade','c4-owner-upgrade','ACTIVE',now(),now())" >/dev/null || die S1 "C4-ACL-03 legacy tenant seed"
+expect_pass C4_OWNER_LEGACY_CREATE "$SEP_DB" "INSERT INTO public.tenant_subscriptions (id,tenant_id,plan_id,plan_version_id,status,billing_cycle,seat_quantity,credit_balance_minor,started_at,current_period_start,current_period_end,cancel_at_period_end,created_at,updated_at) VALUES ('$LEGACY_SUB','$LEGACY_T','$legacy_plan','$legacy_ver','TRIALING','MONTHLY',1,0,now(),now(),now()+interval '30 days',false,now(),now())" "$LEGACY_T"
+expect_value C4_OWNER_LEGACY_MAP_BEFORE "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$LEGACY_SUB'" "$LEGACY_T"
+[ "$FAILURES" = 0 ] || die S1 "C4-ACL-03 baseline fixture failed"
+echo "C4_OWNER_UPGRADE_BASELINE=PASS head=20261215.1 populated=1"
 env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
   -user=sanad_migrator -locations="$LOCS" migrate > "$ART/S1-migrate.log" 2>&1 \
   || die S1 "post-operator migration failed (see S1-migrate.log)"
@@ -349,6 +365,13 @@ head_now=$(admin postgres "$SEP_DB" "SELECT version FROM flyway_schema_history W
 [ "$head_now" = "$EXPECTED_HEAD" ] || die S1 "head=$head_now expected=$EXPECTED_HEAD"
 gate S1 "PASS: full chain applied as sanad_migrator, head=$head_now, validate OK"
 record FLYWAY_AS_MIGRATOR PASS PASS "head=$head_now"
+expect_value C4_OWNER_LEGACY_MAP_AFTER "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$LEGACY_SUB'" "$LEGACY_T"
+expect_value C4_OWNER_LEGACY_SOURCE_AFTER "$SEP_DB" "SELECT count(*) FROM public.tenant_subscriptions WHERE id='$LEGACY_SUB' AND tenant_id='$LEGACY_T'" "1" "$LEGACY_T"
+admin postgres "$SEP_DB" "DELETE FROM public.tenant_subscriptions WHERE id='$LEGACY_SUB'; DELETE FROM public.tenants WHERE id='$LEGACY_T'" >/dev/null || die S1 "C4-ACL-03 legacy cleanup failed"
+expect_value C4_OWNER_LEGACY_DELETE_MAP "$SEP_DB" "SELECT count(*) FROM public.platform_subscription_owners WHERE subscription_id='$LEGACY_SUB'" "0"
+[ "$FAILURES" = 0 ] || die S1 "C4-ACL-03 populated upgrade failed"
+echo "C4_OWNER_POPULATED_UPGRADE=PASS"
+
 
 # ============================================================================
 # S2 — runtime positive matrix (ordinary DML as sanad) + control-plane ACL
@@ -557,6 +580,33 @@ PLANVER=$(admin postgres "$SEP_DB" "SELECT id FROM public.plan_versions WHERE pl
 [ -n "$PLANVER" ] || die S6 "no plan version available for subscription probe"
 # F-01 closure evidence: the runtime role itself creates the subscription row
 expect_pass S6_TENANT_SUB_INS "$SEP_DB" "INSERT INTO public.tenant_subscriptions (id,tenant_id,plan_id,plan_version_id,status,billing_cycle,seat_quantity,credit_balance_minor,started_at,current_period_start,current_period_end,cancel_at_period_end,created_at,updated_at) VALUES ('$SUB','$TA','$PLAN','$PLANVER','TRIALING','MONTHLY',1,0,now(),now(),now()+interval '30 days',false,now(),now())" "$TA"
+# C4-ACL-03: genuine signed runtime source lifecycle, global lookup,
+# and negative direct DML. Runtime DELETE on source remains prohibited.
+SUB_B=dddddddd-0000-4000-8000-000000000002
+SUB_B_NEW=dddddddd-0000-4000-8000-000000000003
+expect_value C4_OWNER_MAP_A "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$SUB'" "$TA"
+expect_pass C4_OWNER_CREATE_B "$SEP_DB" "INSERT INTO public.tenant_subscriptions (id,tenant_id,plan_id,plan_version_id,status,billing_cycle,seat_quantity,credit_balance_minor,started_at,current_period_start,current_period_end,cancel_at_period_end,created_at,updated_at) VALUES ('$SUB_B','$TB','$PLAN','$PLANVER','TRIALING','MONTHLY',1,0,now(),now(),now()+interval '30 days',false,now(),now())" "$TB"
+expect_value C4_OWNER_MAP_B "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$SUB_B'" "$TB"
+expect_value C4_OWNER_GLOBAL_RESOLVE "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$SUB_B'" "$TB" "$TA"
+expect_value C4_OWNER_FOREIGN_SOURCE_HIDDEN "$SEP_DB" "SELECT count(*) FROM public.tenant_subscriptions WHERE id='$SUB_B'" "0" "$TA"
+expect_value C4_OWNER_FOREIGN_SOURCE_UPDATE "$SEP_DB" "WITH changed AS (UPDATE public.tenant_subscriptions SET seat_quantity=2 WHERE id='$SUB_B' RETURNING 1) SELECT count(*) FROM changed" "0" "$TA"
+expect_deny C4_OWNER_SOURCE_REASSIGN "$SEP_DB" "UPDATE public.tenant_subscriptions SET tenant_id='$TB' WHERE id='$SUB'" "$TA"
+expect_value C4_OWNER_SOURCE_UPDATE "$SEP_DB" "WITH changed AS (UPDATE public.tenant_subscriptions SET seat_quantity=2,tenant_id=tenant_id WHERE id='$SUB' RETURNING seat_quantity) SELECT seat_quantity FROM changed" "2" "$TA"
+expect_value C4_OWNER_MAP_A_PRESERVED "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$SUB'" "$TA"
+expect_deny C4_OWNER_DIRECT_INSERT "$SEP_DB" "INSERT INTO public.platform_subscription_owners(subscription_id,tenant_id) VALUES ('dddddddd-0000-4000-8000-000000000004','$TA')" "$TA"
+expect_deny C4_OWNER_DIRECT_UPDATE "$SEP_DB" "UPDATE public.platform_subscription_owners SET tenant_id='$TA' WHERE subscription_id='$SUB_B'" "$TA"
+expect_deny C4_OWNER_DIRECT_DELETE "$SEP_DB" "DELETE FROM public.platform_subscription_owners WHERE subscription_id='$SUB_B'" "$TA"
+expect_deny C4_OWNER_DIRECT_TRUNCATE "$SEP_DB" "TRUNCATE public.platform_subscription_owners" "$TA"
+expect_deny C4_OWNER_SOURCE_DELETE "$SEP_DB" "DELETE FROM public.tenant_subscriptions WHERE id='$SUB'" "$TA"
+expect_value C4_OWNER_MAP_B_PRESERVED "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$SUB_B'" "$TB"
+# Update of a source primary key must not leave an orphan mapping.
+expect_value C4_OWNER_SOURCE_ID_UPDATE "$SEP_DB" "WITH changed AS (UPDATE public.tenant_subscriptions SET id='$SUB_B_NEW' WHERE id='$SUB_B' RETURNING id) SELECT id FROM changed" "$SUB_B_NEW" "$TB"
+expect_value C4_OWNER_OLD_ID_ABSENT "$SEP_DB" "SELECT count(*) FROM public.platform_subscription_owners WHERE subscription_id='$SUB_B'" "0"
+expect_value C4_OWNER_NEW_ID_PRESENT "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$SUB_B_NEW'" "$TB"
+admin postgres "$SEP_DB" "DELETE FROM public.tenant_subscriptions WHERE id='$SUB_B_NEW'" >/dev/null || die S6 "C4 owner source delete failed"
+expect_value C4_OWNER_DELETE_SYNC "$SEP_DB" "SELECT count(*) FROM public.platform_subscription_owners WHERE subscription_id='$SUB_B_NEW'" "0"
+[ "$FAILURES" = 0 ] || die S6 "C4 owner lifecycle/ACL probes failed"
+echo "C4_OWNER_LIFECYCLE=PASS_19_OF_19"
 expect_pass S6_SUB_INS "$SEP_DB" "INSERT INTO public.subscription_commands (id,subscription_id,tenant_id,command,from_status,to_status,reason,created_at) VALUES ('$SC','$SUB','$TA','CHANGE_PLAN','TRIALING','ACTIVE','separation-cert probe',now())" "$TA"
 expect_value S6_SUB_PRESENT "$SEP_DB" "SELECT count(*) FROM public.subscription_commands WHERE id='$SC' AND tenant_id='$TA'" "1" "$TA"
 expect_deny  S6_SUB_UPD "$SEP_DB" "UPDATE public.subscription_commands SET reason='FORCED' WHERE id='$SC'" "$TA"
