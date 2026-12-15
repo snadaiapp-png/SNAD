@@ -481,7 +481,49 @@ jobs:
             admin -d "$db" -At -c "SELECT tgname,tgenabled,pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid='public.tenant_subscriptions'::regclass AND NOT tgisinternal ORDER BY tgname" > "$evidence/$db.triggers"
           done
           for suffix in tenant_subscriptions.sha256 tenant_subscriptions.count platform_subscription_owners.sha256 platform_subscription_owners.count flyway acl constraints policies functions triggers; do
-            diff -u "$evidence/separation_cert.$suffix" "$evidence/c4_owner_restore.$suffix"
+            if [ "$suffix" = constraints ]; then
+              # pg_dump/restore reparses array casts in four legacy CHECKs.
+              # Preserve raw outputs; accept only the two exact known renderings
+              # of each named expression, with identical allowed values and flags.
+              python3 - "$evidence" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          cases = {
+              "ck_tenant_subscriptions_billing_state": ("billing_state", "TRIALING CURRENT PAST_DUE SUSPENDED CANCELLED", False),
+              "ck_tenant_subscriptions_cycle": ("billing_cycle", "MONTHLY ANNUAL", False),
+              "ck_tenant_subscriptions_pending_cycle": ("pending_billing_cycle", "MONTHLY ANNUAL", True),
+              "ck_tenant_subscriptions_status": ("status", "TRIALING ACTIVE PAST_DUE SUSPENDED CANCELLED DRAFT PENDING_ACTIVATION PENDING_PAYMENT TRIAL GRACE_PERIOD PAUSED EXPIRED TERMINATED", False),
+          }
+          def canonical(path):
+              result, seen = [], set()
+              for line in path.read_text().splitlines():
+                  name, sep, rest = line.partition("|")
+                  if name in cases:
+                      col, values, nullable = cases[name]
+                      raw = ", ".join(f"'{v}'::character varying" for v in values.split())
+                      cast = ", ".join(f"('{v}'::character varying)::text" for v in values.split())
+                      variants = []
+                      for rhs in (f"((ARRAY[{raw}])::text[])", f"(ARRAY[{cast}])"):
+                          expr = f"(({col})::text = ANY {rhs})"
+                          expr = f"(({col} IS NULL) OR {expr})" if nullable else expr
+                          variants.append(f"CHECK ({expr})|t|f|f")
+                      if rest not in variants or name in seen:
+                          raise SystemExit(f"Unexpected legacy CHECK definition: {name}: {rest}")
+                      seen.add(name)
+                      line = name + "|" + variants[0]
+                  result.append(line)
+              if seen != set(cases):
+                  raise SystemExit("Missing legacy CHECK constraints")
+              return result
+          src = canonical(root / "separation_cert.constraints")
+          dst = canonical(root / "c4_owner_restore.constraints")
+          if src != dst:
+              raise SystemExit("Constraint parity mismatch after exact legacy cast normalization")
+          print("C4_OWNER_CONSTRAINT_PARITY=PASS (four exact legacy CHECK renderings; all other definitions exact)")
+          PY
+            else
+              diff -u "$evidence/separation_cert.$suffix" "$evidence/c4_owner_restore.$suffix"
+            fi
           done
           # Re-run the existing security assertions on the restored database.
           admin -d c4_owner_restore -f tests/security/g1-c4/subscription-owner-integrity.sql > "$evidence/restored-integrity.log" 2>&1 || { cat "$evidence/restored-integrity.log"; exit 1; }
