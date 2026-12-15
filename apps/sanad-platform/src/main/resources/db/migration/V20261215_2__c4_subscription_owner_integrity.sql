@@ -17,6 +17,8 @@ DECLARE
   reachable record;
   map_acl_before jsonb;
   map_acl_after jsonb;
+  source_acl_before jsonb;
+  source_acl_after jsonb;
 BEGIN
   SELECT oid INTO runtime_oid FROM pg_roles WHERE rolname='sanad'
     AND NOT rolsuper AND NOT rolbypassrls AND NOT rolcreaterole AND NOT rolcreatedb;
@@ -140,20 +142,28 @@ BEGIN
   END LOOP;
 
   -- The source has an existing unique (tenant_id,id) key (used by operating-unit FKs).
-  -- PG17.6 RI_Initial_Check overlooks FORCE RLS for table owners. Force the
-  -- native per-row validation path by temporarily removing the directory owner's
-  -- SELECT privilege on the non-RLS directory, which participates in BOTH FKs.
-  -- No RLS changes; the transaction rolls back on any error or ACL mismatch.
-  -- DEFERRABLE allows the AFTER trigger to converge both sides in one transaction.
+  -- PG17.6 RI_Initial_Check overlooks FORCE RLS for table owners.
+  -- Force native per-row validation by revoking SELECT ONLY on the referencing
+  -- table for each FK, restoring it before reversing direction. The referenced
+  -- table must remain readable for the native SELECT FOR KEY SHARE check.
+  -- No RLS changes; any error rolls back the migration.
   ALTER TABLE public.platform_subscription_owners
     ADD CONSTRAINT uq_c4_owner_tenant_subscription UNIQUE (tenant_id,subscription_id);
   SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.grantor,a.grantee,a.privilege_type,a.is_grantable),'[]'::jsonb)
     INTO map_acl_before FROM pg_class c CROSS JOIN LATERAL
     aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE c.oid=map_oid;
-  -- Refuse unexpected ACL topology rather than changing inherited/column grants.
+  SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.grantor,a.grantee,a.privilege_type,a.is_grantable),'[]'::jsonb)
+    INTO source_acl_before FROM pg_class c CROSS JOIN LATERAL
+    aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE c.oid=source_oid;
   IF NOT EXISTS (SELECT 1 FROM pg_class c CROSS JOIN LATERAL
       aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
       WHERE c.oid=map_oid AND a.grantee=owner_oid AND a.grantor=owner_oid
+        AND a.privilege_type='SELECT' AND NOT a.is_grantable) THEN
+    RAISE EXCEPTION 'C4_OWNER_VALIDATION_ACL_BASELINE_UNEXPECTED' USING ERRCODE='42501';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_class c CROSS JOIN LATERAL
+      aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a
+      WHERE c.oid=source_oid AND a.grantee=owner_oid AND a.grantor=owner_oid
         AND a.privilege_type='SELECT' AND NOT a.is_grantable) THEN
     RAISE EXCEPTION 'C4_OWNER_VALIDATION_ACL_BASELINE_UNEXPECTED' USING ERRCODE='42501';
   END IF;
@@ -164,14 +174,22 @@ BEGIN
   ALTER TABLE public.platform_subscription_owners ADD CONSTRAINT fk_c4_owner_source
     FOREIGN KEY (tenant_id,subscription_id) REFERENCES public.tenant_subscriptions(tenant_id,id)
     DEFERRABLE INITIALLY DEFERRED;
+  GRANT SELECT ON public.platform_subscription_owners TO sanad_migrator;
+  REVOKE SELECT ON public.tenant_subscriptions FROM sanad_migrator;
+  IF has_any_column_privilege(owner_oid,source_oid,'SELECT') THEN
+    RAISE EXCEPTION 'C4_OWNER_VALIDATION_FALLBACK_NOT_ENFORCED' USING ERRCODE='42501';
+  END IF;
   ALTER TABLE public.tenant_subscriptions ADD CONSTRAINT fk_c4_source_owner
     FOREIGN KEY (tenant_id,id) REFERENCES public.platform_subscription_owners(tenant_id,subscription_id)
     DEFERRABLE INITIALLY DEFERRED;
-  GRANT SELECT ON public.platform_subscription_owners TO sanad_migrator;
+  GRANT SELECT ON public.tenant_subscriptions TO sanad_migrator;
   SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.grantor,a.grantee,a.privilege_type,a.is_grantable),'[]'::jsonb)
     INTO map_acl_after FROM pg_class c CROSS JOIN LATERAL
     aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE c.oid=map_oid;
-  IF map_acl_before IS DISTINCT FROM map_acl_after THEN
+  SELECT coalesce(jsonb_agg(to_jsonb(a) ORDER BY a.grantor,a.grantee,a.privilege_type,a.is_grantable),'[]'::jsonb)
+    INTO source_acl_after FROM pg_class c CROSS JOIN LATERAL
+    aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) a WHERE c.oid=source_oid;
+  IF map_acl_before IS DISTINCT FROM map_acl_after OR source_acl_before IS DISTINCT FROM source_acl_after THEN
     RAISE EXCEPTION 'C4_OWNER_VALIDATION_ACL_RESTORE_MISMATCH' USING ERRCODE='42501';
   END IF;
   RAISE NOTICE 'C4_OWNER_NATIVE_FK_VALIDATION_ACL_RESTORED';
