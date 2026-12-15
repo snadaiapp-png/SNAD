@@ -340,7 +340,7 @@ jobs:
           test "$(grep -c 'C4_CATALOG02_DENIAL_PASS table=' /tmp/c4-catalog-artifacts/catalog02-acl-permanent.log)" -eq 8
           grep -Fxq 'C4_CATALOG02_PERMANENT_ACL=PASS' /tmp/c4-catalog-artifacts/catalog02-acl-permanent.log
           grep -q 'C4_CATALOG02_UPGRADE_BASELINE=PASS head=20261214.1 tables=2' /tmp/separation-run.log
-          grep -q 'C4_CATALOG02_USAGE_SQL=PASS_10_OF_10' /tmp/separation-run.log
+          grep -q 'C4_CATALOG02_USAGE_SQL=PASS_13_OF_13' /tmp/separation-run.log
           echo 'C4_CATALOG02_PERMANENT_ACL=PASS (isolated migrated schema; no production claim)'
 
       - name: G1 C4 — external action token rotation trigger regression (7 cases)
