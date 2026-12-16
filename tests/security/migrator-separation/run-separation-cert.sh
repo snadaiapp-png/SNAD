@@ -64,7 +64,7 @@ LOCS="filesystem:$MIG_LOC,filesystem:$VEN_LOC"
 # advance the watermark 20261117.2 -> 20261118.2. Recorded per watermark
 # policy; no silent value bump.
 # C4 reference-catalog ACL migration (2026-12-14); exact new head.
-EXPECTED_HEAD="20261215.2"
+EXPECTED_HEAD="20261216.1"
 ART="${SEP_ARTIFACTS:-/tmp/separation-cert-artifacts}"
 # Evidence must be isolated to this run; never follow an existing symlink
 # or overwrite previous certification evidence on a reused host.
@@ -355,6 +355,14 @@ expect_pass C4_OWNER_LEGACY_CREATE "$SEP_DB" "INSERT INTO public.tenant_subscrip
 expect_value C4_OWNER_LEGACY_MAP_BEFORE "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$LEGACY_SUB'" "$LEGACY_T"
 [ "$FAILURES" = 0 ] || die S1 "C4-ACL-03 baseline fixture failed"
 echo "C4_OWNER_UPGRADE_BASELINE=PASS head=20261215.1 populated=1"
+# B01: reproduce the five historical exposures before applying the new migration.
+env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
+  -user=sanad_migrator -locations="$LOCS" -target=20261215.2 migrate > "$ART/S1-b01-baseline-migrate.log" 2>&1 || die S1 "B01 old head"
+[ "$(admin postgres "$SEP_DB" "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1")" = "20261215.2" ] || die S1 "B01 old-head mismatch"
+$SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 -d "$SEP_DB" < "$SEP_REPO/tests/security/g1-c4/b01-index-write-baseline.sql" > "$ART/b01-index-write-baseline.log" 2>&1 || die S1 "B01 baseline reproduction"
+grep -Fxq 'B01_BASELINE_EXPOSURE_REPRODUCED_5_OF_5_ROLLED_BACK' "$ART/b01-index-write-baseline.log" || die S1 "B01 baseline marker"
+cat "$ART/b01-index-write-baseline.log"
+
 env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
   -user=sanad_migrator -locations="$LOCS" migrate > "$ART/S1-migrate.log" 2>&1 \
   || die S1 "post-operator migration failed (see S1-migrate.log)"
@@ -565,6 +573,17 @@ else
 fi
 expect_pass S5_PREAUTH_RESOLVE "$SEP_DB" "SELECT count(*) FROM public.g1_resolve_login_tenants('a@sepcert.test','')"
 expect_pass S5_PREAUTH_INDEX "$SEP_DB" "SELECT count(*) FROM public.login_tenant_index"
+# B01 GREEN: actual runtime connection; SQLSTATE 42501, no fixture mutations.
+expect_deny B01_AUTH_DIRECT_INSERT "$SEP_DB" "INSERT INTO public.auth_token_tenant_index(kind,token_hash,tenant_id,user_id) VALUES ('refresh','b01-ci-synthetic-not-a-token','$TA','$UC')"
+expect_deny B01_AUTH_DIRECT_UPDATE "$SEP_DB" "UPDATE public.auth_token_tenant_index SET tenant_id='$TB' WHERE token_hash='b01-ci-synthetic-not-a-token'"
+expect_deny B01_AUTH_DIRECT_DELETE "$SEP_DB" "DELETE FROM public.auth_token_tenant_index WHERE token_hash='b01-ci-synthetic-not-a-token'"
+expect_deny B01_LOGIN_DIRECT_INSERT "$SEP_DB" "INSERT INTO public.login_tenant_index(kind,identifier,tenant_id) VALUES ('email','b01-ci-synthetic@example.invalid','$TA')"
+expect_deny B01_LOGIN_DIRECT_DELETE "$SEP_DB" "DELETE FROM public.login_tenant_index WHERE identifier='b01-ci-synthetic@example.invalid'"
+expect_deny B01_LOGIN_DIRECT_UPDATE "$SEP_DB" "UPDATE public.login_tenant_index SET tenant_id='$TB' WHERE identifier='b01-ci-synthetic@example.invalid'"
+expect_deny B01_AUTH_DIRECT_EXECUTE "$SEP_DB" "SELECT public.sync_auth_token_tenant_index()"
+expect_deny B01_LOGIN_DIRECT_EXECUTE "$SEP_DB" "SELECT public.sync_login_tenant_index()"
+expect_value B01_LOGIN_LOOKUP "$SEP_DB" "SELECT count(*) FROM public.g1_resolve_login_tenants('email','u2@sepcert.test') WHERE tenant_id='$TA'" "1"
+
 [ $FAILURES -eq 0 ] || die S5 "auth plane matrix failed"
 gate S5 "PASS: user creation, refresh/reset token lifecycle, trigger-maintained pre-auth index, pre-auth resolver (no GUC)"
 

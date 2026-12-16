@@ -387,6 +387,7 @@ class CrmFlywayHistoryAssertionTest {
             , "20261214.1"   // C4 reference catalog ACL
             , "20261215.1"   // C4-ACL-02 protected roles and usage metrics
             , "20261215.2"   // C4-ACL-03 subscription owner integrity
+            , "20261216.1"   // C4 B01 authentication index integrity
     );
 
 
