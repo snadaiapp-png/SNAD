@@ -584,7 +584,8 @@ jobs:
           b01="$evidence/b01"
           mkdir -p "$b01"
           for db in separation_cert c4_owner_restore; do
-            admin -d "$db" -f tests/security/g1-c4/b01-index-parity.sql > "$b01/$db.parity" 2>&1 || { cat "$b01/$db.parity"; exit 1; }
+            # Runner opens checked-in SQL, postgres receives it on stdin.
+            admin -d "$db" < tests/security/g1-c4/b01-index-parity.sql > "$b01/$db.parity" 2>&1 || { cat "$b01/$db.parity"; exit 1; }
             grep -Fxq 'B01_POPULATED_BIDIRECTIONAL_PARITY=PASS' "$b01/$db.parity"
             for tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
               admin -d "$db" -At -c "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum | awk '{print $1}' > "$b01/$db.$tbl.sha256"
