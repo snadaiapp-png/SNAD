@@ -1,0 +1,454 @@
+{
+  "version": "0.1.0-draft",
+  "status": "NOT_AUTHORIZED_FOR_ENFORCEMENT",
+  "baseline_main": "bcd17e50fc8a7eecd79269659dc7febe23950772",
+  "artifact": 16982053990,
+  "run": 49766662582,
+  "role": "sanad",
+  "legend": "S SELECT; I INSERT; U UPDATE; D DELETE; ? unresolved. Candidate targets not approved. Existing evidence references are not new test results.",
+  "tables": [
+    {
+      "object": "access_capabilities",
+      "observed": "S",
+      "target": "S",
+      "writer": "control_plane",
+      "evidence": "V20261118_2; RT-12–14,37",
+      "state": "retain",
+      "acceptance": "authorized capability lifecycle; runtime DML denied"
+    },
+    {
+      "object": "application_iam_contracts",
+      "observed": "SIUD",
+      "target": "S?",
+      "writer": "unresolved",
+      "evidence": "ApplicationIamRegistryRepository.findDiscoverable",
+      "state": "investigate",
+      "acceptance": "registry discovery; authorized contract publication; runtime DML denial"
+    },
+    {
+      "object": "applications",
+      "observed": "SIUD",
+      "target": "S",
+      "writer": "admin writer candidate",
+      "evidence": "ApplicationCatalogService.create/update",
+      "state": "candidate",
+      "acceptance": "catalog create/update/read; unauthorized DML denied"
+    },
+    {
+      "object": "auth_token_tenant_index",
+      "observed": "SIUD",
+      "target": "S",
+      "writer": "guarded trigger candidate",
+      "evidence": "V20261101_1; AuthTokenTenantScopeResolver; S5",
+      "state": "candidate",
+      "acceptance": "refresh/reset issue, rotate, revoke, delete; foreign/no scope; exact source-index parity; direct IUD denied"
+    },
+    {
+      "object": "country_currencies",
+      "observed": "S",
+      "target": "S",
+      "writer": "migrator/reference",
+      "evidence": "catalog02 ACL evidence",
+      "state": "retain",
+      "acceptance": "currency lookup and denied runtime writes"
+    },
+    {
+      "object": "flyway_schema_history",
+      "observed": "none",
+      "target": "none",
+      "writer": "migrator",
+      "evidence": "RT-29/30",
+      "state": "retain",
+      "acceptance": "Flyway migrate/validate; runtime denied"
+    },
+    {
+      "object": "hr_compliance_rules",
+      "observed": "SIUD",
+      "target": "S?",
+      "writer": "unresolved",
+      "evidence": "ComplianceEngine; JdbcComplianceOverrideRepository",
+      "state": "investigate",
+      "acceptance": "rule resolution and authorized publication; unauthorized changes denied"
+    },
+    {
+      "object": "hr_country_packs",
+      "observed": "SIUD",
+      "target": "S?",
+      "writer": "unresolved",
+      "evidence": "CountryPolicyResolver; ComplianceEngine",
+      "state": "investigate",
+      "acceptance": "jurisdiction resolution and authorized publication; unauthorized changes denied"
+    },
+    {
+      "object": "login_tenant_index",
+      "observed": "SID",
+      "target": "S",
+      "writer": "guarded trigger candidate",
+      "evidence": "V20261104_1; RT-04",
+      "state": "candidate",
+      "acceptance": "create/update/transfer/delete user; login lookup; source parity; direct I/D denied"
+    },
+    {
+      "object": "module_capabilities",
+      "observed": "SIUD",
+      "target": "S?",
+      "writer": "unresolved",
+      "evidence": "ModuleCapabilityRepository read methods",
+      "state": "investigate",
+      "acceptance": "capability resolution and authorized configuration; direct IUD denied after caller proof"
+    },
+    {
+      "object": "modules",
+      "observed": "SIUD",
+      "target": "S?",
+      "writer": "unresolved",
+      "evidence": "ModuleResetRegistry; ModuleEntity",
+      "state": "investigate",
+      "acceptance": "module registry lifecycle and entitlement resolution; authorized writer trace"
+    },
+    {
+      "object": "partners",
+      "observed": "SIUD",
+      "target": "unresolved",
+      "writer": "unresolved",
+      "evidence": "no verified caller yet",
+      "state": "investigate",
+      "acceptance": "identify ORM/SQL/workers and authorized lifecycle before any change"
+    },
+    {
+      "object": "plan_module_entitlements",
+      "observed": "SIUD",
+      "target": "S",
+      "writer": "admin writer candidate",
+      "evidence": "PlanModuleEntitlementRepository insert/update/delete; EntitlementResolver",
+      "state": "candidate",
+      "acceptance": "authorized entitlement lifecycle; tenant entitlement correctness; direct runtime IUD denied"
+    },
+    {
+      "object": "plan_versions",
+      "observed": "SIUD",
+      "target": "S",
+      "writer": "admin writer candidate",
+      "evidence": "PlanVersionRepository insert/updateStatusAndWindow",
+      "state": "candidate",
+      "acceptance": "publish/version activation; price selection; runtime IUD denied"
+    },
+    {
+      "object": "platform_audit_logs",
+      "observed": "SI",
+      "target": "unresolved",
+      "writer": "trusted event writer candidate",
+      "evidence": "PlatformAuditWriter; RT-26/26B",
+      "state": "investigate",
+      "acceptance": "authentic event origin; success/failure transaction semantics; forged event denied; immutable history; scoped reads"
+    },
+    {
+      "object": "platform_countries",
+      "observed": "S",
+      "target": "S",
+      "writer": "migrator/reference",
+      "evidence": "catalog02 ACL evidence",
+      "state": "retain",
+      "acceptance": "country lookup; runtime writes denied"
+    },
+    {
+      "object": "platform_ctx_enforce",
+      "observed": "none",
+      "target": "none",
+      "writer": "migrator/operator",
+      "evidence": "signed context migrations V20261124_1/_2",
+      "state": "retain",
+      "acceptance": "signed binding; missing/invalid scope denied; no direct runtime access"
+    },
+    {
+      "object": "platform_subscription_owners",
+      "observed": "S",
+      "target": "S",
+      "writer": "guarded owner triggers",
+      "evidence": "V20261215_2; C4_OWNER_INTEGRITY; restore",
+      "state": "retain",
+      "acceptance": "19 lifecycle cases; direct writes denied; cyclic FK and restore"
+    },
+    {
+      "object": "platform_tenant_ctx_keys",
+      "observed": "none",
+      "target": "none",
+      "writer": "authorized key operator",
+      "evidence": "V20261124_1/_2",
+      "state": "retain",
+      "acceptance": "valid/invalid signed scope; no runtime key reads/writes"
+    },
+    {
+      "object": "prices",
+      "observed": "SIUD",
+      "target": "S",
+      "writer": "admin writer candidate",
+      "evidence": "PriceRepository.insert; price resolution",
+      "state": "candidate",
+      "acceptance": "authorized price publication; pricing calculations; unauthorized IUD denied"
+    },
+    {
+      "object": "product_entitlements",
+      "observed": "SIUD",
+      "target": "S?",
+      "writer": "unresolved",
+      "evidence": "ItemEntitlementRepository; ItemAwareEntitlementResolver",
+      "state": "investigate",
+      "acceptance": "product entitlement computation; authorized writer trace; unauthorized IUD denied"
+    },
+    {
+      "object": "products",
+      "observed": "SIUD",
+      "target": "S",
+      "writer": "admin writer candidate",
+      "evidence": "ProductCatalogService.create/update",
+      "state": "candidate",
+      "acceptance": "product lifecycle and pricing; unauthorized IUD denied"
+    },
+    {
+      "object": "protected_system_roles",
+      "observed": "S",
+      "target": "S",
+      "writer": "migrator/reference",
+      "evidence": "catalog02 protected roles evidence",
+      "state": "retain",
+      "acceptance": "protected role checks; direct writes denied"
+    },
+    {
+      "object": "saas_plan_entitlements",
+      "observed": "SIUD",
+      "target": "S",
+      "writer": "admin writer candidate",
+      "evidence": "SaasAdministrationService delete/insert",
+      "state": "candidate",
+      "acceptance": "plan entitlement replacement atomicity; authorized and denied operations"
+    },
+    {
+      "object": "saas_plans",
+      "observed": "SIUD",
+      "target": "S",
+      "writer": "admin writer candidate",
+      "evidence": "SaasAdministrationService createPlan/updatePlan/changePlanStatus",
+      "state": "candidate",
+      "acceptance": "plan lifecycle; subscription renew/change; unauthorized IUD denied"
+    },
+    {
+      "object": "system_services",
+      "observed": "SIUD",
+      "target": "S+U?",
+      "writer": "narrow status writer candidate",
+      "evidence": "SystemHealthService.updateSystemStatus",
+      "state": "investigate",
+      "acceptance": "authorized status update; reject unrelated columns/insert/delete; caller trace"
+    },
+    {
+      "object": "tenants",
+      "observed": "S",
+      "target": "S",
+      "writer": "control_plane",
+      "evidence": "V20261118_1; RT-07–09,36",
+      "state": "retain",
+      "acceptance": "authorized tenant lifecycle; runtime writes and SET ROLE denied"
+    },
+    {
+      "object": "usage_metrics",
+      "observed": "S",
+      "target": "S",
+      "writer": "migrator/reference",
+      "evidence": "catalog02 usage metrics evidence",
+      "state": "retain",
+      "acceptance": "metering lookup; runtime writes denied"
+    },
+    {
+      "object": "workflow_external_action_token_index",
+      "observed": "S",
+      "target": "S",
+      "writer": "guarded trigger",
+      "evidence": "V20261113_1; RT-06; 7-case rotation",
+      "state": "retain",
+      "acceptance": "rotation/old token denial; runtime writes denied"
+    }
+  ],
+  "definers": [
+    {
+      "object": "app_bind_tenant_ctx(uuid,text)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": true,
+      "state": "retain_pending_scope_review",
+      "evidence": "V20261124_1/_2; signed context",
+      "acceptance": "valid signed context; invalid/replay/foreign scope denied; policy compatibility; PUBLIC necessity review"
+    },
+    {
+      "object": "app_tenant_ctx_text()",
+      "observed_runtime_execute": true,
+      "observed_public_execute": true,
+      "target_runtime_execute": true,
+      "state": "retain_pending_scope_review",
+      "evidence": "V20261124_1/_2; signed context",
+      "acceptance": "valid signed context; invalid/replay/foreign scope denied; policy compatibility; PUBLIC necessity review"
+    },
+    {
+      "object": "fn_delete_subscription_owner()",
+      "observed_runtime_execute": false,
+      "observed_public_execute": false,
+      "target_runtime_execute": false,
+      "state": "retain",
+      "evidence": "V20261215_2; C4_OWNER_INTEGRITY",
+      "acceptance": "direct EXECUTE denied; legitimate trigger lifecycle and restore"
+    },
+    {
+      "object": "fn_sync_subscription_owner()",
+      "observed_runtime_execute": false,
+      "observed_public_execute": false,
+      "target_runtime_execute": false,
+      "state": "retain",
+      "evidence": "V20261215_2; C4_OWNER_INTEGRITY",
+      "acceptance": "direct EXECUTE denied; legitimate trigger lifecycle and restore"
+    },
+    {
+      "object": "hr_assert_migration_tenant_scope(uuid)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_backfill_tenant(uuid)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_backfill_tenant(uuid,date)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_default_migration_as_of_date(uuid)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_precheck_tenant(uuid)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_precheck_tenant(uuid,date)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_reconcile_tenant(uuid)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_reconcile_tenant(uuid,date)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_reconcile_tenant_report(uuid)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "hr_reconcile_tenant_report(uuid,date)",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": null,
+      "state": "investigate",
+      "evidence": "HR negative 20/20; signed scope 2 positive/10 denial (not complete business path)",
+      "acceptance": "authorized business path per overload; missing/foreign scope denied; role necessity"
+    },
+    {
+      "object": "sync_login_tenant_index()",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": false,
+      "state": "candidate",
+      "evidence": "V20261104_1 or V20261113_1; trigger lifecycle",
+      "acceptance": "legitimate trigger fires; direct EXECUTE denied; relation and operation confinement"
+    },
+    {
+      "object": "sync_workflow_external_action_token_index()",
+      "observed_runtime_execute": true,
+      "observed_public_execute": false,
+      "target_runtime_execute": false,
+      "state": "candidate",
+      "evidence": "V20261104_1 or V20261113_1; trigger lifecycle",
+      "acceptance": "legitimate trigger fires; direct EXECUTE denied; relation and operation confinement"
+    }
+  ],
+  "defaults": [
+    {
+      "object": "tables",
+      "observed": "SIUD",
+      "target": "explicit object grants",
+      "state": "candidate",
+      "acceptance": "fresh install and populated upgrade; future object negative probe; full application regression"
+    },
+    {
+      "object": "functions",
+      "observed": "EXECUTE",
+      "target": "explicit signature grants; review global PUBLIC default",
+      "state": "candidate",
+      "acceptance": "new routine no unintended EXECUTE; legitimate callers and policy helpers work"
+    },
+    {
+      "object": "sequences",
+      "observed": "SELECT,USAGE",
+      "target": "explicit required sequence grants",
+      "state": "candidate",
+      "acceptance": "identity/serial inserts; denied unrelated sequence use"
+    }
+  ],
+  "additional_routine": {
+    "object": "sync_auth_token_tenant_index()",
+    "observed": "SECURITY INVOKER; index CRUD dependency",
+    "target": "guarded maintenance path; evaluate definer and integrity constraints",
+    "state": "candidate",
+    "acceptance": "refresh/reset lifecycle and exact index parity; denied direct mutation"
+  },
+  "limitations": [
+    "All target changes require actual caller authorization and positive/negative tests before enforcement.",
+    "No production observations or authorization.",
+    "Not a contract for all 272 routines; remaining invoker routines require classification.",
+    "Cleanup role effective grants and schema/database ACL still incomplete."
+  ]
+}
