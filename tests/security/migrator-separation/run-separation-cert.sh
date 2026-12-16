@@ -362,6 +362,23 @@ env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGH
 $SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 -d "$SEP_DB" < "$SEP_REPO/tests/security/g1-c4/b01-index-write-baseline.sql" > "$ART/b01-index-write-baseline.log" 2>&1 || die S1 "B01 baseline reproduction"
 grep -Fxq 'B01_BASELINE_EXPOSURE_REPRODUCED_5_OF_5_ROLLED_BACK' "$ART/b01-index-write-baseline.log" || die S1 "B01 baseline marker"
 cat "$ART/b01-index-write-baseline.log"
+# Real signed-runtime writes on the previous head; preserve rows through B01.
+B01_U=b0100000-0000-4000-8000-000000000011
+B01_R=b0100000-0000-4000-8000-000000000012
+B01_P=b0100000-0000-4000-8000-000000000013
+expect_value B01_UPGRADE_USER "$SEP_DB" "WITH ins AS (INSERT INTO public.users (id,tenant_id,email,username,status,created_at,updated_at) VALUES ('$B01_U','$LEGACY_T','b01-upgrade@example.invalid','b01-upgrade','ACTIVE',now(),now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$LEGACY_T"
+expect_value B01_UPGRADE_REFRESH "$SEP_DB" "WITH ins AS (INSERT INTO public.refresh_tokens (id,tenant_id,user_id,token_hash,status,expires_at,created_at) VALUES ('$B01_R','$LEGACY_T','$B01_U','b01-upgrade-refresh','ACTIVE',now()+interval '1 day',now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$LEGACY_T"
+expect_value B01_UPGRADE_RESET "$SEP_DB" "WITH ins AS (INSERT INTO public.password_reset_tokens (id,tenant_id,user_id,token_hash,expires_at,created_at) VALUES ('$B01_P','$LEGACY_T','$B01_U','b01-upgrade-reset',now()+interval '1 hour',now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$LEGACY_T"
+[ "$FAILURES" = 0 ] || die S1 "B01 populated baseline seed"
+b01_snapshot() {
+  local phase="$1" tbl
+  $SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 -d "$SEP_DB" -f "$SEP_REPO/tests/security/g1-c4/b01-index-parity.sql" > "$ART/b01-$phase-parity.log" 2>&1 || return 1
+  grep -Fxq 'B01_POPULATED_BIDIRECTIONAL_PARITY=PASS' "$ART/b01-$phase-parity.log" || return 1
+  for tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
+    admin postgres "$SEP_DB" "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum | awk '{print $1}' > "$ART/b01-$phase-$tbl.sha256" || return 1
+  done
+}
+b01_snapshot before || die S1 "B01 baseline parity or snapshot"
 
 env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
   -user=sanad_migrator -locations="$LOCS" migrate > "$ART/S1-migrate.log" 2>&1 \
@@ -373,6 +390,19 @@ head_now=$(admin postgres "$SEP_DB" "SELECT version FROM flyway_schema_history W
 [ "$head_now" = "$EXPECTED_HEAD" ] || die S1 "head=$head_now expected=$EXPECTED_HEAD"
 gate S1 "PASS: full chain applied as sanad_migrator, head=$head_now, validate OK"
 record FLYWAY_AS_MIGRATOR PASS PASS "head=$head_now"
+b01_snapshot after || die S1 "B01 upgraded parity or snapshot"
+for b01_tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
+  cmp "$ART/b01-before-$b01_tbl.sha256" "$ART/b01-after-$b01_tbl.sha256" || die S1 "B01 upgrade changed populated $b01_tbl"
+done
+echo "B01_POPULATED_UPGRADE=PASS head=$head_now" | tee "$ART/b01-upgrade-result.log"
+expect_value B01_UPGRADE_REFRESH_LOOKUP "$SEP_DB" "SELECT count(*) FROM public.auth_token_tenant_index WHERE kind='refresh' AND token_hash='b01-upgrade-refresh' AND user_id='$B01_U' AND tenant_id='$LEGACY_T'" "1"
+expect_value B01_UPGRADE_RESET_LOOKUP "$SEP_DB" "SELECT count(*) FROM public.auth_token_tenant_index WHERE kind='password_reset' AND token_hash='b01-upgrade-reset' AND user_id='$B01_U' AND tenant_id='$LEGACY_T'" "1"
+expect_value B01_UPGRADE_REFRESH_CLEANUP "$SEP_DB" "WITH gone AS (DELETE FROM public.refresh_tokens WHERE id='$B01_R' RETURNING 1) SELECT count(*) FROM gone" "1" "$LEGACY_T"
+expect_value B01_UPGRADE_RESET_CLEANUP "$SEP_DB" "WITH gone AS (DELETE FROM public.password_reset_tokens WHERE id='$B01_P' RETURNING 1) SELECT count(*) FROM gone" "1" "$LEGACY_T"
+expect_value B01_UPGRADE_USER_CLEANUP "$SEP_DB" "WITH gone AS (DELETE FROM public.users WHERE id='$B01_U' RETURNING 1) SELECT count(*) FROM gone" "1" "$LEGACY_T"
+# Verify both derived indexes after explicit source-row cleanup.
+expect_value B01_UPGRADE_CLEANUP_INDEX "$SEP_DB" "SELECT (SELECT count(*) FROM public.auth_token_tenant_index WHERE user_id='$B01_U')+(SELECT count(*) FROM public.login_tenant_index WHERE tenant_id='$LEGACY_T')" "0"
+[ "$FAILURES" = 0 ] || die S1 "B01 upgraded fixture lifecycle failed"
 expect_value C4_OWNER_LEGACY_MAP_AFTER "$SEP_DB" "SELECT tenant_id FROM public.platform_subscription_owners WHERE subscription_id='$LEGACY_SUB'" "$LEGACY_T"
 expect_value C4_OWNER_LEGACY_SOURCE_AFTER "$SEP_DB" "SELECT count(*) FROM public.tenant_subscriptions WHERE id='$LEGACY_SUB' AND tenant_id='$LEGACY_T'" "1" "$LEGACY_T"
 admin postgres "$SEP_DB" "DELETE FROM public.tenant_subscriptions WHERE id='$LEGACY_SUB'; DELETE FROM public.tenants WHERE id='$LEGACY_T'" >/dev/null || die S1 "C4-ACL-03 legacy cleanup failed"
@@ -584,7 +614,15 @@ expect_deny B01_AUTH_DIRECT_EXECUTE "$SEP_DB" "SELECT public.sync_auth_token_ten
 expect_deny B01_LOGIN_DIRECT_EXECUTE "$SEP_DB" "SELECT public.sync_login_tenant_index()"
 expect_value B01_LOGIN_LOOKUP "$SEP_DB" "SELECT count(*) FROM public.g1_resolve_login_tenants('email','u2@sepcert.test') WHERE tenant_id='$TA'" "1"
 
+# Preserve a populated post-fix fixture for native logical restore.
+expect_value B01_RESTORE_USERNAME "$SEP_DB" "WITH changed AS (UPDATE public.users SET username='b01-restore' WHERE id='$UC' RETURNING 1) SELECT count(*) FROM changed" "1" "$TA"
+expect_value B01_RESTORE_REFRESH "$SEP_DB" "WITH ins AS (INSERT INTO public.refresh_tokens (id,tenant_id,user_id,token_hash,status,expires_at,created_at) VALUES ('$RT','$TA','$UC','b01-restore-refresh','ACTIVE',now()+interval '1 day',now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$TA"
+expect_value B01_RESTORE_RESET "$SEP_DB" "WITH ins AS (INSERT INTO public.password_reset_tokens (id,tenant_id,user_id,token_hash,expires_at,created_at) VALUES ('$PRT','$TA','$UC','b01-restore-reset',now()+interval '1 hour',now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$TA"
+expect_deny B01_IDENTITY_IMMUTABLE "$SEP_DB" "UPDATE public.refresh_tokens SET token_hash='b01-forbidden-rewrite' WHERE id='$RT'" "$TA" "23514"
+expect_value B01_FOREIGN_REFRESH "$SEP_DB" "SELECT count(*) FROM public.refresh_tokens WHERE id='$RT'" "0" "$TB"
+expect_value B01_UNSIGNED_RESET "$SEP_DB" "SELECT count(*) FROM public.password_reset_tokens WHERE id='$PRT'" "0"
 [ $FAILURES -eq 0 ] || die S5 "auth plane matrix failed"
+b01_snapshot post-lifecycle || die S5 "B01 post-lifecycle parity or snapshot"
 gate S5 "PASS: user creation, refresh/reset token lifecycle, trigger-maintained pre-auth index, pre-auth resolver (no GUC)"
 
 # ============================================================================
