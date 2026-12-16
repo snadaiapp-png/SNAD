@@ -64,7 +64,7 @@ LOCS="filesystem:$MIG_LOC,filesystem:$VEN_LOC"
 # advance the watermark 20261117.2 -> 20261118.2. Recorded per watermark
 # policy; no silent value bump.
 # C4 reference-catalog ACL migration (2026-12-14); exact new head.
-EXPECTED_HEAD="20261216.1"
+EXPECTED_HEAD="20261217.1"
 ART="${SEP_ARTIFACTS:-/tmp/separation-cert-artifacts}"
 # Evidence must be isolated to this run; never follow an existing symlink
 # or overwrite previous certification evidence on a reused host.
@@ -371,12 +371,25 @@ expect_value B01_UPGRADE_REFRESH "$SEP_DB" "WITH ins AS (INSERT INTO public.refr
 expect_value B01_UPGRADE_RESET "$SEP_DB" "WITH ins AS (INSERT INTO public.password_reset_tokens (id,tenant_id,user_id,token_hash,expires_at,created_at) VALUES ('$B01_P','$LEGACY_T','$B01_U','b01-upgrade-reset',now()+interval '1 hour',now()) RETURNING 1) SELECT count(*) FROM ins" "1" "$LEGACY_T"
 [ "$FAILURES" = 0 ] || die S1 "B01 populated baseline seed"
 b01_snapshot() {
-  local phase="$1" tbl
+  local phase="$1" tbl marker="B01_POPULATED_BIDIRECTIONAL_PARITY=PASS"
+  local args=() filter=""
+  if [ "$phase" = before ]; then
+    args=(-v b01_legacy_baseline=1)
+    marker="B01_HISTORICAL_BASELINE=RED_REPRODUCED"
+  fi
   # The runner opens repository SQL before sudo changes identity to postgres.
-  $SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 -d "$SEP_DB" < "$SEP_REPO/tests/security/g1-c4/b01-index-parity.sql" > "$ART/b01-$phase-parity.log" 2>&1 || { cat "$ART/b01-$phase-parity.log" >&2; return 1; }
-  grep -Fxq 'B01_POPULATED_BIDIRECTIONAL_PARITY=PASS' "$ART/b01-$phase-parity.log" || return 1
+  $SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 "${args[@]}" -d "$SEP_DB" < "$SEP_REPO/tests/security/g1-c4/b01-index-parity.sql" > "$ART/b01-$phase-parity.log" 2>&1 || { cat "$ART/b01-$phase-parity.log" >&2; return 1; }
+  grep -Fxq "$marker" "$ART/b01-$phase-parity.log" || return 1
+  cat "$ART/b01-$phase-parity.log"
   for tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
-    admin postgres "$SEP_DB" "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum | awk '{print $1}' > "$ART/b01-$phase-$tbl.sha256" || return 1
+    filter=""
+    # Only the independently proven missing historical mapping may be added.
+    # Compare every original row including id/timestamps; strict parity above
+    # still covers the repaired mapping and every other row.
+    if [ "$tbl" = login_tenant_index ] && { [ "$phase" = before ] || [ "$phase" = after ]; }; then
+      filter="WHERE NOT EXISTS (SELECT 1 FROM public.users u WHERE u.id='00000000-0000-0000-0000-000000000010' AND t.kind='email' AND t.identifier=u.email AND t.tenant_id=u.tenant_id)"
+    fi
+    admin postgres "$SEP_DB" "SELECT to_jsonb(t)::text FROM public.$tbl t $filter ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum | awk '{print $1}' > "$ART/b01-$phase-$tbl.sha256" || return 1
   done
 }
 b01_snapshot before || die S1 "B01 baseline parity or snapshot"
@@ -395,6 +408,8 @@ b01_snapshot after || die S1 "B01 upgraded parity or snapshot"
 for b01_tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
   cmp "$ART/b01-before-$b01_tbl.sha256" "$ART/b01-after-$b01_tbl.sha256" || die S1 "B01 upgrade changed populated $b01_tbl"
 done
+expect_value B01_HISTORICAL_OWNER_LOOKUP "$SEP_DB" "SELECT count(*) FROM public.login_tenant_index WHERE kind='email' AND tenant_id='00000000-0000-0000-0000-000000000001'" "1"
+[ "$FAILURES" = 0 ] || die S1 "B01 historical owner lookup not restored"
 echo "B01_POPULATED_UPGRADE=PASS head=$head_now" | tee "$ART/b01-upgrade-result.log"
 expect_value B01_UPGRADE_REFRESH_LOOKUP "$SEP_DB" "SELECT count(*) FROM public.auth_token_tenant_index WHERE kind='refresh' AND token_hash='b01-upgrade-refresh' AND user_id='$B01_U' AND tenant_id='$LEGACY_T'" "1"
 expect_value B01_UPGRADE_RESET_LOOKUP "$SEP_DB" "SELECT count(*) FROM public.auth_token_tenant_index WHERE kind='password_reset' AND token_hash='b01-upgrade-reset' AND user_id='$B01_U' AND tenant_id='$LEGACY_T'" "1"
