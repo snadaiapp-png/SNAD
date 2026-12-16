@@ -4,11 +4,15 @@
 \pset tuples_only on
 \pset format unaligned
 BEGIN READ ONLY;
+\if :{?b01_legacy_baseline}
+SELECT set_config('b01.legacy_baseline','on',true) AS b01_mode \gset
+\endif
 DO $proof$
 DECLARE
   delta_auth bigint;
   delta_login bigint;
   detail record;
+  known_missing bigint := 0;
 BEGIN
   IF current_user <> 'postgres' OR session_user <> 'postgres'
      OR inet_server_addr() IS NOT NULL
@@ -75,15 +79,29 @@ BEGIN
       count(*) AS n
     FROM differences d GROUP BY 1,2,3 ORDER BY 1,2,3
   LOOP
+    IF detail.direction='missing' AND detail.kind='email' AND detail.provenance='historical-control-plane-seed' THEN
+      known_missing := known_missing + detail.n;
+    END IF;
     RAISE NOTICE 'B01_LOGIN_DELTA direction=% kind=% provenance=% count=%',
       detail.direction,detail.kind,detail.provenance,detail.n;
   END LOOP;
-  IF delta_auth <> 0 OR delta_login <> 0
-  THEN RAISE EXCEPTION 'B01_INDEX_PARITY_FAILED auth_delta=% login_delta=%',delta_auth,delta_login; END IF;
+  IF current_setting('b01.legacy_baseline',true)='on' THEN
+    IF (SELECT version FROM public.flyway_schema_history WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1) <> '20261215.2'
+       OR delta_auth <> 0 OR delta_login <> 1 OR known_missing <> 1 THEN
+      RAISE EXCEPTION 'B01_BASELINE_UNEXPECTED auth_delta=% login_delta=% known_missing=%',delta_auth,delta_login,known_missing;
+    END IF;
+    RAISE NOTICE 'B01_HISTORICAL_SEED_MISSING_REPRODUCED=1';
+  ELSIF delta_auth <> 0 OR delta_login <> 0 THEN
+    RAISE EXCEPTION 'B01_INDEX_PARITY_FAILED auth_delta=% login_delta=%',delta_auth,delta_login;
+  END IF;
   RAISE NOTICE 'B01_PHYSICAL_COUNTS users=% refresh=% reset=% auth_index=% login_index=%',
     (SELECT count(*) FROM public.users),(SELECT count(*) FROM public.refresh_tokens),
     (SELECT count(*) FROM public.password_reset_tokens),(SELECT count(*) FROM public.auth_token_tenant_index),
     (SELECT count(*) FROM public.login_tenant_index);
 END $proof$;
 COMMIT;
+\if :{?b01_legacy_baseline}
+SELECT 'B01_HISTORICAL_BASELINE=RED_REPRODUCED';
+\else
 SELECT 'B01_POPULATED_BIDIRECTIONAL_PARITY=PASS';
+\endif
