@@ -652,7 +652,8 @@ class CrmPostgresMigrationTest {
                         MigrationVersion.fromVersion("20261124.3"), // WS7 referential integrity completion
                         MigrationVersion.fromVersion("20261214.1"), // C4-ACL-01 reference catalog ACL
                         MigrationVersion.fromVersion("20261215.1"), // C4-ACL-02 protected roles and usage metrics
-                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4-ACL-03 head (20261216.1)
+                        MigrationVersion.fromVersion("20261215.2"), // C4-ACL-03 subscription owner integrity
+                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4 B01 head (20261216.1)
         upgrade.migrate();
         upgrade.validate();
         assertCompletedSchema(jdbc);
@@ -927,7 +928,8 @@ class CrmPostgresMigrationTest {
                         MigrationVersion.fromVersion("20261124.3"), // WS7 referential integrity completion
                         MigrationVersion.fromVersion("20261214.1"), // C4-ACL-01 reference catalog ACL
                         MigrationVersion.fromVersion("20261215.1"), // C4-ACL-02 protected roles and usage metrics
-                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4-ACL-03 head (20261216.1)
+                        MigrationVersion.fromVersion("20261215.2"), // C4-ACL-03 subscription owner integrity
+                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4 B01 head (20261216.1)
         completion.migrate();
         completion.validate();
         assertCompletedSchema(jdbc);

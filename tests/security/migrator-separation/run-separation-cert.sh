@@ -359,7 +359,7 @@ echo "C4_OWNER_UPGRADE_BASELINE=PASS head=20261215.1 populated=1"
 env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
   -user=sanad_migrator -locations="$LOCS" -target=20261215.2 migrate > "$ART/S1-b01-baseline-migrate.log" 2>&1 || die S1 "B01 old head"
 [ "$(admin postgres "$SEP_DB" "SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1")" = "20261215.2" ] || die S1 "B01 old-head mismatch"
-$SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 -d "$SEP_DB" -f "$SEP_REPO/tests/security/g1-c4/b01-index-write-baseline.sql" > "$ART/b01-index-write-baseline.log" 2>&1 || die S1 "B01 baseline reproduction"
+$SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 -d "$SEP_DB" < "$SEP_REPO/tests/security/g1-c4/b01-index-write-baseline.sql" > "$ART/b01-index-write-baseline.log" 2>&1 || die S1 "B01 baseline reproduction"
 grep -Fxq 'B01_BASELINE_EXPOSURE_REPRODUCED_5_OF_5_ROLLED_BACK' "$ART/b01-index-write-baseline.log" || die S1 "B01 baseline marker"
 cat "$ART/b01-index-write-baseline.log"
 

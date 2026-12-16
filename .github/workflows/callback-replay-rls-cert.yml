@@ -118,11 +118,11 @@ jobs:
             exit 1
           fi
           count="$(grep -c '|PASS|' /tmp/callback-replay-catalog-gate.log)"
-          test "$count" = "14" || {
+          test "$count" = "15" || {
             echo "::error::RELEASE_CATALOG_GATE_MISSING_CHECKS=$count"
             exit 1
           }
-          echo "RELEASE_CATALOG_GATE=PASS (14/14 structural catalog, isolated PG17 only)"
+          echo "RELEASE_CATALOG_GATE=PASS (15/15 structural catalog, isolated PG17 only)"
 
       - name: Upload certification evidence
         if: always()
