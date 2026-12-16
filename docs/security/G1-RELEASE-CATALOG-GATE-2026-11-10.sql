@@ -1,4 +1,4 @@
--- C4-ACL-03 follow-up: expected Flyway head 20261215.2; forward-only watermark.\n-- Supersedes the older 20261118.2 watermark; forward-only lineage retained.
+-- C4-ACL-03 follow-up: expected Flyway head 20261216.1; forward-only watermark.\n-- Supersedes the older 20261118.2 watermark; forward-only lineage retained.
 -- SANAD G1 Amendment A01: READ-ONLY release catalog guard.
 -- Original 2026-11-16 head was 20261116.2 (V20261116_2 — platform subscription-owner
 -- resolver, S1/S3/S6 fixes; watermark advanced 20261113.1 -> 20261116.2 on
@@ -14,7 +14,8 @@ WITH desired (table_name, want_rls, want_sel, want_ins, want_upd, want_del) AS (
   VALUES
     ('refresh_tokens',          true, true, true, true,  true),
     ('password_reset_tokens',   true, true, true, true,  true),
-    ('login_tenant_index',      false,true, true, false, true), -- intentionally non-RLS
+    ('login_tenant_index',      false,true, false,false, false),
+    ('auth_token_tenant_index', false,true, false,false, false), -- intentionally non-RLS
     ('provisioning_jobs',       true, true, true, true,  false),
     ('provisioning_job_steps',  true, true, true, true,  false),
     ('subscription_commands',   true, true, true, false, false),
@@ -88,8 +89,8 @@ WITH desired (table_name, want_rls, want_sel, want_ins, want_upd, want_del) AS (
   UNION ALL
   SELECT 'FLYWAY:installed_head',
     (SELECT version FROM public.flyway_schema_history
-      WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1)='20261215.2',
-    'expected=20261215.2; actual=' ||
+      WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1)='20261216.1',
+    'expected=20261216.1; actual=' ||
       COALESCE((SELECT version FROM public.flyway_schema_history
         WHERE success AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1),'NONE') ||
       '; latest successful VERSIONED migration (ignore later repeatable rows)'
