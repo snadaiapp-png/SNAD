@@ -8,6 +8,7 @@ DO $proof$
 DECLARE
   delta_auth bigint;
   delta_login bigint;
+  detail record;
 BEGIN
   IF current_user <> 'postgres' OR session_user <> 'postgres'
      OR inet_server_addr() IS NOT NULL
@@ -45,6 +46,38 @@ BEGIN
   ), missing AS (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual),
      extra AS (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
   SELECT (SELECT count(*) FROM missing)+(SELECT count(*) FROM extra) INTO delta_login;
+  -- Diagnose the exact direction and provenance without emitting identifiers.
+  FOR detail IN
+    WITH expected AS (
+      SELECT 'email'::text AS kind,email::text AS identifier,tenant_id FROM public.users
+      UNION
+      SELECT 'username'::text,username::text,tenant_id FROM public.users
+        WHERE username IS NOT NULL AND username <> email
+    ), actual AS (
+      SELECT kind::text,identifier::text,tenant_id FROM public.login_tenant_index
+    ), missing AS (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual),
+       extra AS (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected),
+       differences AS (
+         SELECT 'missing'::text AS direction,* FROM missing
+         UNION ALL SELECT 'extra'::text,* FROM extra
+       )
+    SELECT d.direction,d.kind,
+      CASE WHEN EXISTS (
+        SELECT 1 FROM public.users u
+        WHERE u.id='00000000-0000-0000-0000-000000000010'::uuid
+          AND u.tenant_id=d.tenant_id
+          AND ((d.kind='email' AND d.identifier=u.email)
+            OR (d.kind='username' AND d.identifier=u.username))
+      ) THEN 'historical-control-plane-seed'
+      WHEN d.tenant_id='abababab-0000-4000-8000-000000000001'::uuid
+        THEN 'populated-upgrade-fixture'
+      ELSE 'other' END AS provenance,
+      count(*) AS n
+    FROM differences d GROUP BY 1,2,3 ORDER BY 1,2,3
+  LOOP
+    RAISE NOTICE 'B01_LOGIN_DELTA direction=% kind=% provenance=% count=%',
+      detail.direction,detail.kind,detail.provenance,detail.n;
+  END LOOP;
   IF delta_auth <> 0 OR delta_login <> 0
   THEN RAISE EXCEPTION 'B01_INDEX_PARITY_FAILED auth_delta=% login_delta=%',delta_auth,delta_login; END IF;
   RAISE NOTICE 'B01_PHYSICAL_COUNTS users=% refresh=% reset=% auth_index=% login_index=%',
