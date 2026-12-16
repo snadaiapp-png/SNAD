@@ -317,6 +317,19 @@ jobs:
           grep -q 'C4_INVENTORY_SCOPE_ONLY_NOT_SECURITY_PASS' /tmp/c4-catalog-artifacts/c4-effective-privilege-inventory.log
           echo 'C4_EFFECTIVE_PRIVILEGE_INVENTORY=CAPTURED (isolated DB only; full security adjudication remains HOLD)'
 
+      - name: C4 B01 — isolated pre-remediation index write exposure baseline
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(sudo -u postgres psql -X -Atqc "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database WHERE NOT datistemplate")" = 'postgres,separation_cert'
+          sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d separation_cert -f tests/security/g1-c4/b01-index-write-baseline.sql > /tmp/c4-catalog-artifacts/b01-index-write-baseline.log 2>&1 || {
+            cat /tmp/c4-catalog-artifacts/b01-index-write-baseline.log
+            exit 1
+          }
+          cat /tmp/c4-catalog-artifacts/b01-index-write-baseline.log
+          grep -Fxq 'B01_BASELINE_EXPOSURE_REPRODUCED_5_OF_5_ROLLED_BACK' /tmp/c4-catalog-artifacts/b01-index-write-baseline.log
+
       - name: C4 Phase A — expanded read-only ACL and role forensic evidence
         if: success()
         shell: bash
