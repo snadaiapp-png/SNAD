@@ -1,0 +1,56 @@
+-- C4 B01 (#1591): physical source/index parity, isolated synthetic data only.
+-- The admin comparison is independent of runtime visibility; no ACL/RLS changes.
+\set ON_ERROR_STOP on
+\pset tuples_only on
+\pset format unaligned
+BEGIN READ ONLY;
+DO $proof$
+DECLARE
+  delta_auth bigint;
+  delta_login bigint;
+BEGIN
+  IF current_user <> 'postgres' OR session_user <> 'postgres'
+     OR inet_server_addr() IS NOT NULL
+     OR current_database() NOT IN ('separation_cert','c4_owner_restore')
+     OR current_setting('server_version_num') <> '170006'
+     OR current_setting('sanad.deployment_topology',true) IS DISTINCT FROM 'separated'
+     OR (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()) <> 'sanad_migrator'
+     OR EXISTS (SELECT 1 FROM pg_database WHERE NOT datistemplate
+       AND datname NOT IN ('postgres','separation_cert','c4_owner_restore'))
+  THEN RAISE EXCEPTION 'B01_PARITY_ISOLATION_FAILED'; END IF;
+  IF (SELECT count(*) FROM pg_class WHERE oid IN ('public.users'::regclass,
+      'public.refresh_tokens'::regclass,'public.password_reset_tokens'::regclass)
+      AND relrowsecurity AND relforcerowsecurity AND relowner='sanad_migrator'::regrole) <> 3
+  THEN RAISE EXCEPTION 'B01_SOURCE_RLS_FAILED'; END IF;
+  IF (SELECT count(*) FROM public.refresh_tokens) = 0
+     OR (SELECT count(*) FROM public.password_reset_tokens) = 0
+     OR (SELECT count(*) FROM public.users WHERE username IS NOT NULL AND username <> email) = 0
+  THEN RAISE EXCEPTION 'B01_POPULATED_FIXTURE_REQUIRED'; END IF;
+  WITH expected AS (
+    SELECT 'refresh'::text AS kind,token_hash::text,tenant_id,user_id FROM public.refresh_tokens
+    UNION ALL
+    SELECT 'password_reset'::text,token_hash::text,tenant_id,user_id FROM public.password_reset_tokens
+  ), actual AS (
+    SELECT kind::text,token_hash::text,tenant_id,user_id FROM public.auth_token_tenant_index
+  ), missing AS (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual),
+     extra AS (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+  SELECT (SELECT count(*) FROM missing)+(SELECT count(*) FROM extra) INTO delta_auth;
+  WITH expected AS (
+    SELECT 'email'::text AS kind,email::text AS identifier,tenant_id FROM public.users
+    UNION
+    SELECT 'username'::text,username::text,tenant_id FROM public.users
+      WHERE username IS NOT NULL AND username <> email
+  ), actual AS (
+    SELECT kind::text,identifier::text,tenant_id FROM public.login_tenant_index
+  ), missing AS (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual),
+     extra AS (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+  SELECT (SELECT count(*) FROM missing)+(SELECT count(*) FROM extra) INTO delta_login;
+  IF delta_auth <> 0 OR delta_login <> 0
+  THEN RAISE EXCEPTION 'B01_INDEX_PARITY_FAILED auth_delta=% login_delta=%',delta_auth,delta_login; END IF;
+  RAISE NOTICE 'B01_PHYSICAL_COUNTS users=% refresh=% reset=% auth_index=% login_index=%',
+    (SELECT count(*) FROM public.users),(SELECT count(*) FROM public.refresh_tokens),
+    (SELECT count(*) FROM public.password_reset_tokens),(SELECT count(*) FROM public.auth_token_tenant_index),
+    (SELECT count(*) FROM public.login_tenant_index);
+END $proof$;
+COMMIT;
+SELECT 'B01_POPULATED_BIDIRECTIONAL_PARITY=PASS';
