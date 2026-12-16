@@ -372,7 +372,8 @@ expect_value B01_UPGRADE_RESET "$SEP_DB" "WITH ins AS (INSERT INTO public.passwo
 [ "$FAILURES" = 0 ] || die S1 "B01 populated baseline seed"
 b01_snapshot() {
   local phase="$1" tbl
-  $SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 -d "$SEP_DB" -f "$SEP_REPO/tests/security/g1-c4/b01-index-parity.sql" > "$ART/b01-$phase-parity.log" 2>&1 || return 1
+  # The runner opens repository SQL before sudo changes identity to postgres.
+  $SEP_ADMIN_PSQL -X -v ON_ERROR_STOP=1 -d "$SEP_DB" < "$SEP_REPO/tests/security/g1-c4/b01-index-parity.sql" > "$ART/b01-$phase-parity.log" 2>&1 || { cat "$ART/b01-$phase-parity.log" >&2; return 1; }
   grep -Fxq 'B01_POPULATED_BIDIRECTIONAL_PARITY=PASS' "$ART/b01-$phase-parity.log" || return 1
   for tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
     admin postgres "$SEP_DB" "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum | awk '{print $1}' > "$ART/b01-$phase-$tbl.sha256" || return 1
