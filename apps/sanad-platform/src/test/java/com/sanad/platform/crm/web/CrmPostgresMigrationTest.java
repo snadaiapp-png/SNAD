@@ -319,7 +319,7 @@ class CrmPostgresMigrationTest {
     // and RT-12/13/14 red-team exposures via the sanad_control_plane dedicated
     // LOGIN connection identity (NO membership with the runtime in any
     // direction). Recorded per watermark policy; no silent value bump.
-    private static final String LATEST_MIGRATION_VERSION = "20261217.1"; // C4 B01 historical login index backfill
+    private static final String LATEST_MIGRATION_VERSION = "20261217.2"; // C4 B01 historical login index backfill
 
     private static final List<String> CRM_CORE_TABLES = List.of(
             "crm_accounts", "crm_contacts", "crm_leads", "crm_pipelines",
@@ -654,7 +654,7 @@ class CrmPostgresMigrationTest {
                         MigrationVersion.fromVersion("20261215.1"), // C4-ACL-02 protected roles and usage metrics
                         MigrationVersion.fromVersion("20261215.2"), // C4-ACL-03 subscription owner integrity
                         MigrationVersion.fromVersion("20261216.1"), // C4 B01 authentication index integrity
-                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4 B01 historical login index backfill (20261217.1)
+                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4 B01 historical login index backfill (20261217.2)
         upgrade.migrate();
         upgrade.validate();
         assertCompletedSchema(jdbc);
@@ -931,7 +931,7 @@ class CrmPostgresMigrationTest {
                         MigrationVersion.fromVersion("20261215.1"), // C4-ACL-02 protected roles and usage metrics
                         MigrationVersion.fromVersion("20261215.2"), // C4-ACL-03 subscription owner integrity
                         MigrationVersion.fromVersion("20261216.1"), // C4 B01 authentication index integrity
-                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4 B01 historical login index backfill (20261217.1)
+                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4 B01 historical login index backfill (20261217.2)
         completion.migrate();
         completion.validate();
         assertCompletedSchema(jdbc);
