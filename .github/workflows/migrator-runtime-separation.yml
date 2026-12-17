@@ -330,7 +330,7 @@ jobs:
           grep -Fxq 'C4_PHASE_A_EXPANDED_CAPTURE_COMPLETE_NOT_SECURITY_PASS' /tmp/c4-catalog-artifacts/c4-phase-a-expanded-inventory.log
           echo 'C4_PHASE_A_EXPANDED_INVENTORY=CAPTURED'
 
-      - name: C4-B02 — reproduce direct runtime writes (rollback-only forensic baseline)
+      - name: C4-B02A — reference and cascade denial / remaining exposure matrix (rollback-only)
         if: success()
         shell: bash
         run: |
@@ -360,17 +360,26 @@ jobs:
           diff -u "$evidence/before.sha256" "$evidence/after.sha256"
           cat "$evidence/runtime.log"
           test "$status" = '0'
-          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '35'
+          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '20'
+          test "$(grep -c 'B02_DENIAL|' "$evidence/runtime.log")" = '15'
+          test "$(grep -c 'B02_EXTRA_DENIAL|' "$evidence/runtime.log")" = '6'
           for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
             for op in INSERT UPDATE DELETE; do
-              test "$(grep -Fc "B02_EXPOSURE|$tbl|$op|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1'
+              case "$tbl:$op" in
+                application_iam_contracts:*|module_capabilities:*|modules:*|product_entitlements:*|applications:DELETE|products:DELETE)
+                  test "$(grep -Fc "B02_DENIAL|$tbl|$op|SQLSTATE=42501" "$evidence/runtime.log")" = '1' ;;
+                *)
+                  test "$(grep -Fc "B02_EXPOSURE|$tbl|$op|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1' ;;
+              esac
             done
           done
-          for tbl in plan_module_entitlements application_iam_contracts; do
-            test "$(grep -Fc "B02_EXPOSURE|$tbl|UPDATE_SEEDED|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1'
+          test "$(grep -Fc 'B02_EXPOSURE|plan_module_entitlements|UPDATE_SEEDED|SQLSTATE=00000|rows=1' "$evidence/runtime.log")" = '1'
+          test "$(grep -Fc 'B02_DENIAL|application_iam_contracts|UPDATE_SEEDED|SQLSTATE=42501' "$evidence/runtime.log")" = '1'
+          for tbl in application_iam_contracts applications module_capabilities modules product_entitlements products; do
+            test "$(grep -Fc "B02_EXTRA_DENIAL|$tbl|TRUNCATE|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
           done
           grep -Fxq 'B02_BASELINE_ROLLBACK_COMPLETE' "$evidence/runtime.log"
-          echo 'B02_EXPOSURE_BASELINE=REPRODUCED 35/35; ROLLBACK_PARITY=PASS; NOT_SECURITY_PASS' | tee "$evidence/result.log"
+          echo 'B02A_DENIALS=15/35; REMAINING_EXPOSURES=20/35; EXTRA_TRUNCATE_DENIALS=6/6; ROLLBACK_PARITY=PASS; B02_REMAINS_OPEN' | tee "$evidence/result.log"
 
       - name: G1 C4 — HR SECURITY DEFINER 20-case runtime tenant-denial matrix
         if: success()
