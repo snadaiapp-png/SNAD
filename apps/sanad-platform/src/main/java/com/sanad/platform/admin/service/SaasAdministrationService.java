@@ -26,6 +26,7 @@ import com.sanad.platform.subscription.pricing.PriceEntity;
 import com.sanad.platform.subscription.pricing.PriceRepository;
 import com.sanad.platform.subscription.pricing.PriceResolver;
 import com.sanad.platform.subscription.pricing.PriceTier;
+import com.sanad.platform.security.rls.AdministrativeWriteContext;
 import com.sanad.platform.security.rls.TenantRlsTransactionContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -272,6 +273,7 @@ public class SaasAdministrationService {
         }
         UUID id = UUID.randomUUID();
         Instant now = Instant.now();
+        AdministrativeWriteContext.bind(jdbcTemplate, "saas_plans", "INSERT");
         jdbcTemplate.update(
                 "INSERT INTO saas_plans "
                         + "(id, code, name, description, status, currency_code, monthly_price_minor, annual_price_minor, "
@@ -335,6 +337,7 @@ public class SaasAdministrationService {
                     "Plan limits cannot be reduced below current subscriber usage");
         }
 
+        AdministrativeWriteContext.bind(jdbcTemplate, "saas_plans", "UPDATE");
         jdbcTemplate.update(
                 "UPDATE saas_plans SET name = ?, description = ?, currency_code = ?, monthly_price_minor = ?, "
                         + "annual_price_minor = ?, trial_days = ?, max_users = ?, max_organizations = ?, storage_mb = ?, "
@@ -361,6 +364,7 @@ public class SaasAdministrationService {
         if (!PLAN_STATUSES.contains(status)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported plan status");
         }
+        AdministrativeWriteContext.bind(jdbcTemplate, "saas_plans", "UPDATE");
         jdbcTemplate.update("UPDATE saas_plans SET status = ?, updated_at = ? WHERE id = ?",
                 status, Timestamp.from(Instant.now()), planId);
         PlanResponse after = getPlan(planId);
@@ -924,6 +928,7 @@ public class SaasAdministrationService {
     }
 
     private void replaceEntitlements(UUID planId, List<EntitlementRequest> entitlements) {
+        AdministrativeWriteContext.bind(jdbcTemplate, "saas_plan_entitlements", "DELETE");
         jdbcTemplate.update("DELETE FROM saas_plan_entitlements WHERE plan_id = ?", planId);
         if (entitlements == null) return;
         Instant now = Instant.now();
@@ -933,6 +938,7 @@ public class SaasAdministrationService {
             if (!seen.add(featureCode)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Duplicate entitlement: " + featureCode);
             }
+            AdministrativeWriteContext.bind(jdbcTemplate, "saas_plan_entitlements", "INSERT");
             jdbcTemplate.update(
                     "INSERT INTO saas_plan_entitlements "
                             + "(id, plan_id, feature_code, enabled, limit_value, created_at, updated_at) "

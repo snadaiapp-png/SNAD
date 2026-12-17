@@ -2,6 +2,7 @@ package com.sanad.platform.subscription.catalog;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sanad.platform.security.rls.AdministrativeWriteContext;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -110,6 +111,7 @@ public class ApplicationRepository {
 
     @Transactional
     public void insert(ApplicationEntity a) {
+        AdministrativeWriteContext.bind(jdbc, "applications", "INSERT");
         // jsonb columns are supported_countries (position 12) and dependencies
         // (position 13): the VALUES list must carry exactly one plain ? per
         // varchar column (1-11) and the CAST(? AS jsonb) bind form the
@@ -135,6 +137,7 @@ public class ApplicationRepository {
 
     @Transactional
     public void update(ApplicationEntity a) {
+        AdministrativeWriteContext.bind(jdbc, "applications", "UPDATE");
         jdbc.update("""
                         UPDATE applications SET
                             name = ?, localized_name = ?, description = ?, category = ?, status = ?,

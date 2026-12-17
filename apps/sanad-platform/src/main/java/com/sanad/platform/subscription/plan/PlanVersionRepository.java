@@ -1,5 +1,6 @@
 package com.sanad.platform.subscription.plan;
 
+import com.sanad.platform.security.rls.AdministrativeWriteContext;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -78,6 +79,7 @@ public class PlanVersionRepository {
 
     @Transactional
     public void insert(PlanVersionEntity v) {
+        AdministrativeWriteContext.bind(jdbc, "plan_versions", "INSERT");
         jdbc.update("""
                         INSERT INTO plan_versions (
                             id, plan_id, version_number, status, effective_from, effective_to,
@@ -95,6 +97,7 @@ public class PlanVersionRepository {
 
     @Transactional
     public void updateStatusAndWindow(UUID id, String status, Instant effectiveFrom, Instant effectiveTo) {
+        AdministrativeWriteContext.bind(jdbc, "plan_versions", "UPDATE");
         jdbc.update("""
                         UPDATE plan_versions SET
                             status = ?,

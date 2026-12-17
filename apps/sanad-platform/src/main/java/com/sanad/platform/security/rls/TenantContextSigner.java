@@ -92,6 +92,21 @@ public final class TenantContextSigner {
         }
     }
 
+    /** Mint a transaction/connection-bound MAC for a fixed administrative scope. */
+    public String macHexScope(String scope, String txid, int pid) {
+        if (scope == null || scope.isBlank() || txid == null || txid.isBlank()) {
+            throw new IllegalArgumentException("Signed scope requires a non-empty scope and current txid");
+        }
+        String canonical = scope + ":" + txid + ":" + pid;
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            return HexFormat.of().formatHex(mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException("Signed administrative-scope HMAC failed closed", e);
+        }
+    }
+
     /** Whether this signer runs on the documented fixture-key fallback (disposable topologies only). */
     public boolean isFixtureFallback() {
         return fixtureFallback;

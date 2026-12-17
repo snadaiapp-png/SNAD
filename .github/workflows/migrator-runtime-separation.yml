@@ -251,7 +251,8 @@ jobs:
                    has_table_privilege('sanad',c.oid,'TRUNCATE')::text
             FROM pg_class c
             WHERE c.oid=to_regclass('public.subscription_commands');")"
-          printf '%s\n' "LEDGER_EFFECTIVE_ACL=$ledger_acl" | tee -a /tmp/separation-forensic-inventory.log
+          printf '%s
+' "LEDGER_EFFECTIVE_ACL=$ledger_acl" | tee -a /tmp/separation-forensic-inventory.log
           test "$ledger_acl" = "true|true|true|false|false|false"
           # S9 / V20261115_1: the audit ledger must be append-only as well
           # (SELECT/INSERT allowed; UPDATE/DELETE/TRUNCATE denied for runtime).
@@ -264,7 +265,8 @@ jobs:
                    has_table_privilege('sanad',c.oid,'TRUNCATE')::text
             FROM pg_class c
             WHERE c.oid=to_regclass('public.platform_audit_logs');")"
-          printf '%s\n' "AUDIT_LEDGER_EFFECTIVE_ACL=$audit_acl" | tee -a /tmp/separation-forensic-inventory.log
+          printf '%s
+' "AUDIT_LEDGER_EFFECTIVE_ACL=$audit_acl" | tee -a /tmp/separation-forensic-inventory.log
           test "$audit_acl" = "true|true|true|false|false|false"
           echo "FORENSIC_INVENTORY_CAPTURED=PASS (isolated DB only; both append-only ledgers enforced)"
 
@@ -361,29 +363,21 @@ jobs:
           diff -u "$evidence/before.sha256" "$evidence/after.sha256"
           cat "$evidence/runtime.log"
           test "$status" = '0'
-          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '20'
-          test "$(grep -c 'B02_DENIAL|' "$evidence/runtime.log")" = '15'
+          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '0'
+          test "$(grep -c 'B02_DENIAL|' "$evidence/runtime.log")" = '35'
           test "$(grep -c 'B02_EXTRA_DENIAL|' "$evidence/runtime.log")" = '6'
           for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
             for op in INSERT UPDATE DELETE; do
-              case "$tbl:$op" in
-                application_iam_contracts:*|module_capabilities:*|modules:*|product_entitlements:*|applications:DELETE|products:DELETE)
-                  test "$(grep -Fc "B02_DENIAL|$tbl|$op|SQLSTATE=42501" "$evidence/runtime.log")" = '1' ;;
-                *)
-                  test "$(grep -Fc "B02_EXPOSURE|$tbl|$op|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1' ;;
-              esac
+              test "$(grep -Fc "B02_DENIAL|$tbl|$op|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
             done
           done
-          test "$(grep -Fc 'B02_EXPOSURE|plan_module_entitlements|UPDATE_SEEDED|SQLSTATE=00000|rows=1' "$evidence/runtime.log")" = '1'
+          test "$(grep -Fc 'B02_DENIAL|plan_module_entitlements|UPDATE_SEEDED|SQLSTATE=42501' "$evidence/runtime.log")" = '1'
           test "$(grep -Fc 'B02_DENIAL|application_iam_contracts|UPDATE_SEEDED|SQLSTATE=42501' "$evidence/runtime.log")" = '1'
           for tbl in application_iam_contracts applications module_capabilities modules product_entitlements products; do
             test "$(grep -Fc "B02_EXTRA_DENIAL|$tbl|TRUNCATE|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
           done
-          for tbl in applications products; do
-            test "$(grep -Fc "B02_CASCADE_DENIAL|$tbl|DELETE|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
-          done
           grep -Fxq 'B02_BASELINE_ROLLBACK_COMPLETE' "$evidence/runtime.log"
-          echo 'B02A_DENIALS=15/35; REMAINING_EXPOSURES=20/35; EXTRA_TRUNCATE_DENIALS=6/6; EXTRA_CASCADE_DENIALS=2/2; ROLLBACK_PARITY=PASS; B02_REMAINS_OPEN' | tee "$evidence/result.log"
+          echo 'B02B_DIRECT_RUNTIME_DENIALS=35/35; REMAINING_EXPOSURES=0/35; EXTRA_TRUNCATE_DENIALS=6/6; ACL_REVOKE_PENDING; B02_REMAINS_OPEN' | tee "$evidence/result.log"
 
       - name: G1 C4 — HR SECURITY DEFINER 20-case runtime tenant-denial matrix
         if: success()
@@ -778,7 +772,8 @@ jobs:
             test "$owner" = 'sanad_migrator' || { echo "::error::S10_FIXTURE_OWNER_MISMATCH db=$db owner=$owner"; exit 1; }
           done
           actual="$(sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d postgres -c "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database WHERE datistemplate=false AND datname NOT IN ('postgres','separation_cert')")"
-          expected_sorted="$(printf '%s\n' "${expected[@]}" | sort | paste -sd, -)"
+          expected_sorted="$(printf '%s
+' "${expected[@]}" | sort | paste -sd, -)"
           test "$actual" = "$expected_sorted" || { echo "::error::S10_FIXTURE_SET_MISMATCH"; exit 1; }
           for db in "${expected[@]}"; do
             sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d postgres -c "DROP DATABASE \"$db\";"
