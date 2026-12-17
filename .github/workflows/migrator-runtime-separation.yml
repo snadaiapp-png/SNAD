@@ -451,7 +451,7 @@ jobs:
           grep -Fxq 'C4_OWNER_CONSTRAINT_AND_TRIGGER_GUARDS=PASS' /tmp/c4-catalog-artifacts/subscription-owner-integrity.log
           echo 'C4_OWNER_INTEGRITY=PASS (isolated migrated schema; not production authorization)'
 
-      - name: C4-ACL-03 — populated separated topology logical backup and restore
+      - name: C4-ACL-03 and B01 — populated separated topology logical backup and restore
         if: success()
         shell: bash
         run: |
@@ -579,6 +579,55 @@ jobs:
             echo 'unexpected runtime write permission'; exit 1
           fi
           grep -q '42501' "$evidence/runtime-denial.log"
+          # B01: reuse the same full populated archive; independent source-index
+          # parity and exact row + security metadata comparison on both databases.
+          b01="$evidence/b01"
+          mkdir -p "$b01"
+          for db in separation_cert c4_owner_restore; do
+            # Runner opens checked-in SQL, postgres receives it on stdin.
+            admin -d "$db" < tests/security/g1-c4/b01-index-parity.sql > "$b01/$db.parity" 2>&1 || { cat "$b01/$db.parity"; exit 1; }
+            grep -Fxq 'B01_POPULATED_BIDIRECTIONAL_PARITY=PASS' "$b01/$db.parity"
+            for tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
+              admin -d "$db" -At -c "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum | awk '{print $1}' > "$b01/$db.$tbl.sha256"
+              admin -d "$db" -At -c "SELECT count(*) FROM public.$tbl" > "$b01/$db.$tbl.count"
+              test "$(cat "$b01/$db.$tbl.count")" -gt 0
+            done
+            admin -d "$db" -At -c "SELECT relname,pg_get_userbyid(relowner),relrowsecurity,relforcerowsecurity,coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(relacl,acldefault('r',relowner))) a),'') FROM pg_class WHERE oid IN ('public.users'::regclass,'public.refresh_tokens'::regclass,'public.password_reset_tokens'::regclass,'public.auth_token_tenant_index'::regclass,'public.login_tenant_index'::regclass) ORDER BY relname" > "$b01/$db.acl"
+            admin -d "$db" -At -c "SELECT c.relname,a.attname,coalesce((SELECT string_agg(x::text,',' ORDER BY x::text) FROM unnest(a.attacl) x),'') FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE c.oid IN ('public.users'::regclass,'public.refresh_tokens'::regclass,'public.password_reset_tokens'::regclass,'public.auth_token_tenant_index'::regclass,'public.login_tenant_index'::regclass) AND a.attnum>0 AND NOT a.attisdropped ORDER BY c.relname,a.attname" > "$b01/$db.column-acl"
+            admin -d "$db" -At -c "SELECT proname,pg_get_userbyid(proowner),prosecdef,proconfig,coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(proacl,acldefault('f',proowner))) a),''),pg_get_functiondef(oid) FROM pg_proc WHERE oid IN ('public.sync_auth_token_tenant_index()'::regprocedure,'public.sync_login_tenant_index()'::regprocedure) ORDER BY proname" > "$b01/$db.functions"
+            admin -d "$db" -At -c "SELECT tgrelid::regclass::text,tgname,tgenabled,pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid IN ('public.users'::regclass,'public.refresh_tokens'::regclass,'public.password_reset_tokens'::regclass) AND NOT tgisinternal ORDER BY tgrelid::regclass::text,tgname" > "$b01/$db.triggers"
+            admin -d "$db" -At -c "SELECT polrelid::regclass::text,polname,polcmd,polpermissive,polroles,pg_get_expr(polqual,polrelid),pg_get_expr(polwithcheck,polrelid) FROM pg_policy WHERE polrelid IN ('public.users'::regclass,'public.refresh_tokens'::regclass,'public.password_reset_tokens'::regclass) ORDER BY polrelid::regclass::text,polname" > "$b01/$db.policies"
+          done
+          for tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
+            for suffix in sha256 count; do
+              diff -u "$b01/separation_cert.$tbl.$suffix" "$b01/c4_owner_restore.$tbl.$suffix"
+            done
+          done
+          for suffix in acl column-acl functions triggers policies; do
+            diff -u "$b01/separation_cert.$suffix" "$b01/c4_owner_restore.$suffix"
+          done
+          b01_runtime() {
+            env -u PGOPTIONS -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -d c4_owner_restore -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -Atc "$1"
+          }
+          test "$(b01_runtime "SELECT count(*) FROM public.auth_token_tenant_index WHERE token_hash IN ('b01-restore-refresh','b01-restore-reset')")" = 2
+          test "$(b01_runtime "SELECT count(*) FROM public.login_tenant_index WHERE kind='username' AND identifier='b01-restore'")" = 1
+          test "$(b01_runtime "SELECT count(*) FROM public.refresh_tokens")" = 0
+          test "$(b01_runtime "SELECT count(*) FROM public.password_reset_tokens")" = 0
+          for tbl in auth_token_tenant_index login_tenant_index; do
+            for op in "DELETE FROM public.$tbl WHERE false" "TRUNCATE public.$tbl"; do
+              if b01_runtime "BEGIN; $op; ROLLBACK" > "$b01/$tbl.$(echo "$op" | awk '{print $1}').denial" 2>&1; then
+                echo "B01 unexpected restored write privilege"; exit 1
+              fi
+              grep -q 'ERROR:  42501:' "$b01/$tbl.$(echo "$op" | awk '{print $1}').denial"
+            done
+          done
+          for fn in sync_auth_token_tenant_index sync_login_tenant_index; do
+            if b01_runtime "SELECT public.$fn()" > "$b01/$fn.denial" 2>&1; then
+              echo "B01 unexpected restored trigger EXECUTE"; exit 1
+            fi
+            grep -q 'ERROR:  42501:' "$b01/$fn.denial"
+          done
+          echo "B01_POPULATED_RESTORE=PASS (same-cluster synthetic archive; row hashes, ACL, RLS, triggers, functions and live runtime denial)" | tee "$b01/result.log"
           cleanup
           created=0
           trap - EXIT
