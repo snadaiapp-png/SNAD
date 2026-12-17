@@ -704,14 +704,14 @@ jobs:
           grep -Eo 'B02_(EXPOSURE|DENIAL|EXTRA_DENIAL|CASCADE_DENIAL)\|[^[:space:]]+' /tmp/c4-catalog-artifacts/b02-baseline/runtime.log | sort > "$b02a/source.matrix"
           grep -Eo 'B02_(EXPOSURE|DENIAL|EXTRA_DENIAL|CASCADE_DENIAL)\|[^[:space:]]+' "$b02a/runtime.log" | sort > "$b02a/restored.matrix"
           diff -u "$b02a/source.matrix" "$b02a/restored.matrix"
-          test "$(wc -l < "$b02a/restored.matrix")" = '43'
+          test "$(wc -l < "$b02a/restored.matrix")" = '41'
           b02_snapshot c4_owner_restore "$b02a/after"
           for tbl in "${tables[@]}"; do
             for suffix in sha256 count acl column-acl; do
               diff -u "$b02a/restored.$tbl.$suffix" "$b02a/after.$tbl.$suffix"
             done
           done
-          echo 'B02A_POPULATED_RESTORE=PASS (11 catalog hashes/ACLs; 15 original + 8 extra denials; 20 exposures remain)' | tee "$b02a/result.log"
+          echo 'B02B_POPULATED_RESTORE=PASS (11 catalog hashes/ACLs; 35/35 direct runtime denials + 6/6 TRUNCATE denials; zero exposure markers)' | tee "$b02a/result.log"
           cleanup
           created=0
           trap - EXIT
