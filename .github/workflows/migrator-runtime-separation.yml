@@ -330,6 +330,48 @@ jobs:
           grep -Fxq 'C4_PHASE_A_EXPANDED_CAPTURE_COMPLETE_NOT_SECURITY_PASS' /tmp/c4-catalog-artifacts/c4-phase-a-expanded-inventory.log
           echo 'C4_PHASE_A_EXPANDED_INVENTORY=CAPTURED'
 
+      - name: C4-B02 — reproduce direct runtime writes (rollback-only forensic baseline)
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = 'true'
+          test "$(sudo -u postgres psql -X -Atqc "SELECT current_setting('server_version_num')")" = '170006'
+          test "$(sudo -u postgres psql -X -Atqc "SELECT string_agg(datname, ',' ORDER BY datname) FROM pg_database WHERE NOT datistemplate")" = 'postgres,separation_cert'
+          test "$(sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d separation_cert -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()")" = 'sanad_migrator'
+          test -n "$SEP_RUN_PW"
+          evidence=/tmp/c4-catalog-artifacts/b02-baseline
+          mkdir -p "$evidence"
+          echo "GITHUB_SHA=$GITHUB_SHA" > "$evidence/identity.txt"
+          sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d separation_cert -c "SELECT current_database(),current_setting('server_version_num'),system_identifier FROM pg_control_system()" >> "$evidence/identity.txt"
+          snapshot() {
+            for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
+              printf '%s|' "$tbl"
+              sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d separation_cert -c "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum
+            done
+          }
+          snapshot > "$evidence/before.sha256"
+          # Real TCP LOGIN; no SET ROLE, tenant impersonation, or admin credential.
+          # Never expose credentials. The SQL contains BEGIN and ROLLBACK only.
+          env -u PGOPTIONS -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -d separation_cert -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -Atc "SELECT session_user,current_user,current_database(),current_setting('server_version_num'),inet_server_addr(),inet_server_port()" >> "$evidence/identity.txt"
+          status=0
+          env -u PGOPTIONS -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -d separation_cert -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -f tests/security/g1-c4/b02-runtime-write-baseline.sql > "$evidence/runtime.log" 2>&1 || status=$?
+          snapshot > "$evidence/after.sha256"
+          diff -u "$evidence/before.sha256" "$evidence/after.sha256"
+          cat "$evidence/runtime.log"
+          test "$status" = '0'
+          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '35'
+          for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
+            for op in INSERT UPDATE DELETE; do
+              test "$(grep -Fc "B02_EXPOSURE|$tbl|$op|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1'
+            done
+          done
+          for tbl in plan_module_entitlements application_iam_contracts; do
+            test "$(grep -Fc "B02_EXPOSURE|$tbl|UPDATE_SEEDED|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1'
+          done
+          grep -Fxq 'B02_BASELINE_ROLLBACK_COMPLETE' "$evidence/runtime.log"
+          echo 'B02_EXPOSURE_BASELINE=REPRODUCED 35/35; ROLLBACK_PARITY=PASS; NOT_SECURITY_PASS' | tee "$evidence/result.log"
+
       - name: G1 C4 — HR SECURITY DEFINER 20-case runtime tenant-denial matrix
         if: success()
         shell: bash
