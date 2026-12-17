@@ -934,7 +934,8 @@ class CrmPostgresMigrationTest {
                         MigrationVersion.fromVersion("20261215.2"), // C4-ACL-03 subscription owner integrity
                         MigrationVersion.fromVersion("20261216.1"), // C4 B01 authentication index integrity
                         MigrationVersion.fromVersion("20261217.1"), // C4 B01 historical login index backfill
-                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4 B02A reference catalog and cascade ACL (20261217.2)
+                        MigrationVersion.fromVersion("20261217.2"), // C4 B02A reference catalog and cascade ACL
+                        MigrationVersion.fromVersion(LATEST_MIGRATION_VERSION)); // C4 B02B signed administrative write guard
         completion.migrate();
         completion.validate();
         assertCompletedSchema(jdbc);
