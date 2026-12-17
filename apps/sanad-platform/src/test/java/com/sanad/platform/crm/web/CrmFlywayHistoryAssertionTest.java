@@ -390,6 +390,7 @@ class CrmFlywayHistoryAssertionTest {
             , "20261216.1"   // C4 B01 authentication index integrity
             , "20261217.1"   // C4 B01 historical login index backfill
             , "20261217.2"   // C4 B02A reference catalog and cascade ACL
+            , "20261217.3"   // C4 B02B signed administrative write guard
     );
 
 

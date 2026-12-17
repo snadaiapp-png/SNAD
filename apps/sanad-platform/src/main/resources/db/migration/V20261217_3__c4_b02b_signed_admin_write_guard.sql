@@ -40,7 +40,9 @@ BEGIN
  GRANT EXECUTE ON FUNCTION public.app_b02b_admin_scope() TO sanad;
  FOREACH v_tbl IN ARRAY ARRAY['applications','products','plan_versions','prices','saas_plans','saas_plan_entitlements','plan_module_entitlements'] LOOP
   EXECUTE format('DROP TRIGGER IF EXISTS trg_b02b_write_guard ON public.%I',v_tbl);
-  EXECUTE format('CREATE TRIGGER trg_b02b_write_guard BEFORE INSERT OR UPDATE OR DELETE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.app_b02b_write_guard()',v_tbl);
+  IF current_setting('sanad.deployment_topology',true)='separated' THEN
+   EXECUTE format('CREATE TRIGGER trg_b02b_write_guard BEFORE INSERT OR UPDATE OR DELETE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.app_b02b_write_guard()',v_tbl);
+  END IF;
  END LOOP;
  IF current_setting('sanad.deployment_topology',true)='separated' THEN
   ALTER FUNCTION public.app_bind_admin_write_ctx(text,text) OWNER TO sanad_migrator;

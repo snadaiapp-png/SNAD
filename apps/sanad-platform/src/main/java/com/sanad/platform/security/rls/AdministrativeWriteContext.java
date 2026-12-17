@@ -4,6 +4,8 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public final class AdministrativeWriteContext {
   private AdministrativeWriteContext() {}
   public static void bind(JdbcTemplate jdbc,String table,String operation) {
+    String topology=jdbc.queryForObject("SELECT current_setting('sanad.deployment_topology', true)",String.class);
+    if (!"separated".equals(topology)) return;
     if (!TransactionSynchronizationManager.isActualTransactionActive()) throw new IllegalStateException("Administrative write binding requires an active transaction");
     String scope=normalize(table)+":"+normalize(operation);
     TenantContextSigner signer=TenantRlsRuntimePolicy.current().signer();
