@@ -1,5 +1,6 @@
 package com.sanad.platform.subscription.catalog;
 
+import com.sanad.platform.security.rls.AdministrativeWriteContext;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.EmptyResultDataAccessException;
@@ -99,6 +100,7 @@ public class ProductRepository {
 
     @Transactional
     public void insert(ProductEntity p) {
+        AdministrativeWriteContext.bind(jdbc, "products", "INSERT");
         try {
             jdbc.update("""
                             INSERT INTO products (
@@ -117,6 +119,7 @@ public class ProductRepository {
 
     @Transactional
     public void update(ProductEntity p) {
+        AdministrativeWriteContext.bind(jdbc, "products", "UPDATE");
         try {
             jdbc.update("""
                             UPDATE products SET

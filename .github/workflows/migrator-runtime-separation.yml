@@ -361,29 +361,21 @@ jobs:
           diff -u "$evidence/before.sha256" "$evidence/after.sha256"
           cat "$evidence/runtime.log"
           test "$status" = '0'
-          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '20'
-          test "$(grep -c 'B02_DENIAL|' "$evidence/runtime.log")" = '15'
+          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '0'
+          test "$(grep -c 'B02_DENIAL|' "$evidence/runtime.log")" = '35'
           test "$(grep -c 'B02_EXTRA_DENIAL|' "$evidence/runtime.log")" = '6'
           for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
             for op in INSERT UPDATE DELETE; do
-              case "$tbl:$op" in
-                application_iam_contracts:*|module_capabilities:*|modules:*|product_entitlements:*|applications:DELETE|products:DELETE)
-                  test "$(grep -Fc "B02_DENIAL|$tbl|$op|SQLSTATE=42501" "$evidence/runtime.log")" = '1' ;;
-                *)
-                  test "$(grep -Fc "B02_EXPOSURE|$tbl|$op|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1' ;;
-              esac
+              test "$(grep -Fc "B02_DENIAL|$tbl|$op|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
             done
           done
-          test "$(grep -Fc 'B02_EXPOSURE|plan_module_entitlements|UPDATE_SEEDED|SQLSTATE=00000|rows=1' "$evidence/runtime.log")" = '1'
+          test "$(grep -Fc 'B02_DENIAL|plan_module_entitlements|UPDATE_SEEDED|SQLSTATE=42501' "$evidence/runtime.log")" = '1'
           test "$(grep -Fc 'B02_DENIAL|application_iam_contracts|UPDATE_SEEDED|SQLSTATE=42501' "$evidence/runtime.log")" = '1'
           for tbl in application_iam_contracts applications module_capabilities modules product_entitlements products; do
             test "$(grep -Fc "B02_EXTRA_DENIAL|$tbl|TRUNCATE|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
           done
-          for tbl in applications products; do
-            test "$(grep -Fc "B02_CASCADE_DENIAL|$tbl|DELETE|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
-          done
           grep -Fxq 'B02_BASELINE_ROLLBACK_COMPLETE' "$evidence/runtime.log"
-          echo 'B02A_DENIALS=15/35; REMAINING_EXPOSURES=20/35; EXTRA_TRUNCATE_DENIALS=6/6; EXTRA_CASCADE_DENIALS=2/2; ROLLBACK_PARITY=PASS; B02_REMAINS_OPEN' | tee "$evidence/result.log"
+          echo 'B02B_DIRECT_RUNTIME_DENIALS=35/35; REMAINING_EXPOSURES=0/35; EXTRA_TRUNCATE_DENIALS=6/6; ACL_REVOKE_PENDING; B02_REMAINS_OPEN' | tee "$evidence/result.log"
 
       - name: G1 C4 — HR SECURITY DEFINER 20-case runtime tenant-denial matrix
         if: success()
@@ -712,14 +704,14 @@ jobs:
           grep -Eo 'B02_(EXPOSURE|DENIAL|EXTRA_DENIAL|CASCADE_DENIAL)\|[^[:space:]]+' /tmp/c4-catalog-artifacts/b02-baseline/runtime.log | sort > "$b02a/source.matrix"
           grep -Eo 'B02_(EXPOSURE|DENIAL|EXTRA_DENIAL|CASCADE_DENIAL)\|[^[:space:]]+' "$b02a/runtime.log" | sort > "$b02a/restored.matrix"
           diff -u "$b02a/source.matrix" "$b02a/restored.matrix"
-          test "$(wc -l < "$b02a/restored.matrix")" = '43'
+          test "$(wc -l < "$b02a/restored.matrix")" = '41'
           b02_snapshot c4_owner_restore "$b02a/after"
           for tbl in "${tables[@]}"; do
             for suffix in sha256 count acl column-acl; do
               diff -u "$b02a/restored.$tbl.$suffix" "$b02a/after.$tbl.$suffix"
             done
           done
-          echo 'B02A_POPULATED_RESTORE=PASS (11 catalog hashes/ACLs; 15 original + 8 extra denials; 20 exposures remain)' | tee "$b02a/result.log"
+          echo 'B02B_POPULATED_RESTORE=PASS (11 catalog hashes/ACLs; 35/35 direct runtime denials + 6/6 TRUNCATE denials; zero exposure markers)' | tee "$b02a/result.log"
           cleanup
           created=0
           trap - EXIT

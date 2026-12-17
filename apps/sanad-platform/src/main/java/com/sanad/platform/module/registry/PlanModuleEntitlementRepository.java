@@ -1,5 +1,6 @@
 package com.sanad.platform.module.registry;
 
+import com.sanad.platform.security.rls.AdministrativeWriteContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
@@ -69,6 +70,7 @@ public class PlanModuleEntitlementRepository {
 
     @Transactional
     public int deleteByPlanIdAndModuleId(UUID planId, UUID moduleId) {
+        AdministrativeWriteContext.bind(jdbc, "plan_module_entitlements", "DELETE");
         return jdbc.update(
                 "DELETE FROM plan_module_entitlements WHERE plan_id = ? AND module_id = ?",
                 planId, moduleId);
@@ -76,6 +78,7 @@ public class PlanModuleEntitlementRepository {
 
     @Transactional
     public int insert(PlanModuleEntitlementEntity e) {
+        AdministrativeWriteContext.bind(jdbc, "plan_module_entitlements", "INSERT");
         if (e.getId() == null) {
             e.setId(UUID.randomUUID());
         }
@@ -97,6 +100,7 @@ public class PlanModuleEntitlementRepository {
 
     @Transactional
     public int update(PlanModuleEntitlementEntity e) {
+        AdministrativeWriteContext.bind(jdbc, "plan_module_entitlements", "UPDATE");
         e.setUpdatedAt(Instant.now());
         return jdbc.update(
                 "UPDATE plan_module_entitlements SET " +

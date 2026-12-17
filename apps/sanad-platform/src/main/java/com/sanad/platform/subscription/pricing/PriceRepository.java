@@ -2,6 +2,7 @@ package com.sanad.platform.subscription.pricing;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sanad.platform.security.rls.AdministrativeWriteContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
@@ -95,6 +96,7 @@ public class PriceRepository {
 
     @Transactional
     public void insert(PriceEntity p) {
+        AdministrativeWriteContext.bind(jdbc, "prices", "INSERT");
         jdbc.update("""
                         INSERT INTO prices (
                             id, plan_version_id, product_id, price_model, country_code,
