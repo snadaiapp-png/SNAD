@@ -64,7 +64,7 @@ LOCS="filesystem:$MIG_LOC,filesystem:$VEN_LOC"
 # advance the watermark 20261117.2 -> 20261118.2. Recorded per watermark
 # policy; no silent value bump.
 # C4 reference-catalog ACL migration (2026-12-14); exact new head.
-EXPECTED_HEAD="20261217.1"
+EXPECTED_HEAD="20261217.2"
 ART="${SEP_ARTIFACTS:-/tmp/separation-cert-artifacts}"
 # Evidence must be isolated to this run; never follow an existing symlink
 # or overwrite previous certification evidence on a reused host.
@@ -394,6 +394,27 @@ b01_snapshot() {
 }
 b01_snapshot before || die S1 "B01 baseline parity or snapshot"
 
+# Apply B01 first, then seed a populated isolated B02A catalog before its ACL-only migration.
+env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
+  -user=sanad_migrator -locations="$LOCS" -target=20261217.1 migrate > "$ART/S1-b01-migrate.log" 2>&1 \
+  || die S1 "B01 migration failed (see S1-b01-migrate.log)"
+admin postgres "$SEP_DB" "BEGIN; SET LOCAL ROLE sanad_migrator;
+INSERT INTO public.products (id,code,name,product_type,status,created_at,updated_at)
+VALUES ('b0200000-0000-4000-8000-000000000001','B02A_ISOLATED_REFERENCE','B02A inert fixture','ADD_ON','INACTIVE',now(),now());
+INSERT INTO public.product_entitlements (id,product_id,module_id,module_enabled,capability_code,limit_value,created_at,updated_at)
+SELECT 'b0200000-0000-4000-8000-000000000002','b0200000-0000-4000-8000-000000000001',id,false,'CRM.MAX_CONTACTS',1,now(),now() FROM public.modules WHERE code='CRM'; COMMIT;" > "$ART/b02a-owner-fixture.log" || die S1 "B02A fixture failed"
+b02a_snapshot() {
+  local phase="$1" tbl
+  for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
+    admin postgres "$SEP_DB" "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum > "$ART/b02a-$phase-$tbl.sha256" || return 1
+    admin postgres "$SEP_DB" "SELECT count(*) FROM public.$tbl" > "$ART/b02a-$phase-$tbl.count" || return 1
+  done
+}
+b02a_snapshot before || die S1 "B02A baseline snapshot"
+for tbl in application_iam_contracts module_capabilities modules product_entitlements; do
+  [ "$(cat "$ART/b02a-before-$tbl.count")" -gt 0 ] || die S1 "B02A empty fixture: $tbl"
+done
+
 env FLYWAY_PASSWORD="$SEP_MIG_PW" "$SEP_FLYWAY" -url="jdbc:postgresql://$SEP_PGHOST:$SEP_PGPORT/$SEP_DB" \
   -user=sanad_migrator -locations="$LOCS" migrate > "$ART/S1-migrate.log" 2>&1 \
   || die S1 "post-operator migration failed (see S1-migrate.log)"
@@ -404,6 +425,14 @@ head_now=$(admin postgres "$SEP_DB" "SELECT version FROM flyway_schema_history W
 [ "$head_now" = "$EXPECTED_HEAD" ] || die S1 "head=$head_now expected=$EXPECTED_HEAD"
 gate S1 "PASS: full chain applied as sanad_migrator, head=$head_now, validate OK"
 record FLYWAY_AS_MIGRATOR PASS PASS "head=$head_now"
+b02a_snapshot after || die S1 "B02A upgraded snapshot"
+for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
+  for suffix in sha256 count; do
+    cmp "$ART/b02a-before-$tbl.$suffix" "$ART/b02a-after-$tbl.$suffix" || die S1 "B02A migration changed populated $tbl ($suffix)"
+  done
+done
+echo "B02A_POPULATED_UPGRADE=PASS head=$head_now" | tee "$ART/b02a-upgrade-result.log"
+
 b01_snapshot after || die S1 "B01 upgraded parity or snapshot"
 for b01_tbl in users refresh_tokens password_reset_tokens auth_token_tenant_index login_tenant_index; do
   cmp "$ART/b01-before-$b01_tbl.sha256" "$ART/b01-after-$b01_tbl.sha256" || die S1 "B01 upgrade changed populated $b01_tbl"

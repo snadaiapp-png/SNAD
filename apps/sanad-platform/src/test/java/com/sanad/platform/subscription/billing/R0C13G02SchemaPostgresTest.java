@@ -151,7 +151,7 @@ class R0C13G02SchemaPostgresTest {
             // ORDER 11 (2026-11-21, doc 21) advances the recorded head to 20261118.2: V20261118_1 (tenants control-plane ACL) + V20261118_2 (access_capabilities control-plane ACL) deliver the dedicated sanad_control_plane LOGIN connection identity (no runtime membership in any direction). Recorded per watermark policy; no silent value bump.
             // G1 CI-remediation (2026-11-28, PR #1554): the signed tenant-context binding/enforcement pair V20261124_1/_2 (F-DB-07 / RT-01 fail-closed HMAC context) plus V20261124_3 (WS7 referential integrity completion) advance the recorded head to 20261124.3. Recorded per watermark policy; no silent value bump.
             // C4 reference catalog ACL forward migration.
-            assertThat(rs.getString(1)).isEqualTo("20261217.1");
+            assertThat(rs.getString(1)).isEqualTo("20261217.2");
         }
     }
 
