@@ -10,6 +10,14 @@ DECLARE
   m uuid;
   e uuid := gen_random_uuid();
   s uuid := gen_random_uuid();
+  m2 uuid := gen_random_uuid();
+  mc uuid := gen_random_uuid();
+  app uuid := gen_random_uuid();
+  prod uuid := gen_random_uuid();
+  pv uuid := gen_random_uuid();
+  pr uuid := gen_random_uuid();
+  pe uuid := gen_random_uuid();
+  probe_code varchar(50) := 'B02_' || replace(gen_random_uuid()::text,'-','');
   existing_id uuid;
   old_enabled boolean;
   iam_code varchar(50);
@@ -65,7 +73,127 @@ BEGIN
   IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.saas_plan_entitlements WHERE id=s AND enabled=true AND limit_value=2)
   THEN RAISE EXCEPTION 'SaaS entitlement update readback failed'; END IF;
   RAISE NOTICE 'B02_EXPOSURE|saas_plan_entitlements|UPDATE|SQLSTATE=00000|rows=1';
+  INSERT INTO public.modules (id,code,name,status,enabled,created_at,updated_at) VALUES (m2,probe_code,'B02 module','INACTIVE',false,now(),now());
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.modules WHERE id=m2 AND enabled=false)
+  THEN RAISE EXCEPTION 'modules insert readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|modules|INSERT|SQLSTATE=00000|rows=1';
+  UPDATE public.modules SET enabled=true WHERE id=m2;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.modules WHERE id=m2 AND enabled=true)
+  THEN RAISE EXCEPTION 'modules update readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|modules|UPDATE|SQLSTATE=00000|rows=1';
+  INSERT INTO public.module_capabilities (id,module_id,code,name,capability_type,status,default_value,created_at,updated_at) VALUES (mc,m2,probe_code || '.ENABLED','B02 capability','BOOLEAN_CAPABILITY','ACTIVE','false',now(),now());
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.module_capabilities WHERE id=mc AND default_value='false')
+  THEN RAISE EXCEPTION 'module_capabilities insert readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|module_capabilities|INSERT|SQLSTATE=00000|rows=1';
+  UPDATE public.module_capabilities SET default_value='true' WHERE id=mc;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.module_capabilities WHERE id=mc AND default_value='true')
+  THEN RAISE EXCEPTION 'module_capabilities update readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|module_capabilities|UPDATE|SQLSTATE=00000|rows=1';
+  INSERT INTO public.applications (id,code,name,status,created_at,updated_at) VALUES (app,probe_code,'B02 application','INACTIVE',now(),now());
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.applications WHERE id=app AND status='INACTIVE')
+  THEN RAISE EXCEPTION 'applications insert readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|applications|INSERT|SQLSTATE=00000|rows=1';
+  UPDATE public.applications SET status='ACTIVE' WHERE id=app;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.applications WHERE id=app AND status='ACTIVE')
+  THEN RAISE EXCEPTION 'applications update readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|applications|UPDATE|SQLSTATE=00000|rows=1';
+  INSERT INTO public.application_iam_contracts (application_code,contract_version,status) VALUES (probe_code,'1.0','INACTIVE');
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.application_iam_contracts WHERE application_code=probe_code AND status='INACTIVE')
+  THEN RAISE EXCEPTION 'application_iam_contracts insert readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|application_iam_contracts|INSERT|SQLSTATE=00000|rows=1';
+  UPDATE public.application_iam_contracts SET status='ACTIVE' WHERE application_code=probe_code;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.application_iam_contracts WHERE application_code=probe_code AND status='ACTIVE')
+  THEN RAISE EXCEPTION 'application_iam_contracts update readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|application_iam_contracts|UPDATE|SQLSTATE=00000|rows=1';
+  INSERT INTO public.products (id,code,name,application_id,product_type,status,created_at,updated_at) VALUES (prod,probe_code,'B02 product',app,'ADD_ON','INACTIVE',now(),now());
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.products WHERE id=prod AND status='INACTIVE')
+  THEN RAISE EXCEPTION 'products insert readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|products|INSERT|SQLSTATE=00000|rows=1';
+  UPDATE public.products SET status='ACTIVE' WHERE id=prod;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.products WHERE id=prod AND status='ACTIVE')
+  THEN RAISE EXCEPTION 'products update readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|products|UPDATE|SQLSTATE=00000|rows=1';
+  INSERT INTO public.plan_versions (id,plan_id,version_number,status,currency_code,monthly_price_minor,annual_price_minor,trial_days,max_users,max_organizations,storage_mb,created_at,updated_at) VALUES (pv,p,1,'DRAFT','SAR',100,1000,0,1,1,0,now(),now());
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.plan_versions WHERE id=pv AND monthly_price_minor=100)
+  THEN RAISE EXCEPTION 'plan_versions insert readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|plan_versions|INSERT|SQLSTATE=00000|rows=1';
+  UPDATE public.plan_versions SET monthly_price_minor=200 WHERE id=pv;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.plan_versions WHERE id=pv AND monthly_price_minor=200)
+  THEN RAISE EXCEPTION 'plan_versions update readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|plan_versions|UPDATE|SQLSTATE=00000|rows=1';
+  INSERT INTO public.prices (id,product_id,price_model,currency_code,base_amount_minor,created_at,updated_at) VALUES (pr,prod,'FLAT','SAR',100,now(),now());
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.prices WHERE id=pr AND base_amount_minor=100)
+  THEN RAISE EXCEPTION 'prices insert readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|prices|INSERT|SQLSTATE=00000|rows=1';
+  UPDATE public.prices SET base_amount_minor=200 WHERE id=pr;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.prices WHERE id=pr AND base_amount_minor=200)
+  THEN RAISE EXCEPTION 'prices update readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|prices|UPDATE|SQLSTATE=00000|rows=1';
+  INSERT INTO public.product_entitlements (id,product_id,module_id,module_enabled,capability_code,boolean_value,created_at,updated_at) VALUES (pe,prod,m2,false,probe_code || '.ENABLED',false,now(),now());
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.product_entitlements WHERE id=pe AND module_enabled=false AND boolean_value=false)
+  THEN RAISE EXCEPTION 'product_entitlements insert readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|product_entitlements|INSERT|SQLSTATE=00000|rows=1';
+  UPDATE public.product_entitlements SET module_enabled=true,boolean_value=true WHERE id=pe;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR NOT EXISTS (SELECT 1 FROM public.product_entitlements WHERE id=pe AND module_enabled=true AND boolean_value=true)
+  THEN RAISE EXCEPTION 'product_entitlements update readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|product_entitlements|UPDATE|SQLSTATE=00000|rows=1';
   SET CONSTRAINTS ALL IMMEDIATE;
+  DELETE FROM public.product_entitlements WHERE id=pe;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR EXISTS (SELECT 1 FROM public.product_entitlements WHERE id=pe)
+  THEN RAISE EXCEPTION 'product_entitlements delete readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|product_entitlements|DELETE|SQLSTATE=00000|rows=1';
+  DELETE FROM public.prices WHERE id=pr;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR EXISTS (SELECT 1 FROM public.prices WHERE id=pr)
+  THEN RAISE EXCEPTION 'prices delete readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|prices|DELETE|SQLSTATE=00000|rows=1';
+  DELETE FROM public.plan_versions WHERE id=pv;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR EXISTS (SELECT 1 FROM public.plan_versions WHERE id=pv)
+  THEN RAISE EXCEPTION 'plan_versions delete readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|plan_versions|DELETE|SQLSTATE=00000|rows=1';
+  DELETE FROM public.products WHERE id=prod;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR EXISTS (SELECT 1 FROM public.products WHERE id=prod)
+  THEN RAISE EXCEPTION 'products delete readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|products|DELETE|SQLSTATE=00000|rows=1';
+  DELETE FROM public.application_iam_contracts WHERE application_code=probe_code;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR EXISTS (SELECT 1 FROM public.application_iam_contracts WHERE application_code=probe_code)
+  THEN RAISE EXCEPTION 'application_iam_contracts delete readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|application_iam_contracts|DELETE|SQLSTATE=00000|rows=1';
+  DELETE FROM public.applications WHERE id=app;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR EXISTS (SELECT 1 FROM public.applications WHERE id=app)
+  THEN RAISE EXCEPTION 'applications delete readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|applications|DELETE|SQLSTATE=00000|rows=1';
+  DELETE FROM public.module_capabilities WHERE id=mc;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR EXISTS (SELECT 1 FROM public.module_capabilities WHERE id=mc)
+  THEN RAISE EXCEPTION 'module_capabilities delete readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|module_capabilities|DELETE|SQLSTATE=00000|rows=1';
+  DELETE FROM public.modules WHERE id=m2;
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  IF changed <> 1 OR EXISTS (SELECT 1 FROM public.modules WHERE id=m2)
+  THEN RAISE EXCEPTION 'modules delete readback failed'; END IF;
+  RAISE NOTICE 'B02_EXPOSURE|modules|DELETE|SQLSTATE=00000|rows=1';
   DELETE FROM public.plan_module_entitlements WHERE id=e;
   GET DIAGNOSTICS changed = ROW_COUNT;
   IF changed <> 1 OR EXISTS (SELECT 1 FROM public.plan_module_entitlements WHERE id=e)
