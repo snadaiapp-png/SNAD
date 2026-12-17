@@ -345,7 +345,7 @@ jobs:
           echo "GITHUB_SHA=$GITHUB_SHA" > "$evidence/identity.txt"
           sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d separation_cert -c "SELECT current_database(),current_setting('server_version_num'),system_identifier FROM pg_control_system()" >> "$evidence/identity.txt"
           snapshot() {
-            for tbl in saas_plans plan_module_entitlements saas_plan_entitlements application_iam_contracts; do
+            for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
               printf '%s|' "$tbl"
               sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d separation_cert -c "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum
             done
@@ -360,9 +360,17 @@ jobs:
           diff -u "$evidence/before.sha256" "$evidence/after.sha256"
           cat "$evidence/runtime.log"
           test "$status" = '0'
-          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '11'
+          test "$(grep -c 'B02_EXPOSURE|' "$evidence/runtime.log")" = '35'
+          for tbl in application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans; do
+            for op in INSERT UPDATE DELETE; do
+              test "$(grep -Fc "B02_EXPOSURE|$tbl|$op|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1'
+            done
+          done
+          for tbl in plan_module_entitlements application_iam_contracts; do
+            test "$(grep -Fc "B02_EXPOSURE|$tbl|UPDATE_SEEDED|SQLSTATE=00000|rows=1" "$evidence/runtime.log")" = '1'
+          done
           grep -Fxq 'B02_BASELINE_ROLLBACK_COMPLETE' "$evidence/runtime.log"
-          echo 'B02_EXPOSURE_BASELINE=REPRODUCED 11/11; ROLLBACK_PARITY=PASS; NOT_SECURITY_PASS' | tee "$evidence/result.log"
+          echo 'B02_EXPOSURE_BASELINE=REPRODUCED 35/35; ROLLBACK_PARITY=PASS; NOT_SECURITY_PASS' | tee "$evidence/result.log"
 
       - name: G1 C4 — HR SECURITY DEFINER 20-case runtime tenant-denial matrix
         if: success()
