@@ -18,6 +18,7 @@ DECLARE
   pv uuid := gen_random_uuid();
   pr uuid := gen_random_uuid();
   pe uuid := gen_random_uuid();
+  existing_pe uuid := 'b0200000-0000-4000-8000-000000000002';
   probe_code varchar(50) := 'B02_' || replace(gen_random_uuid()::text,'-','');
   existing_id uuid;
   old_enabled boolean;
@@ -29,7 +30,8 @@ DECLARE
   rel oid;
   reach record;
 BEGIN
-  IF current_database() <> 'separation_cert'
+  IF current_database() NOT IN ('separation_cert','c4_owner_restore')
+     OR (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()) <> 'sanad_migrator'
      OR current_setting('server_version_num') <> '170006'
      OR current_setting('sanad.deployment_topology', true) IS DISTINCT FROM 'separated'
      OR session_user <> 'sanad' OR current_user <> 'sanad'
@@ -43,6 +45,8 @@ BEGIN
   SELECT id INTO STRICT m FROM public.modules WHERE code='CRM';
   SELECT id INTO STRICT mc FROM public.module_capabilities WHERE module_id=m AND code='CRM.MAX_CONTACTS';
   SELECT application_code,status INTO STRICT iam_code,old_status FROM public.application_iam_contracts ORDER BY application_code LIMIT 1;
+  IF NOT EXISTS (SELECT 1 FROM public.product_entitlements WHERE id=existing_pe AND module_id=m AND capability_code='CRM.MAX_CONTACTS')
+  THEN RAISE EXCEPTION 'B02A owner-created entitlement missing or unreadable'; END IF;
   -- All new data is synthetic, transaction-local and never committed.
   INSERT INTO public.saas_plans (id,code,name,status,currency_code,monthly_price_minor,annual_price_minor,
       trial_days,max_users,max_organizations,storage_mb,created_at,updated_at)
@@ -162,14 +166,14 @@ BEGIN
     RAISE NOTICE 'B02_DENIAL|product_entitlements|INSERT|SQLSTATE=42501';
   END;
   BEGIN
-    UPDATE public.product_entitlements SET module_enabled=true,boolean_value=true WHERE id=pe;
+    UPDATE public.product_entitlements SET module_enabled=true,boolean_value=true WHERE id=existing_pe;
     RAISE EXCEPTION 'B02A unexpected permitted operation: product_entitlements UPDATE';
   EXCEPTION WHEN insufficient_privilege THEN
     RAISE NOTICE 'B02_DENIAL|product_entitlements|UPDATE|SQLSTATE=42501';
   END;
   SET CONSTRAINTS ALL IMMEDIATE;
   BEGIN
-    DELETE FROM public.product_entitlements WHERE id=pe;
+    DELETE FROM public.product_entitlements WHERE id=existing_pe;
     RAISE EXCEPTION 'B02A unexpected permitted operation: product_entitlements DELETE';
   EXCEPTION WHEN insufficient_privilege THEN
     RAISE NOTICE 'B02_DENIAL|product_entitlements|DELETE|SQLSTATE=42501';
@@ -246,6 +250,19 @@ BEGIN
     RAISE EXCEPTION 'B02A unexpected permitted operation: application_iam_contracts UPDATE_SEEDED';
   EXCEPTION WHEN insufficient_privilege THEN
     RAISE NOTICE 'B02_DENIAL|application_iam_contracts|UPDATE_SEEDED|SQLSTATE=42501';
+  END;
+  -- Direct parent deletion against populated child rows, not just empty fixtures.
+  BEGIN
+    DELETE FROM public.products WHERE id='b0200000-0000-4000-8000-000000000001';
+    RAISE EXCEPTION 'B02A populated product cascade permitted';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'B02_CASCADE_DENIAL|products|DELETE|SQLSTATE=42501';
+  END;
+  BEGIN
+    DELETE FROM public.applications WHERE code=iam_code;
+    RAISE EXCEPTION 'B02A populated IAM cascade permitted';
+  EXCEPTION WHEN insufficient_privilege THEN
+    RAISE NOTICE 'B02_CASCADE_DENIAL|applications|DELETE|SQLSTATE=42501';
   END;
   FOREACH tbl IN ARRAY ARRAY['application_iam_contracts','module_capabilities','modules','product_entitlements','applications','products'] LOOP
     rel := to_regclass('public.' || tbl);

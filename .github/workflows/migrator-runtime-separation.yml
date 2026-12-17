@@ -350,6 +350,7 @@ jobs:
               sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d separation_cert -c "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum
             done
           }
+          # Owner-created inert fixture for real live row denial and populated restore.
           snapshot > "$evidence/before.sha256"
           # Real TCP LOGIN; no SET ROLE, tenant impersonation, or admin credential.
           # Never expose credentials. The SQL contains BEGIN and ROLLBACK only.
@@ -378,8 +379,11 @@ jobs:
           for tbl in application_iam_contracts applications module_capabilities modules product_entitlements products; do
             test "$(grep -Fc "B02_EXTRA_DENIAL|$tbl|TRUNCATE|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
           done
+          for tbl in applications products; do
+            test "$(grep -Fc "B02_CASCADE_DENIAL|$tbl|DELETE|SQLSTATE=42501" "$evidence/runtime.log")" = '1'
+          done
           grep -Fxq 'B02_BASELINE_ROLLBACK_COMPLETE' "$evidence/runtime.log"
-          echo 'B02A_DENIALS=15/35; REMAINING_EXPOSURES=20/35; EXTRA_TRUNCATE_DENIALS=6/6; ROLLBACK_PARITY=PASS; B02_REMAINS_OPEN' | tee "$evidence/result.log"
+          echo 'B02A_DENIALS=15/35; REMAINING_EXPOSURES=20/35; EXTRA_TRUNCATE_DENIALS=6/6; EXTRA_CASCADE_DENIALS=2/2; ROLLBACK_PARITY=PASS; B02_REMAINS_OPEN' | tee "$evidence/result.log"
 
       - name: G1 C4 — HR SECURITY DEFINER 20-case runtime tenant-denial matrix
         if: success()
@@ -679,6 +683,43 @@ jobs:
             grep -q 'ERROR:  42501:' "$b01/$fn.denial"
           done
           echo "B01_POPULATED_RESTORE=PASS (same-cluster synthetic archive; row hashes, ACL, RLS, triggers, functions and live runtime denial)" | tee "$b01/result.log"
+          # B02A: compare eleven global table rows, ownership, ACL and column ACL,
+          # then repeat all denials/read checks as the real restored runtime.
+          b02a="$evidence/b02a"
+          mkdir -p "$b02a"
+          tables=(application_iam_contracts applications module_capabilities modules plan_module_entitlements plan_versions prices product_entitlements products saas_plan_entitlements saas_plans)
+          b02_snapshot() {
+            local db="$1" prefix="$2"
+            for tbl in "${tables[@]}"; do
+              admin -d "$db" -At -c "SELECT to_jsonb(t)::text FROM public.$tbl t ORDER BY to_jsonb(t)::text COLLATE \"C\"" | sha256sum > "$prefix.$tbl.sha256"
+              admin -d "$db" -At -c "SELECT count(*) FROM public.$tbl" > "$prefix.$tbl.count"
+              admin -d "$db" -At -c "SELECT pg_get_userbyid(relowner),relrowsecurity,relforcerowsecurity,coalesce((SELECT string_agg(a::text,',' ORDER BY a::text) FROM unnest(coalesce(relacl,acldefault('r',relowner))) a),'') FROM pg_class WHERE oid='public.$tbl'::regclass" > "$prefix.$tbl.acl"
+              admin -d "$db" -At -c "SELECT attname,coalesce((SELECT string_agg(x::text,',' ORDER BY x::text) FROM unnest(attacl) x),'') FROM pg_attribute WHERE attrelid='public.$tbl'::regclass AND attnum>0 AND NOT attisdropped ORDER BY attname" > "$prefix.$tbl.column-acl"
+            done
+          }
+          b02_snapshot separation_cert "$b02a/source"
+          b02_snapshot c4_owner_restore "$b02a/restored"
+          for tbl in "${tables[@]}"; do
+            for suffix in sha256 count acl column-acl; do
+              diff -u "$b02a/source.$tbl.$suffix" "$b02a/restored.$tbl.$suffix"
+            done
+          done
+          for tbl in application_iam_contracts module_capabilities modules product_entitlements; do
+            test "$(cat "$b02a/restored.$tbl.count")" -gt 0
+          done
+          env -u PGOPTIONS -u PGHOSTADDR -u PGSERVICE -u PGSERVICEFILE PGPASSWORD="$SEP_RUN_PW" psql -X -h 127.0.0.1 -p 5432 -U sanad -d c4_owner_restore -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -f tests/security/g1-c4/b02-runtime-write-baseline.sql > "$b02a/runtime.log" 2>&1 || { cat "$b02a/runtime.log"; exit 1; }
+          grep -Fxq 'B02_BASELINE_ROLLBACK_COMPLETE' "$b02a/runtime.log"
+          grep -Eo 'B02_(EXPOSURE|DENIAL|EXTRA_DENIAL|CASCADE_DENIAL)\|[^[:space:]]+' /tmp/c4-catalog-artifacts/b02-baseline/runtime.log | sort > "$b02a/source.matrix"
+          grep -Eo 'B02_(EXPOSURE|DENIAL|EXTRA_DENIAL|CASCADE_DENIAL)\|[^[:space:]]+' "$b02a/runtime.log" | sort > "$b02a/restored.matrix"
+          diff -u "$b02a/source.matrix" "$b02a/restored.matrix"
+          test "$(wc -l < "$b02a/restored.matrix")" = '43'
+          b02_snapshot c4_owner_restore "$b02a/after"
+          for tbl in "${tables[@]}"; do
+            for suffix in sha256 count acl column-acl; do
+              diff -u "$b02a/restored.$tbl.$suffix" "$b02a/after.$tbl.$suffix"
+            done
+          done
+          echo 'B02A_POPULATED_RESTORE=PASS (11 catalog hashes/ACLs; 15 original + 8 extra denials; 20 exposures remain)' | tee "$b02a/result.log"
           cleanup
           created=0
           trap - EXIT
