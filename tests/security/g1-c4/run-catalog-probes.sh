@@ -17,7 +17,7 @@ other_dbs="$(sudo -u postgres psql -X -A -t -v ON_ERROR_STOP=1 -d postgres -c "S
 [[ "$other_dbs" == "0" ]] || { echo "::error::Other user databases found"; exit 1; }
 test "$(psql_cert -A -t -c "SELECT current_setting('server_version_num')::int/10000")" = "17" || { echo "::error::PostgreSQL 17 required"; exit 1; }
 test "$(psql_cert -A -t -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=current_database()")" = "sanad_migrator" || { echo "::error::Certification database is not migrator-owned"; exit 1; }
-test "$(psql_cert -A -t -c "SELECT EXISTS (SELECT 1 FROM public.flyway_schema_history WHERE version='20261111.1' AND success)")" = "t" || { echo "::error::Flyway chain head not found"; exit 1; }
+test "$(psql_cert -A -t -c "SELECT EXISTS (SELECT 1 FROM public.flyway_schema_history WHERE version='20261218.1' AND success)")" = "t" || { echo "::error::Flyway chain head not found"; exit 1; }
 
 # Catalog inventory: no secrets or tenant row contents. Keep full output as evidence.
 psql_cert -P pager=off -f - >"$ART/catalog.txt" <<'SQL'

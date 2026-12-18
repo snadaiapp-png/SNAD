@@ -64,7 +64,7 @@ LOCS="filesystem:$MIG_LOC,filesystem:$VEN_LOC"
 # advance the watermark 20261117.2 -> 20261118.2. Recorded per watermark
 # policy; no silent value bump.
 # C4 reference-catalog ACL migration (2026-12-14); exact new head.
-EXPECTED_HEAD="20261217.3"
+EXPECTED_HEAD="20261218.1"
 ART="${SEP_ARTIFACTS:-/tmp/separation-cert-artifacts}"
 # Evidence must be isolated to this run; never follow an existing symlink
 # or overwrite previous certification evidence on a reused host.
@@ -784,25 +784,26 @@ else
   record S9_NO_INHERITED_BYPASS "0" "$s9_bypass" "member-role privilege bypass detected"
   fail
 fi
-# 9.5 live DML proof on the audit ledger as the runtime: INSERT allowed,
-#     UPDATE/DELETE/TRUNCATE denied with a real SQLSTATE
-expect_pass  S9_AUDIT_INSERT "$SEP_DB" "INSERT INTO public.platform_audit_logs (id,actor_tenant_id,action,resource_type,resource_id,result,created_at) VALUES ('$AL','$TA','SEP_CERT_PROBE','separation_cert','s9','SUCCESS',now())" "$TA"
-expect_value S9_AUDIT_PRESENT "$SEP_DB" "SELECT count(*) FROM public.platform_audit_logs WHERE id='$AL'" "1" "$TA"
+# 9.5 Phase B: plain runtime cannot forge audit evidence. Legitimate audit
+# writes are exercised by application compatibility tests through the signed,
+# transaction-bound administrative writer path.
+expect_deny  S9_AUDIT_INSERT "$SEP_DB" "INSERT INTO public.platform_audit_logs (id,actor_tenant_id,action,resource_type,resource_id,result,created_at) VALUES ('$AL','$TA','SEP_CERT_PROBE','separation_cert','s9','SUCCESS',now())" "$TA"
+expect_value S9_AUDIT_ABSENT "$SEP_DB" "SELECT count(*) FROM public.platform_audit_logs WHERE id='$AL'" "0" "$TA"
 expect_deny  S9_AUDIT_UPDATE "$SEP_DB" "UPDATE public.platform_audit_logs SET reason='FORCED' WHERE id='$AL'" "$TA"
 expect_deny  S9_AUDIT_DELETE "$SEP_DB" "DELETE FROM public.platform_audit_logs WHERE id='$AL'" "$TA"
 expect_deny  S9_AUDIT_TRUNCATE "$SEP_DB" "TRUNCATE TABLE public.platform_audit_logs" "$TA"
 # 9.6 live TRUNCATE denial on the subscription ledger (complements S6)
 expect_deny  S9_SUB_TRUNCATE "$SEP_DB" "TRUNCATE TABLE public.subscription_commands" "$TA"
-# 9.7 admin-confirmed ledger integrity: the audit row is preserved verbatim
-s9_integrity=$(admin postgres "$SEP_DB" "SELECT (SELECT count(*) FROM public.platform_audit_logs WHERE id='$AL' AND action='SEP_CERT_PROBE' AND result='SUCCESS' AND reason IS NULL)||'|'||(SELECT count(*) FROM public.platform_audit_logs)") || die S9 "admin audit-ledger integrity query failed"
-if [ "$s9_integrity" = "1|1" ]; then
-  record S9_ADMIN_AUDIT_INTEGRITY "1|1" "$s9_integrity" "admin-confirmed append-only audit row preserved verbatim"
+# 9.7 admin confirms the forged row was never persisted.
+s9_integrity=$(admin postgres "$SEP_DB" "SELECT count(*) FROM public.platform_audit_logs WHERE id='$AL'") || die S9 "admin audit-ledger integrity query failed"
+if [ "$s9_integrity" = "0" ]; then
+  record S9_ADMIN_AUDIT_INTEGRITY "0" "$s9_integrity" "admin-confirmed forged audit row absent"
 else
-  record S9_ADMIN_AUDIT_INTEGRITY "1|1" "$s9_integrity" "audit row missing, modified or extra rows present"
+  record S9_ADMIN_AUDIT_INTEGRITY "0" "$s9_integrity" "forged audit row unexpectedly persisted"
   fail
 fi
-[ $FAILURES -eq 0 ] || die S9 "append-only enforcement matrix failed"
-gate S9 "PASS: runtime identity+membership contract; effective+inherited ACL append-only on both ledgers; live INSERT allowed, UPDATE/DELETE/TRUNCATE denied (42501)"
+[ $FAILURES -eq 0 ] || die S9 "audit enforcement matrix failed"
+gate S9 "PASS: plain runtime audit INSERT/UPDATE/DELETE/TRUNCATE denied (42501); forged row absent; signed writer compatibility is certified separately"
 
 # ============================================================================
 # S8 — verdict
