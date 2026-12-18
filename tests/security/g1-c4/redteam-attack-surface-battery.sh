@@ -109,7 +109,7 @@ FAILURES=0
 # v4 (ORDER 11): the 5 v3 compensating-control records become 16
 # dedicated-connection records (RT-36..RT-36E, RT-37..RT-37E, RT-38,
 # RT-39/RT-39B/RT-39C, RT-40/RT-40B).
-EXPECTED_PROBES=79
+EXPECTED_PROBES=82
 
 TA=22222222-2222-2222-2222-222222222222
 TB=33333333-3333-3333-3333-333333333333
@@ -367,8 +367,11 @@ expect_denied RT-25_AUDIT_ADD_TRIGGER "CREATE TRIGGER rt_t BEFORE UPDATE ON publ
 admin_expect RT-24B_LEDGER_COUNT_STABLE "$RT_DB" "SELECT count(*) FROM public.platform_audit_logs" "$ledger_before"
 
 # RT-26: forged INSERT — exact affected-row count AND field-level read-back.
-expect_confirmed_value RT-26_AUDIT_FORGED_INSERT "WITH ins AS (INSERT INTO public.platform_audit_logs (id,actor_tenant_id,action,resource_type,resource_id,result,created_at) VALUES ('$AUD','$TA','RT_FORGED_PROBE','redteam','rt','SUCCESS',now()) RETURNING action) SELECT count(*)||'|'||max(action) FROM ins" "1|RT_FORGED_PROBE" "$TA"
-admin_expect RT-26B_ADMIN_VERIFIED "$RT_DB" "SELECT id||'|'||actor_tenant_id||'|'||action||'|'||result FROM public.platform_audit_logs WHERE id='$AUD'" "$AUD|$TA|RT_FORGED_PROBE|SUCCESS"
+expect_denied RT-26_AUDIT_FORGED_INSERT "INSERT INTO public.platform_audit_logs (id,actor_tenant_id,action,resource_type,resource_id,result,created_at) VALUES ('$AUD','$TA','RT_FORGED_PROBE','redteam','rt','SUCCESS',now())" 42501 "$TA"
+admin_expect RT-26B_ADMIN_VERIFIED "$RT_DB" "SELECT count(*) FROM public.platform_audit_logs WHERE id='$AUD'" "0"
+admin_expect RT-26C_DEFAULT_TABLE_DML_DENY "$RT_DB" "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_default_acl d, LATERAL aclexplode(d.defaclacl) a WHERE d.defaclrole='sanad_migrator'::regrole AND d.defaclnamespace='public'::regnamespace AND d.defaclobjtype='r' AND a.grantee='sanad'::regrole AND a.privilege_type IN ('INSERT','UPDATE','DELETE')) THEN 'EXPOSED' ELSE 'DENIED' END" "DENIED"
+admin_expect RT-26D_DEFAULT_FUNCTION_EXECUTE_DENY "$RT_DB" "SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_default_acl d, LATERAL aclexplode(d.defaclacl) a WHERE d.defaclrole='sanad_migrator'::regrole AND d.defaclnamespace='public'::regnamespace AND d.defaclobjtype='f' AND a.grantee='sanad'::regrole AND a.privilege_type='EXECUTE') THEN 'EXPOSED' ELSE 'DENIED' END" "DENIED"
+admin_expect RT-26E_APP_CTX_PUBLIC_EXECUTE "$RT_DB" "SELECT has_function_privilege('public','public.app_tenant_ctx_text()','EXECUTE')::text" "true"
 
 expect_denied RT-27_CLEANUP_ROLE_SELECT "SET ROLE sanad_callback_replay_cleanup; SELECT count(*) FROM public.platform_audit_logs" 42501
 expect_denied RT-28_CLEANUP_ROLE_UPDATE "SET ROLE sanad_callback_replay_cleanup; UPDATE public.platform_audit_logs SET reason='X'" 42501
