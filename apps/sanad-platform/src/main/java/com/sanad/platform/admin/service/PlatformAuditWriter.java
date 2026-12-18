@@ -2,6 +2,7 @@ package com.sanad.platform.admin.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sanad.platform.security.rls.AdministrativeWriteContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -78,6 +79,7 @@ public class PlatformAuditWriter {
             String correlationId,
             Instant timestamp
     ) {
+        AdministrativeWriteContext.bind(jdbcTemplate, "platform_audit_logs", "insert");
         jdbcTemplate.update(
                 "INSERT INTO platform_audit_logs "
                         + "(id, actor_tenant_id, actor_user_id, target_tenant_id, action, resource_type, "
