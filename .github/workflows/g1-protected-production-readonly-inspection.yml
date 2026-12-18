@@ -1,0 +1,155 @@
+name: G1 Protected Production Read-Only Inspection
+
+on:
+  workflow_dispatch:
+    inputs:
+      authorized_sha:
+        description: Exact authorized main SHA from G1-PROD-VERIFY-20261218-01
+        required: true
+        default: d354214545a47c0e90407d49a9c756039dc04a3c
+      authorization_id:
+        description: Protected production verification authorization ID
+        required: true
+        default: G1-PROD-VERIFY-20261218-01
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g1-protected-production-readonly-inspection
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    name: Phase A — production catalog inspection (read-only)
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 20
+    env:
+      AUDIT_DATABASE_URL: ${{ secrets.PROD_RELEASE_AUDIT_URL }}
+      AUDIT_DATABASE_USERNAME: ${{ secrets.PROD_RELEASE_AUDIT_USER }}
+      AUDIT_DATABASE_PASSWORD: ${{ secrets.PROD_RELEASE_AUDIT_PASSWORD }}
+      AUTHORIZED_SHA: ${{ inputs.authorized_sha }}
+      AUTHORIZATION_ID: ${{ inputs.authorization_id }}
+      EXPECTED_AUTHORIZATION_ID: G1-PROD-VERIFY-20261218-01
+      EXPECTED_AUTHORIZED_SHA: d354214545a47c0e90407d49a9c756039dc04a3c
+
+    steps:
+      - name: Fail closed on authorization and target
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$AUTHORIZATION_ID" = "$EXPECTED_AUTHORIZATION_ID" || {
+            echo "::error::Unexpected authorization ID"; exit 1;
+          }
+          test "$AUTHORIZED_SHA" = "$EXPECTED_AUTHORIZED_SHA" || {
+            echo "::error::Authorized SHA differs from the approved baseline"; exit 1;
+          }
+          for name in AUDIT_DATABASE_URL AUDIT_DATABASE_USERNAME AUDIT_DATABASE_PASSWORD; do
+            test -n "${!name:-}" || { echo "::error::$name is required"; exit 1; }
+          done
+          case "$AUDIT_DATABASE_USERNAME" in
+            sanad_release_auditor|sanad_release_auditor.*) ;;
+            *) echo "::error::Dedicated release auditor identity is required"; exit 1 ;;
+          esac
+
+      - name: Verify authorized SHA is still reachable on main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main > "$RUNNER_TEMP/main-ref"
+          main_sha="$(awk '{print $1}' "$RUNNER_TEMP/main-ref")"
+          test -n "$main_sha"
+          if [ "$main_sha" != "$AUTHORIZED_SHA" ]; then
+            echo "::error::Current main HEAD ($main_sha) differs from authorized baseline ($AUTHORIZED_SHA). New authorization required."
+            exit 1
+          fi
+          echo "MAIN_SHA=$main_sha"
+
+      - name: Checkout exact authorized baseline
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.authorized_sha }}
+          fetch-depth: 1
+
+      - name: Install PostgreSQL client
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client >/dev/null
+
+      - name: Enforce read-only session and verify Flyway
+        shell: bash
+        env:
+          PGOPTIONS: "-c default_transaction_read_only=on -c statement_timeout=15000 -c lock_timeout=3000"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/g1-phase-a"
+          bash scripts/production/verify-flyway.sh 2>&1 | tee "$RUNNER_TEMP/g1-phase-a/flyway-audit.log"
+
+      - name: Capture sanitized database identity and security catalog
+        shell: bash
+        env:
+          PGOPTIONS: "-c default_transaction_read_only=on -c statement_timeout=15000 -c lock_timeout=3000"
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/g1-phase-a"
+          uri="${AUDIT_DATABASE_URL#jdbc:}"
+          export PGPASSWORD="$AUDIT_DATABASE_PASSWORD"
+          export PGSSLMODE=require
+
+          psql_ro() {
+            psql --dbname="$uri" --username="$AUDIT_DATABASE_USERNAME"               --no-psqlrc --set=ON_ERROR_STOP=1 --csv --command="$1"
+          }
+
+          # Identity: system_identifier is intentionally not exposed because the
+          # least-privilege auditor must not be granted pg_control access merely
+          # for evidence collection. Database/role/server identity is sufficient
+          # for this Phase-A checkpoint and is bound to the protected secret target.
+          psql_ro "SELECT current_database() AS database_name, current_user AS connected_role, current_setting('server_version') AS server_version, inet_server_addr()::text AS server_addr, inet_server_port() AS server_port, current_setting('transaction_read_only') AS transaction_read_only;" > "$out/database-identity.csv"
+
+          psql_ro "SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls FROM pg_roles WHERE rolname IN ('sanad_release_auditor','sanad','sanad_migrator') ORDER BY rolname;" > "$out/roles.csv"
+
+          psql_ro "SELECT n.nspname AS schema_name, c.relname AS object_name, c.relkind, pg_get_userbyid(c.relowner) AS owner, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS force_rls, COALESCE(array_to_string(c.relacl, E'\\n'),'') AS acl FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','S') ORDER BY c.relkind,c.relname;" > "$out/relations-acl-rls.csv"
+
+          psql_ro "SELECT schemaname, tablename, policyname, permissive, roles::text, cmd, COALESCE(qual,''), COALESCE(with_check,'') FROM pg_policies WHERE schemaname='public' ORDER BY tablename,policyname;" > "$out/rls-policies.csv"
+
+          psql_ro "SELECT n.nspname AS schema_name, p.proname, pg_get_function_identity_arguments(p.oid) AS identity_args, pg_get_userbyid(p.proowner) AS owner, p.prosecdef AS security_definer, COALESCE(array_to_string(p.proacl, E'\\n'),'') AS acl, COALESCE(array_to_string(p.proconfig, E'\\n'),'') AS proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.prosecdef ORDER BY p.proname,identity_args;" > "$out/security-definer.csv"
+
+          psql_ro "SELECT defaclrole::regrole::text AS grantor, COALESCE(defaclnamespace::regnamespace::text,'') AS schema_name, defaclobjtype, COALESCE(array_to_string(defaclacl, E'\\n'),'') AS acl FROM pg_default_acl ORDER BY grantor,schema_name,defaclobjtype;" > "$out/default-acl.csv"
+
+          psql_ro "SELECT installed_rank, version, description, type, script, checksum, installed_by, success FROM public.flyway_schema_history ORDER BY installed_rank;" > "$out/flyway-history.csv"
+
+          unset PGPASSWORD
+          grep -q ',on$' "$out/database-identity.csv" || {
+            echo "::error::Read-only transaction enforcement was not observed"; exit 1;
+          }
+
+      - name: Write SHA-bound Phase A manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/g1-phase-a"
+          {
+            echo "authorization_id=$AUTHORIZATION_ID"
+            echo "authorized_sha=$AUTHORIZED_SHA"
+            echo "workflow_run_id=$GITHUB_RUN_ID"
+            echo "workflow_run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "repository=$GITHUB_REPOSITORY"
+            echo "actor=$GITHUB_ACTOR"
+            echo "phase=A_READ_ONLY"
+            echo "writes_authorized=false"
+            echo "migration_authorized_in_this_workflow=false"
+            echo "deployment_authorized_in_this_workflow=false"
+            echo "captured_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$out/manifest.txt"
+          (cd "$out" && sha256sum *.csv flyway-audit.log manifest.txt > SHA256SUMS.txt)
+
+      - name: Upload Phase A evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: g1-protected-production-phase-a-${{ github.run_id }}
+          path: ${{ runner.temp }}/g1-phase-a/
+          if-no-files-found: error
+          retention-days: 90
