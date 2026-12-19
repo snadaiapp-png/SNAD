@@ -370,4 +370,9 @@ jobs:
           echo "execution mode:  ${{ github.event.inputs.execution_mode }}"
           echo "flyway version:  11.7.2 (pinned)"
           echo "identity:        sanad_migrator (exact-match pre-flight)"
-          echo "all pre/post catalog assertions: PASS (fail-closed)"
+          if [ "${{ github.event.inputs.execution_mode }}" = "preflight-only" ]; then
+            echo "pre-flight assertions: PASS (fail-closed)"
+            echo "migration/post-flight assertions: NOT RUN (preflight-only)"
+          else
+            echo "pre/post catalog assertions: PASS (fail-closed)"
+          fi
