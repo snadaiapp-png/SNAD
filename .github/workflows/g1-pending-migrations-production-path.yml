@@ -384,7 +384,7 @@ jobs:
           VALUES
             ('22222222-2222-2222-2222-222222222222','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','PENDING_PATH_TEST_INSERT','MIGRATION_TEST','SUCCESS',now());
           COMMIT;
-SQL
+          SQL
           [ "$(head -1 /tmp/a2-signed.out)" = "t" ] || { echo "::error::signed admin scope was not confirmed"; cat /tmp/a2-signed.out /tmp/e.txt; exit 1; }
           record "A2_SIGNED_INSERT" "PASS" "PASS"
           for op in "UPDATE public.platform_audit_logs SET action='tamper'" "DELETE FROM public.platform_audit_logs WHERE action='PENDING_PATH_TEST_INSERT'" "TRUNCATE public.platform_audit_logs"; do
