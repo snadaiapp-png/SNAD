@@ -357,10 +357,36 @@ jobs:
           matrix_self=$(run_pw "$SEP_DB" "SELECT has_table_privilege('public.platform_audit_logs','SELECT')||'|'||has_table_privilege('public.platform_audit_logs','INSERT')||'|'||has_table_privilege('public.platform_audit_logs','UPDATE')||'|'||has_table_privilege('public.platform_audit_logs','DELETE')||'|'||has_table_privilege('public.platform_audit_logs','TRUNCATE')")
           [ "$matrix_self" = "true|true|false|false|false" ] || { echo "::error::self ACL matrix=$matrix_self"; exit 1; }
           record "A2_SELF_VIEW_ACL_MATRIX" "true|true|false|false|false" "$matrix_self"
-          # live DML: INSERT allowed
-          run_pw "$SEP_DB" "INSERT INTO public.platform_audit_logs (id, actor_tenant_id, actor_user_id, action, resource_type, result, created_at) VALUES ('22222222-2222-2222-2222-222222222222','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','PENDING_PATH_TEST_INSERT','MIGRATION_TEST','SUCCESS',now())" >/dev/null 2>/tmp/e.txt \
-            || { echo "::error::live INSERT failed"; cat /tmp/e.txt; exit 1; }
-          record "A2_LIVE_INSERT" "PASS" "ok"
+          # C4 Phase B contract: direct runtime INSERT is denied by the B02B
+          # statement trigger even though INSERT remains present in the table ACL.
+          if run_pw "$SEP_DB" "INSERT INTO public.platform_audit_logs (id, actor_tenant_id, actor_user_id, action, resource_type, result, created_at) VALUES ('22222222-2222-2222-2222-222222222222','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','PENDING_PATH_TEST_DIRECT_INSERT','MIGRATION_TEST','SUCCESS',now())" >/dev/null 2>/tmp/e.txt; then
+            record "A2_DIRECT_INSERT_DENIED" "DENY(42501)" "FAIL(allowed)"; exit 1
+          else
+            st=$(sed -nE 's/^.*ERROR:[[:space:]]+([0-9A-Z]{5}):.*$/\1/p' /tmp/e.txt | head -1)
+            [ "$st" = "42501" ] || { echo "::error::direct INSERT sqlstate=$st"; cat /tmp/e.txt; exit 1; }
+            record "A2_DIRECT_INSERT_DENIED" "DENY(42501)" "DENY(42501)"
+          fi
+          # Legitimate audit write: bind the transaction-scoped signed B02B
+          # scope using the disposable key provisioned by this isolated run,
+          # then INSERT in the same backend and transaction.
+          PGPASSWORD="$SEP_RUN_PW" psql -X -h "$SEP_PGHOST" -p "$SEP_PGPORT" -U sanad -d "$SEP_DB" \
+            -v ON_ERROR_STOP=1 -v key="$SEP_CTX_KEY" -qAt <<'SQL' >/tmp/a2-signed.out 2>/tmp/e.txt
+          BEGIN;
+          WITH slot AS (
+            SELECT txid_current()::text AS txid, pg_backend_pid()::text AS pid
+          ), sig AS (
+            SELECT encode(hmac(convert_to('B02B:platform_audit_logs:insert:'||txid||':'||pid,'UTF8'), decode(:'key','hex'),'sha256'),'hex') AS mac
+            FROM slot
+          )
+          SELECT public.app_bind_admin_write_ctx('platform_audit_logs:insert', mac) FROM sig;
+          INSERT INTO public.platform_audit_logs
+            (id, actor_tenant_id, actor_user_id, action, resource_type, result, created_at)
+          VALUES
+            ('22222222-2222-2222-2222-222222222222','00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000010','PENDING_PATH_TEST_INSERT','MIGRATION_TEST','SUCCESS',now());
+          COMMIT;
+SQL
+          [ "$(head -1 /tmp/a2-signed.out)" = "t" ] || { echo "::error::signed admin scope was not confirmed"; cat /tmp/a2-signed.out /tmp/e.txt; exit 1; }
+          record "A2_SIGNED_INSERT" "PASS" "PASS"
           for op in "UPDATE public.platform_audit_logs SET action='tamper'" "DELETE FROM public.platform_audit_logs WHERE action='PENDING_PATH_TEST_INSERT'" "TRUNCATE public.platform_audit_logs"; do
             opname=$(echo "$op" | awk '{print $1}')
             if run_pw "$SEP_DB" "$op" 2>/tmp/e.txt; then
