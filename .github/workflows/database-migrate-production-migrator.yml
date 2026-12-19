@@ -54,6 +54,14 @@ on:
         description: "Type 'separated' to declare the target topology (Supabase blocks persistent custom GUCs; the declaration rides with this authorized dispatch)"
         required: true
         default: ""
+      execution_mode:
+        description: "Execution mode: preflight-only checks readiness and stops before Flyway migrate"
+        required: true
+        type: choice
+        options:
+          - preflight-only
+          - migrate
+        default: preflight-only
 
 permissions:
   contents: read
@@ -109,6 +117,12 @@ jobs:
             exit 1
           fi
           echo "run bound to G8-approved SHA: $APPROVED"
+          MODE="${{ github.event.inputs.execution_mode }}"
+          if [ "$MODE" != "preflight-only" ] && [ "$MODE" != "migrate" ]; then
+            echo "::error::invalid execution_mode $MODE"
+            exit 1
+          fi
+          echo "execution mode: $MODE"
           echo "expected chain head: ${{ github.event.inputs.expected_head }}"
 
       - name: Checkout (pinned to the approved SHA)
@@ -217,7 +231,17 @@ jobs:
           set -euo pipefail
           /tmp/flyway/flyway info
 
+      - name: Preflight-only checkpoint — stop before any migration write
+        if: ${{ github.event.inputs.execution_mode == 'preflight-only' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "PRE-FLIGHT=PASS"
+          echo "preflight-only selected; stopping before Flyway migrate"
+          echo "No migration/DDL/DML executed by this run."
+
       - name: Flyway migrate (as sanad_migrator, validation STRICT)
+        if: ${{ github.event.inputs.execution_mode == 'migrate' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -226,6 +250,7 @@ jobs:
           /tmp/flyway/flyway migrate
 
       - name: Flyway validate + enforce the expected chain head (after)
+        if: ${{ github.event.inputs.execution_mode == 'migrate' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -245,6 +270,7 @@ jobs:
           echo "chain head verified: $ACTUAL_HEAD"
 
       - name: "Post-flight — catalog assertions (ownership, append-only ledger, FORCE RLS, runtime denials — fail closed)"
+        if: ${{ github.event.inputs.execution_mode == 'migrate' }}
         shell: bash
         env:
           PGUSER: ${{ secrets.PROD_FLYWAY_MIGRATOR_USER }}
@@ -334,12 +360,19 @@ jobs:
           SQL
 
       - name: Evidence summary
+        if: ${{ always() }}
         shell: bash
         run: |
           echo "=== production migration evidence summary ==="
           echo "approved_sha:    ${{ github.event.inputs.approved_sha }}"
           echo "dispatched sha:  ${{ github.sha }}"
           echo "expected head:   ${{ github.event.inputs.expected_head }}"
+          echo "execution mode:  ${{ github.event.inputs.execution_mode }}"
           echo "flyway version:  11.7.2 (pinned)"
           echo "identity:        sanad_migrator (exact-match pre-flight)"
-          echo "all pre/post catalog assertions: PASS (fail-closed)"
+          if [ "${{ github.event.inputs.execution_mode }}" = "preflight-only" ]; then
+            echo "pre-flight assertions: PASS (fail-closed)"
+            echo "migration/post-flight assertions: NOT RUN (preflight-only)"
+          else
+            echo "pre/post catalog assertions: PASS (fail-closed)"
+          fi
