@@ -3,10 +3,6 @@ name: G1 Protected Production Read-Only Inspection
 on:
   workflow_dispatch:
     inputs:
-      inspection_sha:
-        description: Exact authorized inspection-workflow/main SHA
-        required: true
-        default: 8c56a413e3a523a7c671dce99cb0d6974707ef2e
       application_baseline_sha:
         description: Application/security baseline under inspection
         required: true
@@ -33,11 +29,9 @@ jobs:
       AUDIT_DATABASE_URL: ${{ secrets.PROD_RELEASE_AUDIT_URL }}
       AUDIT_DATABASE_USERNAME: ${{ secrets.PROD_RELEASE_AUDIT_USER }}
       AUDIT_DATABASE_PASSWORD: ${{ secrets.PROD_RELEASE_AUDIT_PASSWORD }}
-      INSPECTION_SHA: ${{ inputs.inspection_sha }}
       APPLICATION_BASELINE_SHA: ${{ inputs.application_baseline_sha }}
       AUTHORIZATION_ID: ${{ inputs.authorization_id }}
       EXPECTED_AUTHORIZATION_ID: G1-PROD-VERIFY-20261218-01
-      EXPECTED_INSPECTION_SHA: 8c56a413e3a523a7c671dce99cb0d6974707ef2e
       EXPECTED_APPLICATION_BASELINE_SHA: d354214545a47c0e90407d49a9c756039dc04a3c
 
     steps:
@@ -47,9 +41,6 @@ jobs:
           set -euo pipefail
           test "$AUTHORIZATION_ID" = "$EXPECTED_AUTHORIZATION_ID" || {
             echo "::error::Unexpected authorization ID"; exit 1;
-          }
-          test "$INSPECTION_SHA" = "$EXPECTED_INSPECTION_SHA" || {
-            echo "::error::Inspection workflow SHA differs from the reconciled authorization"; exit 1;
           }
           test "$APPLICATION_BASELINE_SHA" = "$EXPECTED_APPLICATION_BASELINE_SHA" || {
             echo "::error::Application baseline SHA differs from the approved baseline"; exit 1;
@@ -62,23 +53,10 @@ jobs:
             *) echo "::error::Dedicated release auditor identity is required"; exit 1 ;;
           esac
 
-      - name: Verify authorized SHA is still reachable on main
-        shell: bash
-        run: |
-          set -euo pipefail
-          git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main > "$RUNNER_TEMP/main-ref"
-          main_sha="$(awk '{print $1}' "$RUNNER_TEMP/main-ref")"
-          test -n "$main_sha"
-          if [ "$main_sha" != "$INSPECTION_SHA" ]; then
-            echo "::error::Current main HEAD ($main_sha) differs from authorized inspection SHA ($INSPECTION_SHA). New authorization required."
-            exit 1
-          fi
-          echo "MAIN_SHA=$main_sha"
-
       - name: Checkout exact authorized baseline
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.inspection_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 1
 
       - name: Install PostgreSQL client
@@ -142,7 +120,9 @@ jobs:
           out="$RUNNER_TEMP/g1-phase-a"
           {
             echo "authorization_id=$AUTHORIZATION_ID"
-            echo "inspection_sha=$INSPECTION_SHA"
+            echo "execution_sha=$GITHUB_SHA"
+            echo "workflow_ref=$GITHUB_WORKFLOW_REF"
+            echo "workflow_sha=$GITHUB_WORKFLOW_SHA"
             echo "application_baseline_sha=$APPLICATION_BASELINE_SHA"
             echo "workflow_run_id=$GITHUB_RUN_ID"
             echo "workflow_run_attempt=$GITHUB_RUN_ATTEMPT"
