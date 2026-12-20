@@ -98,16 +98,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ github.event.inputs.confirm }}" != "migrate-as-migrator" ]; then
+          if [ "$CONFIRM" != "migrate-as-migrator" ]; then
             echo "::error::typed confirmation missing"
             exit 1
           fi
-          if [ "${{ github.event.inputs.confirm_topology }}" != "separated" ]; then
+          if [ "$TOPOLOGY" != "separated" ]; then
             echo "::error::typed topology confirmation missing (expected 'separated') — the production run requires the separated migrator/runtime topology"
             exit 1
           fi
+          CONFIRM="${{ github.event.inputs.confirm }}"
+          TOPOLOGY="${{ github.event.inputs.confirm_topology }}"
           APPROVED="${{ github.event.inputs.approved_sha }}"
           ACTUAL="${{ github.sha }}"
+          echo "binding diagnostics: confirm_length=${#CONFIRM} topology='${TOPOLOGY}' approved_sha_length=${#APPROVED} actual_sha=${ACTUAL}"
           if [ "${#APPROVED}" -ne 40 ]; then
             echo "::error::approved_sha must be the full 40-character commit SHA (got '${APPROVED}')"
             exit 1
@@ -239,6 +242,7 @@ jobs:
           echo "PRE-FLIGHT=PASS"
           echo "preflight-only selected; stopping before Flyway migrate"
           echo "No migration/DDL/DML executed by this run."
+          touch "$RUNNER_TEMP/g1_preflight_passed"
 
       - name: Flyway migrate (as sanad_migrator, validation STRICT)
         if: ${{ github.event.inputs.execution_mode == 'migrate' }}
@@ -371,8 +375,12 @@ jobs:
           echo "flyway version:  11.7.2 (pinned)"
           echo "identity:        sanad_migrator (exact-match pre-flight)"
           if [ "${{ github.event.inputs.execution_mode }}" = "preflight-only" ]; then
-            echo "pre-flight assertions: PASS (fail-closed)"
+            if [ -f "$RUNNER_TEMP/g1_preflight_passed" ]; then
+              echo "pre-flight assertions: PASS (fail-closed)"
+            else
+              echo "pre-flight assertions: NOT PASSED"
+            fi
             echo "migration/post-flight assertions: NOT RUN (preflight-only)"
           else
-            echo "pre/post catalog assertions: PASS (fail-closed)"
+            echo "migration mode selected; rely on step conclusions for pre/post assertion status"
           fi
