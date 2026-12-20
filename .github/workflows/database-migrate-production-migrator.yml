@@ -244,6 +244,134 @@ jobs:
           echo "No migration/DDL/DML executed by this run."
           touch "$RUNNER_TEMP/g1_preflight_passed"
 
+      - name: "Pre-migrate guard — exact Production start state + 19-version/checksum + repeatable contract"
+        if: ${{ github.event.inputs.execution_mode == 'migrate' }}
+        shell: bash
+        env:
+          PGUSER: ${{ secrets.PROD_FLYWAY_MIGRATOR_USER }}
+          PGPASSWORD: ${{ secrets.PROD_FLYWAY_MIGRATOR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          EXPECTED_START="20261111.1"
+          EXPECTED_TARGET="20261218.1"
+          EXPECTED_REPEATABLE_DESCRIPTION="finalize hr backfill closure"
+          EXPECTED_REPEATABLE_CHECKSUM="203076732"
+
+          test "${{ github.event.inputs.expected_head }}" = "$EXPECTED_TARGET" || {
+            echo "::error::authorized target must be exactly $EXPECTED_TARGET"; exit 1;
+          }
+
+          PSQL_URL="${FLYWAY_URL/jdbc:postgresql:/postgresql:}"
+          ACTUAL_START="$(psql "$PSQL_URL" -X -At -v ON_ERROR_STOP=1 -c "SELECT version FROM public.flyway_schema_history WHERE success=true AND version IS NOT NULL ORDER BY installed_rank DESC LIMIT 1")"
+          test "$ACTUAL_START" = "$EXPECTED_START" || {
+            echo "::error::Production start head drifted: actual=$ACTUAL_START expected=$EXPECTED_START"; exit 1;
+          }
+
+          INFO_OUT="$(/tmp/flyway/flyway info 2>&1)" || { printf '%s\n' "$INFO_OUT"; echo "::error::flyway info failed"; exit 1; }
+          printf '%s\n' "$INFO_OUT" > "$RUNNER_TEMP/flyway-info-pre-migrate.txt"
+
+          EXPECTED_VERSIONS="$(cat <<'EOF'
+20261113.1
+20261115.1
+20261116.1
+20261116.2
+20261117.1
+20261117.2
+20261118.1
+20261118.2
+20261124.1
+20261124.2
+20261124.3
+20261214.1
+20261215.1
+20261215.2
+20261216.1
+20261217.1
+20261217.2
+20261217.3
+20261218.1
+EOF
+)"
+          ACTUAL_PENDING="$(printf '%s\n' "$INFO_OUT" | awk -F'|' '
+            function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
+            NF >= 7 && trim($2)=="Versioned" && trim($7)=="Pending" {print trim($3)}
+          ')"
+          test "$ACTUAL_PENDING" = "$EXPECTED_VERSIONS" || {
+            echo "::error::Production pending-version contract mismatch"
+            echo "expected:"; printf '%s\n' "$EXPECTED_VERSIONS"
+            echo "actual:"; printf '%s\n' "$ACTUAL_PENDING"
+            exit 1
+          }
+
+          REPEATABLE_PENDING_COUNT="$(printf '%s\n' "$INFO_OUT" | awk -F'|' -v d="$EXPECTED_REPEATABLE_DESCRIPTION" '
+            function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
+            NF >= 7 && trim($2)=="Repeatable" && trim($4)==d && trim($7)=="Pending" {n++}
+            END {print n+0}
+          ')"
+          test "$REPEATABLE_PENDING_COUNT" = "1" || {
+            echo "::error::expected exactly one Pending repeatable '$EXPECTED_REPEATABLE_DESCRIPTION' (got $REPEATABLE_PENDING_COUNT)"; exit 1;
+          }
+
+          python3 - <<'PY'
+          import pathlib, re, sys, zlib
+          roots = [
+              pathlib.Path("apps/sanad-platform/src/main/resources/db/migration"),
+              pathlib.Path("apps/sanad-platform/src/main/resources/db/vendor/postgresql"),
+          ]
+          expected = {
+              "20261113.1": -1883549239,
+              "20261115.1": 1650876227,
+              "20261116.1": 146644182,
+              "20261116.2": 1672582986,
+              "20261117.1": 1731936371,
+              "20261117.2": 540783876,
+              "20261118.1": 255485360,
+              "20261118.2": -1618536842,
+              "20261124.1": -663381022,
+              "20261124.2": 1610716926,
+              "20261124.3": 1151735608,
+              "20261214.1": 199349916,
+              "20261215.1": -817531220,
+              "20261215.2": -546474966,
+              "20261216.1": 2035178906,
+              "20261217.1": 93865420,
+              "20261217.2": 641477823,
+              "20261217.3": -2118804642,
+              "20261218.1": -916644846,
+          }
+          def flyway_crc(path):
+              crc = 0
+              with path.open("r", encoding="utf-8", newline=None) as fh:
+                  for line in fh:
+                      line = line.rstrip("\r\n")
+                      crc = zlib.crc32(line.encode("utf-8"), crc)
+              return crc - 2**32 if crc >= 2**31 else crc
+          found = {}
+          for root in roots:
+              for p in root.glob("V*__*.sql"):
+                  m = re.match(r"V([0-9_]+)__", p.name)
+                  if not m: continue
+                  version = m.group(1).replace("_", ".")
+                  if version in expected:
+                      if version in found:
+                          raise SystemExit(f"duplicate migration version {version}: {found[version]} and {p}")
+                      found[version] = p
+          if set(found) != set(expected):
+              raise SystemExit(f"versioned migration file set mismatch missing={sorted(set(expected)-set(found))} extra={sorted(set(found)-set(expected))}")
+          for version, checksum in expected.items():
+              actual = flyway_crc(found[version])
+              if actual != checksum:
+                  raise SystemExit(f"checksum drift {version}: actual={actual} expected={checksum} file={found[version]}")
+          rp = pathlib.Path("apps/sanad-platform/src/main/resources/db/migration/R__finalize_hr_backfill_closure.sql")
+          repeatable = flyway_crc(rp)
+          if repeatable != 203076732:
+              raise SystemExit(f"repeatable checksum drift: actual={repeatable} expected=203076732 file={rp}")
+          print("PRE_MIGRATE_REPO_CHECKSUM_CONTRACT=PASS versioned=19 repeatable=203076732")
+          PY
+
+          echo "PRE_MIGRATE_PRODUCTION_STATE=PASS start=$ACTUAL_START pending_versioned=19 repeatable_pending=1 target=$EXPECTED_TARGET"
+          touch "$RUNNER_TEMP/g1_pre_migrate_guard_passed"
+
       - name: Flyway migrate (as sanad_migrator, validation STRICT)
         if: ${{ github.event.inputs.execution_mode == 'migrate' }}
         shell: bash
