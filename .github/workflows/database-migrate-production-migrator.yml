@@ -98,6 +98,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          CONFIRM="${{ github.event.inputs.confirm }}"
+          TOPOLOGY="${{ github.event.inputs.confirm_topology }}"
+          APPROVED="${{ github.event.inputs.approved_sha }}"
+          ACTUAL="${{ github.sha }}"
+          echo "binding diagnostics: confirm_length=${#CONFIRM} topology='${TOPOLOGY}' approved_sha_length=${#APPROVED} actual_sha=${ACTUAL}"
           if [ "$CONFIRM" != "migrate-as-migrator" ]; then
             echo "::error::typed confirmation missing"
             exit 1
@@ -106,11 +111,6 @@ jobs:
             echo "::error::typed topology confirmation missing (expected 'separated') — the production run requires the separated migrator/runtime topology"
             exit 1
           fi
-          CONFIRM="${{ github.event.inputs.confirm }}"
-          TOPOLOGY="${{ github.event.inputs.confirm_topology }}"
-          APPROVED="${{ github.event.inputs.approved_sha }}"
-          ACTUAL="${{ github.sha }}"
-          echo "binding diagnostics: confirm_length=${#CONFIRM} topology='${TOPOLOGY}' approved_sha_length=${#APPROVED} actual_sha=${ACTUAL}"
           if [ "${#APPROVED}" -ne 40 ]; then
             echo "::error::approved_sha must be the full 40-character commit SHA (got '${APPROVED}')"
             exit 1
