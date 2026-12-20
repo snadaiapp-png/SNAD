@@ -6,13 +6,13 @@
 #            production state (read-only authorized catalog query confirmed
 #            production Flyway = 20261111.1 on 2026-11-14 / 2026-12-01).
 #   Stage B  migrate with -target=20261124.1  -> applies the first 9 of the
-#            17 migrations from the historical production baseline (not a fresh live census).
+#            19 versioned migrations from the current verified production baseline (not a fresh live census).
 #   Operator boundary: provision an ephemeral HMAC tenant-context key into
 #            platform_tenant_ctx_keys + insert the platform_ctx_enforce flag
 #            (the documented change-window control, scripts/ops/tenant-ctx/
 #            provision-ctx-key.sql) — the key is a disposable per-run value,
 #            NEVER a production key-custody certification.
-#   Stage C  migrate to head                  -> applies 20261124.2 + 20261124.3 + 20261214.1 + 20261215.1 + 20261215.2 + 20261216.1 + 20261217.1 + 20261217.2 + 20261218.1.
+#   Stage C  migrate to head                  -> applies 20261124.2 + 20261124.3 + 20261214.1 + 20261215.1 + 20261215.2 + 20261216.1 + 20261217.1 + 20261217.2 + 20261217.3 + 20261218.1.
 #   Assertions per the production-gap order:
 #     1. sanad_control_plane role separation (ORDER 11 contract).
 #     2. platform_audit_logs append-only protection (effective + live DML).
@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   production-path-test:
-    name: 20261111.1 -> 18 pending -> 20261218.1 on isolated PG17 (separated topology)
+    name: 20261111.1 -> 19 versioned pending -> 20261218.1 on isolated PG17 (separated topology)
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -264,10 +264,15 @@ jobs:
           owner_integrity=$(sudo -u postgres psql -X -At -v ON_ERROR_STOP=1 -d "$SEP_DB" -c "SELECT (has_table_privilege('sanad','public.platform_subscription_owners','SELECT') AND NOT has_any_column_privilege('sanad','public.platform_subscription_owners','INSERT') AND NOT has_any_column_privilege('sanad','public.platform_subscription_owners','UPDATE') AND NOT has_table_privilege('sanad','public.platform_subscription_owners','DELETE') AND NOT has_table_privilege('sanad','public.platform_subscription_owners','TRUNCATE'))::text||'|'||(SELECT count(*) FROM pg_constraint WHERE conname IN ('fk_c4_owner_source','fk_c4_source_owner') AND contype='f' AND convalidated AND condeferrable AND condeferred)")
           test "$owner_integrity" = 'true|2' || { echo "::error::C4-ACL-03 integrity=$owner_integrity"; exit 1; }
           echo "C4_OWNER_HISTORICAL_UPGRADE=PASS"
-          echo "PENDING_APPLIED_TOTAL=18" >> "$GITHUB_ENV"
+          expected_versions="'20261113.1','20261115.1','20261116.1','20261116.2','20261117.1','20261117.2','20261118.1','20261118.2','20261124.1','20261124.2','20261124.3','20261214.1','20261215.1','20261215.2','20261216.1','20261217.1','20261217.2','20261217.3','20261218.1'"
+          applied_total=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM flyway_schema_history WHERE success AND version IN ($expected_versions)")
+          test "$applied_total" = "19" || { echo "::error::versioned production-gap rows=$applied_total expected=19"; exit 1; }
+          echo "PENDING_APPLIED_TOTAL=$applied_total" >> "$GITHUB_ENV"
           sudo -u postgres psql -d "$SEP_DB" -At -F"|" -c \
-            "SELECT installed_rank, version, description, checksum, success, execution_time FROM flyway_schema_history WHERE version IN ('20261113.1','20261115.1','20261116.1','20261116.2','20261117.1','20261117.2','20261118.1','20261118.2','20261124.1','20261124.2','20261124.3','20261214.1','20261215.1','20261215.2','20261216.1','20261217.1','20261217.2','20261218.1') ORDER BY installed_rank" \
+            "SELECT installed_rank, version, description, checksum, success, execution_time FROM flyway_schema_history WHERE version IN ($expected_versions) ORDER BY installed_rank" \
             > /tmp/pending-flyway-rows.tsv
+          test "$(wc -l < /tmp/pending-flyway-rows.tsv)" = "19" || { echo "::error::evidence row count mismatch"; cat /tmp/pending-flyway-rows.tsv; exit 1; }
+          grep -F '|20261217.3|c4 b02b signed admin write guard|' /tmp/pending-flyway-rows.tsv >/dev/null || { echo "::error::20261217.3 missing from migration evidence"; exit 1; }
           cat /tmp/pending-flyway-rows.tsv
 
       - name: "Post-state catalog snapshot + delta"
