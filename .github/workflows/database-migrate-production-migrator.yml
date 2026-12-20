@@ -275,10 +275,60 @@ jobs:
             20261117.2 20261118.1 20261118.2 20261124.1 20261124.2 \
             20261124.3 20261214.1 20261215.1 20261215.2 20261216.1 \
             20261217.1 20261217.2 20261217.3 20261218.1)"
-          ACTUAL_PENDING="$(printf '%s\n' "$INFO_OUT" | awk -F'|' '
-            function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
-            NF >= 7 && trim($2)=="Versioned" && trim($6)=="Pending" {print trim($3)}
-          ')"
+          export EXPECTED_REPEATABLE_DESCRIPTION
+          PARSED_INFO="$(python3 - "$RUNNER_TEMP/flyway-info-pre-migrate.txt" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          ansi = re.compile(r"\\x1b\\[[0-?]*[ -/]*[@-~]")
+          lines = [ansi.sub("", line) for line in Path(sys.argv[1]).read_text(encoding="utf-8", errors="strict").splitlines()]
+
+          header = None
+          rows = []
+          for line in lines:
+              if "|" not in line:
+                  continue
+              cells = [cell.strip() for cell in line.split("|")]
+              if cells and cells[0] == "":
+                  cells = cells[1:]
+              if cells and cells[-1] == "":
+                  cells = cells[:-1]
+              if {"Category", "Version", "Description", "State"}.issubset(cells):
+                  header = {name: idx for idx, name in enumerate(cells)}
+                  continue
+              if header is not None and len(cells) >= len(header):
+                  rows.append(cells)
+
+          if header is None:
+              raise SystemExit("Flyway info parser: required header columns not found")
+
+          required = ("Category", "Version", "Description", "State")
+          missing = [name for name in required if name not in header]
+          if missing:
+              raise SystemExit(f"Flyway info parser: missing header columns {missing}")
+
+          pending = [
+              row[header["Version"]]
+              for row in rows
+              if row[header["Category"]] == "Versioned" and row[header["State"]] == "Pending"
+          ]
+          description = os.environ["EXPECTED_REPEATABLE_DESCRIPTION"]
+          repeatable_count = sum(
+              1 for row in rows
+              if row[header["Category"]] == "Repeatable"
+              and row[header["Description"]] == description
+              and row[header["State"]] == "Pending"
+          )
+
+          print("ACTUAL_PENDING=" + ",".join(pending))
+          print(f"REPEATABLE_PENDING_COUNT={repeatable_count}")
+          PY
+          )" || { echo "::error::Flyway info header parser failed"; exit 1; }
+
+          ACTUAL_PENDING_CSV="$(printf '%s\n' "$PARSED_INFO" | sed -n 's/^ACTUAL_PENDING=//p')"
+          ACTUAL_PENDING="$(printf '%s' "$ACTUAL_PENDING_CSV" | tr ',' '\n')"
+          REPEATABLE_PENDING_COUNT="$(printf '%s\n' "$PARSED_INFO" | sed -n 's/^REPEATABLE_PENDING_COUNT=//p')"
+
           test "$ACTUAL_PENDING" = "$EXPECTED_VERSIONS" || {
             echo "::error::Production pending-version contract mismatch"
             echo "expected:"; printf '%s\n' "$EXPECTED_VERSIONS"
@@ -286,11 +336,6 @@ jobs:
             exit 1
           }
 
-          REPEATABLE_PENDING_COUNT="$(printf '%s\n' "$INFO_OUT" | awk -F'|' -v d="$EXPECTED_REPEATABLE_DESCRIPTION" '
-            function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
-            NF >= 7 && trim($2)=="Repeatable" && trim($4)==d && trim($6)=="Pending" {n++}
-            END {print n+0}
-          ')"
           test "$REPEATABLE_PENDING_COUNT" = "1" || {
             echo "::error::expected exactly one Pending repeatable '$EXPECTED_REPEATABLE_DESCRIPTION' (got $REPEATABLE_PENDING_COUNT)"; exit 1;
           }
