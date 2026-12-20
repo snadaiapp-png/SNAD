@@ -270,28 +270,11 @@ jobs:
           INFO_OUT="$(/tmp/flyway/flyway info 2>&1)" || { printf '%s\n' "$INFO_OUT"; echo "::error::flyway info failed"; exit 1; }
           printf '%s\n' "$INFO_OUT" > "$RUNNER_TEMP/flyway-info-pre-migrate.txt"
 
-          EXPECTED_VERSIONS="$(cat <<'EOF'
-20261113.1
-20261115.1
-20261116.1
-20261116.2
-20261117.1
-20261117.2
-20261118.1
-20261118.2
-20261124.1
-20261124.2
-20261124.3
-20261214.1
-20261215.1
-20261215.2
-20261216.1
-20261217.1
-20261217.2
-20261217.3
-20261218.1
-EOF
-)"
+          EXPECTED_VERSIONS="$(printf '%s\\n' \
+            20261113.1 20261115.1 20261116.1 20261116.2 20261117.1 \
+            20261117.2 20261118.1 20261118.2 20261124.1 20261124.2 \
+            20261124.3 20261214.1 20261215.1 20261215.2 20261216.1 \
+            20261217.1 20261217.2 20261217.3 20261218.1)"
           ACTUAL_PENDING="$(printf '%s\n' "$INFO_OUT" | awk -F'|' '
             function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
             NF >= 7 && trim($2)=="Versioned" && trim($7)=="Pending" {print trim($3)}
@@ -313,7 +296,7 @@ EOF
           }
 
           python3 - <<'PY'
-          import pathlib, re, sys, zlib
+          import pathlib, re, zlib
           roots = [
               pathlib.Path("apps/sanad-platform/src/main/resources/db/migration"),
               pathlib.Path("apps/sanad-platform/src/main/resources/db/vendor/postgresql"),
