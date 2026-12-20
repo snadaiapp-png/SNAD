@@ -277,7 +277,7 @@ jobs:
             20261217.1 20261217.2 20261217.3 20261218.1)"
           ACTUAL_PENDING="$(printf '%s\n' "$INFO_OUT" | awk -F'|' '
             function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
-            NF >= 7 && trim($2)=="Versioned" && trim($7)=="Pending" {print trim($3)}
+            NF >= 7 && trim($2)=="Versioned" && trim($6)=="Pending" {print trim($3)}
           ')"
           test "$ACTUAL_PENDING" = "$EXPECTED_VERSIONS" || {
             echo "::error::Production pending-version contract mismatch"
@@ -288,7 +288,7 @@ jobs:
 
           REPEATABLE_PENDING_COUNT="$(printf '%s\n' "$INFO_OUT" | awk -F'|' -v d="$EXPECTED_REPEATABLE_DESCRIPTION" '
             function trim(s){gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s}
-            NF >= 7 && trim($2)=="Repeatable" && trim($4)==d && trim($7)=="Pending" {n++}
+            NF >= 7 && trim($2)=="Repeatable" && trim($4)==d && trim($6)=="Pending" {n++}
             END {print n+0}
           ')"
           test "$REPEATABLE_PENDING_COUNT" = "1" || {
