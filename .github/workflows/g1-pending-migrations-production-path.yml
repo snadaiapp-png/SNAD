@@ -236,7 +236,7 @@ jobs:
           test "$f" = "1" || { echo "::error::enforce flag precondition failed"; exit 1; }
           echo "OPERATOR_BOUNDARY=PASS (ephemeral per-run key; NOT key-custody certification)"
 
-      - name: "Stage C — Flyway applies final 9 pending migrations to head 20261218.1"
+      - name: "Stage C — Flyway applies final 10 versioned pending migrations + repeatable to head 20261218.1"
         shell: bash
         run: |
           set -euo pipefail
@@ -268,6 +268,9 @@ jobs:
           applied_total=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT count(*) FROM flyway_schema_history WHERE success AND version IN ($expected_versions)")
           test "$applied_total" = "19" || { echo "::error::versioned production-gap rows=$applied_total expected=19"; exit 1; }
           echo "PENDING_APPLIED_TOTAL=$applied_total" >> "$GITHUB_ENV"
+          repeatable_checksum=$(sudo -u postgres psql -d "$SEP_DB" -Atqc "SELECT checksum FROM flyway_schema_history WHERE success AND version IS NULL AND description='finalize hr backfill closure' ORDER BY installed_rank DESC LIMIT 1")
+          test "$repeatable_checksum" = "203076732" || { echo "::error::repeatable checksum=$repeatable_checksum expected=203076732"; exit 1; }
+          echo "REPEATABLE_FINALIZE_HR_BACKFILL=PASS checksum=$repeatable_checksum"
           sudo -u postgres psql -d "$SEP_DB" -At -F"|" -c \
             "SELECT installed_rank, version, description, checksum, success, execution_time FROM flyway_schema_history WHERE version IN ($expected_versions) ORDER BY installed_rank" \
             > /tmp/pending-flyway-rows.tsv
