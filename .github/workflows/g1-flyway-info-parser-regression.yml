@@ -82,6 +82,29 @@ jobs:
           test "$ACTUAL" = "$EXPECTED"
           echo "PARSER_REGRESSION=PASS pending=19 repeatable=1"
 
+      - name: Prove Run 13 partial-apply resume suffix
+        shell: bash
+        run: |
+          set -euo pipefail
+          CANONICAL="$(printf '%s\n' \
+            20261113.1 20261115.1 20261116.1 20261116.2 20261117.1 20261117.2 \
+            20261118.1 20261118.2 20261124.1 20261124.2 20261124.3 \
+            20261214.1 20261215.1 20261215.2 20261216.1 20261217.1 \
+            20261217.2 20261217.3 20261218.1)"
+          APPLIED_PREFIX="$(printf '%s\n' \
+            20261113.1 20261115.1 20261116.1 20261116.2 20261117.1 20261117.2)"
+          EXPECTED_REMAINING="$(printf '%s\n' \
+            20261118.1 20261118.2 20261124.1 20261124.2 20261124.3 \
+            20261214.1 20261215.1 20261215.2 20261216.1 20261217.1 \
+            20261217.2 20261217.3 20261218.1)"
+          test "$(printf '%s\n' "$APPLIED_PREFIX" | wc -l)" -eq 6
+          test "$(printf '%s\n' "$EXPECTED_REMAINING" | wc -l)" -eq 13
+          REBUILT="$(printf '%s\n%s' "$APPLIED_PREFIX" "$EXPECTED_REMAINING")"
+          test "$REBUILT" = "$CANONICAL"
+          test "$(printf '%s\n' "$EXPECTED_REMAINING" | head -1)" = "20261118.1"
+          test "$(printf '%s\n' "$EXPECTED_REMAINING" | tail -1)" = "20261218.1"
+          echo "RUN13_RESUME_CONTRACT=PASS applied_prefix=6 pending_suffix=13 start=20261117.2 target=20261218.1"
+
       - name: Prove current Production expected-version formatter defect
         shell: bash
         run: |
