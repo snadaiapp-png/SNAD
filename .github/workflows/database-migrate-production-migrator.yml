@@ -270,7 +270,7 @@ jobs:
           INFO_OUT="$(/tmp/flyway/flyway info 2>&1)" || { printf '%s\n' "$INFO_OUT"; echo "::error::flyway info failed"; exit 1; }
           printf '%s\n' "$INFO_OUT" > "$RUNNER_TEMP/flyway-info-pre-migrate.txt"
 
-          EXPECTED_VERSIONS="$(printf '%s\\n' \
+          EXPECTED_VERSIONS="$(printf '%s\n' \
             20261113.1 20261115.1 20261116.1 20261116.2 20261117.1 \
             20261117.2 20261118.1 20261118.2 20261124.1 20261124.2 \
             20261124.3 20261214.1 20261215.1 20261215.2 20261216.1 \
