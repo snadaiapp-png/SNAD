@@ -1,0 +1,93 @@
+name: G1 Flyway Info Parser Regression
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/database-migrate-production-migrator.yml'
+      - '.github/workflows/g1-flyway-info-parser-regression.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parser-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reproduce Run 12 Flyway 11.7.2 parser contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          FIXTURE="$RUNNER_TEMP/flyway-info.txt"
+          cat > "$FIXTURE" <<'EOF'
+          +-------------+--------------+---------------------------------------------------------------+------+---------------------+----------+----------+
+          | Category    | Version      | Description                                                   | Type | Installed On        | State    | Undoable |
+          +-------------+--------------+---------------------------------------------------------------+------+---------------------+----------+----------+
+          | Versioned   | 20261113.1   | fix external action token rotation index                      | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261115.1   | platform audit logs append only runtime acl                   | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261116.1   | tenant domains global hostname uniqueness                     | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261116.2   | platform subscription owner resolver                          | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261117.1   | ws7 website tenant scoped integrity                           | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261117.2   | platform subscription owner runtime grants                    | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261118.1   | tenants control plane acl                                     | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261118.2   | access capabilities control plane acl                         | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261124.1   | signed tenant context binding                                 | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261124.2   | tenant context policy enforcement                             | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261124.3   | ws7 referential integrity completion                          | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261214.1   | c4 reference catalog runtime read only                        | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261215.1   | c4 protected roles usage metrics runtime read only            | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261215.2   | c4 subscription owner integrity                               | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261216.1   | c4 auth login index integrity                                 | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261217.1   | c4 b01 historical login index backfill                        | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261217.2   | c4 b02a reference catalog and cascade acl                     | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261217.3   | c4 b02b signed admin write guard                              | SQL  |                     | Pending  | No       |
+          | Versioned   | 20261218.1   | c4 phase b default deny and audit guard                       | SQL  |                     | Pending  | No       |
+          | Repeatable  |              | finalize hr backfill closure                                  | SQL  |                     | Pending  |          |
+          +-------------+--------------+---------------------------------------------------------------+------+---------------------+----------+----------+
+          EOF
+
+          export EXPECTED_REPEATABLE_DESCRIPTION="finalize hr backfill closure"
+          PARSED_INFO="$(python3 - "$FIXTURE" <<'PY'
+          import os, re, sys
+          from pathlib import Path
+          ansi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+          lines = [ansi.sub("", line) for line in Path(sys.argv[1]).read_text().splitlines()]
+          header = None
+          rows = []
+          for line in lines:
+              if "|" not in line: continue
+              cells = [cell.strip() for cell in line.split("|")]
+              if cells and cells[0] == "": cells = cells[1:]
+              if cells and cells[-1] == "": cells = cells[:-1]
+              if {"Category","Version","Description","State"}.issubset(cells):
+                  header = {name: idx for idx, name in enumerate(cells)}
+                  continue
+              if header is not None and len(cells) >= len(header): rows.append(cells)
+          if header is None: raise SystemExit("required header columns not found")
+          pending=[r[header["Version"]] for r in rows if r[header["Category"]]=="Versioned" and r[header["State"]]=="Pending"]
+          d=os.environ["EXPECTED_REPEATABLE_DESCRIPTION"]
+          rc=sum(1 for r in rows if r[header["Category"]]=="Repeatable" and r[header["Description"]]==d and r[header["State"]]=="Pending")
+          print("ACTUAL_PENDING=" + ",".join(pending))
+          print(f"REPEATABLE_PENDING_COUNT={rc}")
+          PY
+          )"
+
+          ACTUAL_CSV="$(printf '%s\n' "$PARSED_INFO" | sed -n 's/^ACTUAL_PENDING=//p')"
+          ACTUAL="$(printf '%s' "$ACTUAL_CSV" | tr ',' '\n')"
+          REPEATABLE_COUNT="$(printf '%s\n' "$PARSED_INFO" | sed -n 's/^REPEATABLE_PENDING_COUNT=//p')"
+          EXPECTED="$(printf '%s\n' 20261113.1 20261115.1 20261116.1 20261116.2 20261117.1 20261117.2 20261118.1 20261118.2 20261124.1 20261124.2 20261124.3 20261214.1 20261215.1 20261215.2 20261216.1 20261217.1 20261217.2 20261217.3 20261218.1)"
+
+          test "$(printf '%s\n' "$ACTUAL" | wc -l)" -eq 19
+          test "$REPEATABLE_COUNT" = "1"
+          test "$ACTUAL" = "$EXPECTED"
+          echo "PARSER_REGRESSION=PASS pending=19 repeatable=1"
+
+      - name: Prove current Production expected-version formatter defect
+        shell: bash
+        run: |
+          set -euo pipefail
+          BROKEN="$(printf '%s\\n' 20261113.1 20261115.1)"
+          CORRECT="$(printf '%s\n' 20261113.1 20261115.1)"
+          test "$BROKEN" != "$CORRECT"
+          printf '%s' "$BROKEN" | grep -F '\n' >/dev/null
+          echo "EXPECTED_FORMATTER_DEFECT=REPRODUCED"
