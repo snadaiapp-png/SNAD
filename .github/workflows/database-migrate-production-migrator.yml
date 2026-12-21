@@ -218,7 +218,27 @@ jobs:
                   RAISE EXCEPTION 'PRE-FLIGHT: sanad must NOT be a member of sanad_migrator';
               END IF;
 
-              -- (5) the separated topology must be declared before the chain runs
+              -- (5) ORDER 11 control-plane dependency must exist BEFORE any migration write.
+              -- V20261118.1/.2 require this independent LOGIN identity; checking it here
+              -- prevents a partially-applied Flyway chain when cluster provisioning is absent.
+              SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole
+                INTO v_superuser, v_bypassrls, v_createdb, v_createrole
+                FROM pg_roles
+               WHERE rolname = 'sanad_control_plane' AND rolcanlogin;
+              IF NOT FOUND THEN
+                  RAISE EXCEPTION 'PRE-FLIGHT: required LOGIN role sanad_control_plane is absent — provision ORDER 11 control-plane identity before migration';
+              END IF;
+              IF v_superuser OR v_bypassrls OR v_createdb OR v_createrole THEN
+                  RAISE EXCEPTION 'PRE-FLIGHT: sanad_control_plane violates NO{SUPERUSER,BYPASSRLS,CREATEDB,CREATEROLE} contract';
+              END IF;
+              IF pg_has_role('sanad', 'sanad_control_plane', 'MEMBER')
+                 OR pg_has_role('sanad_control_plane', 'sanad', 'MEMBER')
+                 OR pg_has_role('sanad_control_plane', 'sanad_migrator', 'MEMBER')
+                 OR pg_has_role('sanad_migrator', 'sanad_control_plane', 'MEMBER') THEN
+                  RAISE EXCEPTION 'PRE-FLIGHT: forbidden membership path involving sanad_control_plane';
+              END IF;
+
+              -- (6) the separated topology must be declared before the chain runs
               v_topology := current_setting('sanad.deployment_topology', true);
               IF coalesce(v_topology, '') <> 'separated' THEN
                   RAISE EXCEPTION 'PRE-FLIGHT: sanad.deployment_topology is % — the production run requires ''separated'' (RUNBOOK §2(c): ALTER DATABASE postgres SET sanad.deployment_topology = ''separated'')', coalesce(v_topology, 'UNSET');
@@ -244,7 +264,7 @@ jobs:
           echo "No migration/DDL/DML executed by this run."
           touch "$RUNNER_TEMP/g1_preflight_passed"
 
-      - name: "Pre-migrate guard — exact Production start state + 19-version/checksum + repeatable contract"
+      - name: "Pre-migrate guard — exact Production resume state + 13-version/checksum + repeatable contract"
         if: ${{ github.event.inputs.execution_mode == 'migrate' }}
         shell: bash
         env:
@@ -252,7 +272,7 @@ jobs:
           PGPASSWORD: ${{ secrets.PROD_FLYWAY_MIGRATOR_PASSWORD }}
         run: |
           set -euo pipefail
-          EXPECTED_START="20261111.1"
+          EXPECTED_START="20261117.2"
           EXPECTED_TARGET="20261218.1"
           EXPECTED_REPEATABLE_DESCRIPTION="finalize hr backfill closure"
           EXPECTED_REPEATABLE_CHECKSUM="203076732"
@@ -271,10 +291,9 @@ jobs:
           printf '%s\n' "$INFO_OUT" > "$RUNNER_TEMP/flyway-info-pre-migrate.txt"
 
           EXPECTED_VERSIONS="$(printf '%s\n' \
-            20261113.1 20261115.1 20261116.1 20261116.2 20261117.1 \
-            20261117.2 20261118.1 20261118.2 20261124.1 20261124.2 \
-            20261124.3 20261214.1 20261215.1 20261215.2 20261216.1 \
-            20261217.1 20261217.2 20261217.3 20261218.1)"
+            20261118.1 20261118.2 20261124.1 20261124.2 20261124.3 \
+            20261214.1 20261215.1 20261215.2 20261216.1 20261217.1 \
+            20261217.2 20261217.3 20261218.1)"
           export EXPECTED_REPEATABLE_DESCRIPTION
           PARSED_INFO="$(python3 - "$RUNNER_TEMP/flyway-info-pre-migrate.txt" <<'PY'
           import os, re, sys
@@ -347,12 +366,6 @@ jobs:
               pathlib.Path("apps/sanad-platform/src/main/resources/db/vendor/postgresql"),
           ]
           expected = {
-              "20261113.1": -1883549239,
-              "20261115.1": 1650876227,
-              "20261116.1": 146644182,
-              "20261116.2": 1672582986,
-              "20261117.1": 1731936371,
-              "20261117.2": 540783876,
               "20261118.1": 255485360,
               "20261118.2": -1618536842,
               "20261124.1": -663381022,
@@ -394,10 +407,10 @@ jobs:
           repeatable = flyway_crc(rp)
           if repeatable != 203076732:
               raise SystemExit(f"repeatable checksum drift: actual={repeatable} expected=203076732 file={rp}")
-          print("PRE_MIGRATE_REPO_CHECKSUM_CONTRACT=PASS versioned=19 repeatable=203076732")
+          print("PRE_MIGRATE_REPO_CHECKSUM_CONTRACT=PASS versioned=13 repeatable=203076732")
           PY
 
-          echo "PRE_MIGRATE_PRODUCTION_STATE=PASS start=$ACTUAL_START pending_versioned=19 repeatable_pending=1 target=$EXPECTED_TARGET"
+          echo "PRE_MIGRATE_PRODUCTION_STATE=PASS start=$ACTUAL_START pending_versioned=13 repeatable_pending=1 target=$EXPECTED_TARGET"
           touch "$RUNNER_TEMP/g1_pre_migrate_guard_passed"
 
       - name: Flyway migrate (as sanad_migrator, validation STRICT)
