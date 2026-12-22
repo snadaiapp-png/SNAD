@@ -1,0 +1,139 @@
+name: G1 Production ORDER 11 Control-Plane Provisioning
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Exact reviewed commit SHA
+        required: true
+        type: string
+      expected_head:
+        description: Expected successful Flyway head; provisioning aborts on drift
+        required: true
+        default: "20261117.2"
+        type: string
+      confirm:
+        description: Type provision-control-plane-only
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  provision:
+    name: ORDER 11 provision-only
+    runs-on: ubuntu-latest
+    environment: Production
+    timeout-minutes: 10
+    env:
+      PROJECT_REF: tkbrvupemreqabwzdpyq
+      POOLER_HOST: aws-0-eu-central-1.pooler.supabase.com
+      PGPORT: "5432"
+      PGDATABASE: postgres
+      PGUSER: postgres.tkbrvupemreqabwzdpyq
+      PGPASSWORD: ${{ secrets.PRODUCTION_DATABASE_PASSWORD }}
+      CP_PASSWORD: ${{ secrets.SANAD_CONTROL_PLANE_DB_PASSWORD }}
+
+    steps:
+      - name: Authorization and secret preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ inputs.confirm }}" = "provision-control-plane-only" || { echo "::error::confirmation mismatch"; exit 1; }
+          test "${{ inputs.approved_sha }}" = "$GITHUB_SHA" || { echo "::error::approved_sha must equal dispatched ref HEAD"; exit 1; }
+          test "${{ inputs.expected_head }}" = "20261117.2" || { echo "::error::expected_head must remain recovery checkpoint 20261117.2"; exit 1; }
+          test -n "${PGPASSWORD:-}" || { echo "::error::PRODUCTION_DATABASE_PASSWORD missing"; exit 1; }
+          test -n "${CP_PASSWORD:-}" || { echo "::error::SANAD_CONTROL_PLANE_DB_PASSWORD missing"; exit 1; }
+          test "${#CP_PASSWORD}" -ge 32 || { echo "::error::control-plane credential does not meet minimum length"; exit 1; }
+          echo "::add-mask::$PGPASSWORD"
+          echo "::add-mask::$CP_PASSWORD"
+
+      - name: Checkout approved SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_sha }}
+          persist-credentials: false
+
+      - name: Install PostgreSQL client
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+
+      - name: Fail-closed production checkpoint
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_user="$(psql -XAtqc 'select current_user')"
+          test "$actual_user" = "postgres" || { echo "::error::operator identity mismatch: $actual_user"; exit 1; }
+
+          actual_head="$(psql -XAtqc "select version from public.flyway_schema_history where success and version is not null order by installed_rank desc limit 1")"
+          test "$actual_head" = "${{ inputs.expected_head }}" || { echo "::error::Flyway head drift: expected ${{ inputs.expected_head }}, got $actual_head"; exit 1; }
+
+          failed="$(psql -XAtqc "select count(*) from public.flyway_schema_history where not success")"
+          test "$failed" = "0" || { echo "::error::failed Flyway history rows present: $failed"; exit 1; }
+
+          cp_exists="$(psql -XAtqc "select count(*) from pg_roles where rolname='sanad_control_plane'")"
+          test "$cp_exists" = "1" || { echo "::error::sanad_control_plane must already exist from approved partial provisioning"; exit 1; }
+
+          echo "ORDER11_PREFLIGHT=PASS operator=postgres head=$actual_head failed_rows=0"
+
+      - name: Apply ORDER 11 credential and LOGIN only
+        shell: bash
+        run: |
+          set -euo pipefail
+          psql -X -v ON_ERROR_STOP=1 -v cp_password="$CP_PASSWORD" <<'SQL'
+          ALTER ROLE sanad_control_plane NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+          SELECT format('ALTER ROLE sanad_control_plane LOGIN PASSWORD %L', :'cp_password') \gexec
+          SELECT format('GRANT CONNECT ON DATABASE %I TO sanad_control_plane', current_database()) \gexec
+          GRANT USAGE ON SCHEMA public TO sanad_control_plane;
+          SQL
+
+      - name: Verify ORDER 11 role contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          psql -X -v ON_ERROR_STOP=1 <<'SQL'
+          DO $verify$
+          DECLARE r record;
+          BEGIN
+            SELECT rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole
+              INTO r FROM pg_roles WHERE rolname='sanad_control_plane';
+            IF NOT FOUND OR NOT r.rolcanlogin OR r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole THEN
+              RAISE EXCEPTION 'ORDER11_ROLE_CONTRACT_FAILED';
+            END IF;
+            IF pg_has_role('sanad','sanad_control_plane','MEMBER')
+               OR pg_has_role('sanad_control_plane','sanad','MEMBER')
+               OR pg_has_role('sanad_control_plane','sanad_migrator','MEMBER')
+               OR pg_has_role('sanad_migrator','sanad_control_plane','MEMBER') THEN
+              RAISE EXCEPTION 'ORDER11_MEMBERSHIP_ISOLATION_FAILED';
+            END IF;
+            IF NOT has_database_privilege('sanad_control_plane',current_database(),'CONNECT')
+               OR NOT has_schema_privilege('sanad_control_plane','public','USAGE') THEN
+              RAISE EXCEPTION 'ORDER11_BASE_PRIVILEGES_FAILED';
+            END IF;
+          END
+          $verify$;
+          SELECT 'ORDER11_ROLE_CONTRACT=PASS';
+          SQL
+
+      - name: Verify dedicated control-plane login
+        shell: bash
+        env:
+          PGUSER: sanad_control_plane.tkbrvupemreqabwzdpyq
+          PGPASSWORD: ${{ secrets.SANAD_CONTROL_PLANE_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          actual="$(psql -XAtqc 'select current_user')"
+          test "$actual" = "sanad_control_plane" || { echo "::error::dedicated login mismatch: $actual"; exit 1; }
+          echo "ORDER11_DEDICATED_LOGIN=PASS"
+
+      - name: Prove Flyway head unchanged
+        shell: bash
+        run: |
+          set -euo pipefail
+          head="$(psql -XAtqc "select version from public.flyway_schema_history where success and version is not null order by installed_rank desc limit 1")"
+          test "$head" = "${{ inputs.expected_head }}" || { echo "::error::Flyway head changed unexpectedly"; exit 1; }
+          echo "ORDER11_NO_MIGRATION=PASS head=$head"
