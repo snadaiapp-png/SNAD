@@ -146,6 +146,31 @@ SELECT rolname, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole
 SELECT pg_has_role('sanad','sanad_migrator','MEMBER');  -- must be f
 ```
 
+### 2d. Control-plane LOGIN provisioning — ORDER 11 recovery gate
+
+The control-plane role required by V20261118_1/V20261118_2 is provisioned through
+the protected workflow `.github/workflows/g1-production-order11-control-plane-provision.yml`.
+This is a **provision-only** operation and MUST run before any resumed Flyway migration.
+
+Production secret contract:
+
+* `PRODUCTION_DATABASE_PASSWORD`: existing protected Production secret for the
+  Supabase operator identity `postgres.tkbrvupemreqabwzdpyq`; never copy it into Git or workflow inputs.
+* `SANAD_CONTROL_PLANE_DB_PASSWORD`: independent long random credential stored
+  only in the GitHub **Production** environment secret store; never place it in
+  workflow_dispatch inputs, repository files, issue comments, or logs.
+
+Recovery checkpoint is fail-closed at Flyway head `20261117.2`. The gate requires
+the partially provisioned `sanad_control_plane` role to already exist, then
+normalizes it to `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`, sets
+the credential through a protected psql variable, reasserts only CONNECT/USAGE,
+verifies zero prohibited memberships, verifies a real dedicated login through
+the Supavisor session pooler, and proves the Flyway head did not change.
+
+The workflow does **not** invoke Flyway and does not configure Render. A successful
+ORDER 11 run authorizes neither migration nor backend deployment. Continue with
+the protected production migrator workflow in `preflight-only` mode first.
+
 ## 3. Running migrations (production)
 
 Use the protected workflow `Database Migration Production (Migrator Identity)`
