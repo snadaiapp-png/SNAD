@@ -28,7 +28,8 @@ jobs:
     timeout-minutes: 10
     env:
       PROJECT_REF: tkbrvupemreqabwzdpyq
-      POOLER_HOST: aws-0-eu-central-1.pooler.supabase.com
+      PGHOST: aws-0-eu-central-1.pooler.supabase.com
+      PGSSLMODE: require
       PGPORT: "5432"
       PGDATABASE: postgres
       PGUSER: postgres.tkbrvupemreqabwzdpyq
